@@ -143,6 +143,7 @@ func commerceStatus(err error, fallback int) int {
 	}
 	return fallback
 }
+
 type commerceIdempotency struct {
 	ObjectID    string `json:"objectId"`
 	Fingerprint string `json:"fingerprint"`
@@ -317,6 +318,7 @@ func appendLedger(s *State, u *User, amount int64, kind, reference, reason strin
 	e := LedgerEntry{ID: commerceID(), UserID: u.ID, Kind: kind, AmountCents: amount, BalanceAfter: u.BalanceCents, Reference: reference, Reason: reason, CreatedAt: now}
 	return SaveDoc(s, "ledger", e.ID, e)
 }
+
 // fulfillRejection is a business rule that refused fulfillment before any
 // state was modified. Callers settling a real payment turn it into
 // paid_review; every other error is a storage failure.
@@ -1030,6 +1032,7 @@ func (a *App) commerceCancelOrder(w http.ResponseWriter, r *http.Request) {
 
 // onlineOrdersPerHour caps successfully created positive-amount online orders.
 const onlineOrdersPerHour = 6
+
 func (a *App) commerceCreateOrder(w http.ResponseWriter, r *http.Request) {
 	u, err := a.User(r)
 	if err != nil {

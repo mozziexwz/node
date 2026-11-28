@@ -418,6 +418,7 @@ func (a *App) paymentDeleteChannel(w http.ResponseWriter, r *http.Request) {
 	}
 	WriteJSON(w, 200, map[string]bool{"ok": true})
 }
+
 // paymentReviewReason lists, in order, every business condition that sends a
 // verified payment to manual review instead of fulfilling it.
 func paymentReviewReason(s *State, o Order, u *User, usage *planSeatUsage, now int64) string {
