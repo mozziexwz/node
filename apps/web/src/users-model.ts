@@ -135,6 +135,21 @@ export function userPatch(
   return patch;
 }
 
+// The server answers 409 when a save would restore or extend a holder past a
+// full seat limit. Only then may the administrator retry with an explicit,
+// reasoned override; the server audits it when it is actually used.
+export function seatConflict(error: unknown): string {
+  const status = (error as { status?: number } | null)?.status;
+  return status === 409 ? String((error as Error).message || "") : "";
+}
+
+export function withSeatOverride(patch: RecordData, force: boolean): RecordData {
+  if (!force) return patch;
+  if (!String(patch.reason || "").trim())
+    throw new Error("超额保存必须填写调整原因");
+  return { ...patch, forceExceedSeats: true };
+}
+
 export function sortedUsers(
   users: RecordData[],
   key: UserSortKey,

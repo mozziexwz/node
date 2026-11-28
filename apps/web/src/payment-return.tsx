@@ -11,6 +11,28 @@ export function paymentReturnOrder(search = location.search): string | null {
     : null;
 }
 
+// One vocabulary for every place that shows an order state. A refunded order
+// says how the money went back; both refund outcomes are final.
+export function orderStateLabel(order: RecordData): string {
+  if (order.state === "refunded")
+    return order.resolution === "credited_wallet"
+      ? "已转入枫叶"
+      : "已线下退款";
+  return (
+    (
+      {
+        paid: "兑换成功，权益已生效",
+        fulfilled: "兑换成功，权益已生效",
+        pending: "等待兑换结果",
+        paid_review: "兑换结果待人工核对",
+        refund_pending: "退款处理中",
+        expired: "兑换记录已过期",
+        cancelled: "兑换记录已取消",
+      } as Record<string, string>
+    )[order.state] || "状态待核对"
+  );
+}
+
 export function PaymentReturn({
   orderID,
   onPaid,
@@ -86,12 +108,6 @@ export function PaymentReturn({
       controller?.abort();
     };
   }, [orderID, revision]);
-  const labels: Record<string, string> = {
-    pending: "等待兑换结果",
-    paid: "兑换成功，权益已生效",
-    paid_review: "兑换结果待人工核对",
-    expired: "兑换记录已过期",
-  };
   return (
     <section
       className="card"
@@ -112,16 +128,22 @@ export function PaymentReturn({
             {order.plan?.name} · {leaves(order.amountCents)}枫叶
           </p>
           <Notice tone={order.state === "paid" ? "green" : "orange"}>
-            {labels[order.state] || "状态待核对"}
+            {orderStateLabel(order)}
             {order.reviewReason && <p>{order.reviewReason}</p>}
-            {order.state === "pending" && (
+            {order.state === "pending" && order.seatWaitlisted && (
+              <p>
+                名额调整，正在等待空位；原截止时间 {date(order.expiresAt)}。
+                可在兑换记录中取消，或稍后刷新，递补后恢复支付入口。
+              </p>
+            )}
+            {order.state === "pending" && !order.seatWaitlisted && (
               <p>
                 原订单处理中，将于 {date(order.expiresAt)}{" "}
                 到期；处理完成或到期后可再次兑换。
               </p>
             )}
           </Notice>
-          {order.state !== "paid" && (
+          {["pending", "paid_review", "expired"].includes(order.state) && (
             <p className="muted mt8">
               若已扣款，请勿重复付款。可以刷新等待通知，或在工单中提供兑换编号请管理员核对。
             </p>

@@ -18,6 +18,7 @@ import {
   Notice,
   Modal,
   Badge,
+  Check,
   ErrorNotice,
   AsyncForm,
   useData,
@@ -27,9 +28,11 @@ import {
 } from "./ui";
 import {
   remainingDays,
+  seatConflict,
   sortedUsers,
   userDraft,
   userPatch,
+  withSeatOverride,
   type UserDraft,
   type UserSortKey,
 } from "./users-model";
@@ -50,6 +53,9 @@ export function UsersPage({ onRefresh }: { onRefresh?: () => void } = {}) {
     draft: UserDraft;
   } | null>(null);
   const [reset, setReset] = useState<RecordData | null>(null);
+  // Set only after the server reported a full seat (409) for this edit.
+  const [seatFull, setSeatFull] = useState(""),
+    [forceSeats, setForceSeats] = useState(false);
   const now = Date.now(),
     users = sortedUsers(
       array(data, "users").filter(
@@ -66,6 +72,8 @@ export function UsersPage({ onRefresh }: { onRefresh?: () => void } = {}) {
     const draft = userDraft(user);
     setEditing({ user, baseline: { ...draft }, draft });
     setMessage("");
+    setSeatFull("");
+    setForceSeats(false);
   }
   function change(key: keyof UserDraft, value: string) {
     setEditing((current) =>
@@ -278,18 +286,25 @@ export function UsersPage({ onRefresh }: { onRefresh?: () => void } = {}) {
                   editing.draft.password,
                   editing.draft.email,
                 );
-              const patch = userPatch(
-                editing.user,
-                editing.baseline,
-                editing.draft,
+              const patch = withSeatOverride(
+                userPatch(editing.user, editing.baseline, editing.draft),
+                !!seatFull && forceSeats,
               );
-              await post(
-                "/api/admin/users" +
-                  (editing.user ? "/" + editing.user.id : ""),
-                patch,
-                editing.user ? "PATCH" : "POST",
-              );
+              try {
+                await post(
+                  "/api/admin/users" +
+                    (editing.user ? "/" + editing.user.id : ""),
+                  patch,
+                  editing.user ? "PATCH" : "POST",
+                );
+              } catch (e) {
+                const conflict = seatConflict(e);
+                if (conflict) setSeatFull(conflict);
+                throw e;
+              }
               setEditing(null);
+              setSeatFull("");
+              setForceSeats(false);
               refresh();
             }}
           >
@@ -423,6 +438,16 @@ export function UsersPage({ onRefresh }: { onRefresh?: () => void } = {}) {
             <Notice>
               枫叶以整数、流量以十进制 GB 输入。手动添加用户不会自动验证邮箱。
             </Notice>
+            {seatFull && (
+              <div className="mt16" role="group" aria-label="席位不足">
+                <Notice tone="orange">{seatFull}</Notice>
+                <Check
+                  checked={forceSeats}
+                  onChange={(e) => setForceSeats(e.target.checked)}
+                  label="超额保存（须填写调整原因；同权益部分已获配的待付订单可能转为等待空位）"
+                />
+              </div>
+            )}
           </AsyncForm>
         </Modal>
       )}

@@ -264,6 +264,9 @@ func validateOfflineFinancialReferences(s *State) error {
 		if json.Unmarshal(raw, &order) != nil || order.ID != id || order.UserID == "" || order.RedemptionCountEpoch < 0 {
 			return errors.New("兑换记录与用户身份关联无效")
 		}
+		if !validPlanSeatLimit(order.Plan.MaxActiveHolders) {
+			return errors.New("兑换记录内的权益席位上限无效")
+		}
 		if order.ChannelID != "" && order.ChannelID != "balance" {
 			if _, ok := LoadDoc[PaymentChannel](s, "payment_channels", order.ChannelID); !ok {
 				return errors.New("兑换记录支付渠道缺失")
@@ -274,6 +277,10 @@ func validateOfflineFinancialReferences(s *State) error {
 		var plan Plan
 		if json.Unmarshal(raw, &plan) != nil || plan.ID != id || plan.RedemptionCountEpoch < 0 {
 			return errors.New("权益限兑计数状态无效")
+		}
+		// Older backups omit the field, which decodes as 0 (unlimited).
+		if !validPlanSeatLimit(plan.MaxActiveHolders) {
+			return errors.New("权益在持席位上限无效")
 		}
 	}
 	for _, raw := range s.Docs["payment_trades"] {

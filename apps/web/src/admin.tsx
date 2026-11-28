@@ -124,7 +124,17 @@ const schemas: Record<string, Resource> = {
         type: "checkbox",
         default: false,
       },
+      {
+        key: "maxActiveHolders",
+        label: "在持席位上限（0不限）",
+        type: "number",
+        default: 0,
+        min: 0,
+        step: 1,
+      },
     ],
+    // seatUsage is read-only and computed by the server; it is never a form
+    // field, so a PUT cannot echo it back into a strict JSON decoder.
     columns: [
       ["name", "权益"],
       ["level", "等级"],
@@ -132,6 +142,7 @@ const schemas: Record<string, Resource> = {
       ["days", "天数"],
       ["rateMbps", "每规则限速"],
       ["maxPurchasesPerUser", "每人限兑"],
+      ["seatUsage", "在持 / 上限"],
       ["currentHoldersOnly", "仅当前持有人"],
       ["enabled", "已上架"],
     ],
@@ -255,7 +266,30 @@ const schemas: Record<string, Resource> = {
     ],
   },
 };
-function show(value: any, key: string) {
+// "12 / 50（预占 2）" or "12 / 不限": holders against the configured limit,
+// with granted pending reservations shown separately.
+export function planSeatUsage(row: RecordData): string {
+  const holders = Number(row.activeHolders || 0),
+    reserved = Number(row.reservedSeats || 0),
+    limit = Number(row.maxActiveHolders || 0);
+  return `${holders} / ${limit > 0 ? limit : "不限"}${reserved > 0 ? `（预占 ${reserved}）` : ""}`;
+}
+
+// Lowering a finite limit below current occupancy moves the newest granted
+// pending orders back to the waitlist; holders always keep their seats.
+export function planLimitWarning(row: RecordData, next: number): string {
+  const holders = Number(row.activeHolders || 0),
+    reserved = Number(row.reservedSeats || 0);
+  if (!row.id || !(next > 0) || next >= holders + reserved) return "";
+  const moved = Math.min(reserved, holders + reserved - next);
+  const parts: string[] = [];
+  if (moved > 0) parts.push(`将有 ${moved} 张已获配的待付单转为等待空位`);
+  if (next < holders) parts.push("现有持有人继续持有，新客暂停兑换");
+  return parts.join("；");
+}
+
+function show(value: any, key: string, row: RecordData = {}) {
+  if (key === "seatUsage") return planSeatUsage(row);
   if (key === "status")
     return (
       (
@@ -384,6 +418,8 @@ export function ResourcePage({ kind }: { kind: string }) {
           L3 权益可使用 L1、L2、L3 线路，L2 可使用 L1、L2 线路，L1 仅可使用 L1
           线路。每人限兑次数填写 0
           表示不限兑；“仅允许当前该权益有效用户兑换”用于暂停接纳新用户，但保留当前有效持有人的续兑。重置限兑计数只影响该权益之后的限兑判断，不撤销历史订单或已生效权益。
+          在持席位上限含有效持有人和已获配的待付订单。降额优先保留在持用户，待付订单按建单先后取得剩余名额；“在持
+          / 上限”列只读，不随表单提交，明确填写 0 才解除上限。
         </Notice>
       )}
       {kind === "agents" && message && (
@@ -411,7 +447,7 @@ export function ResourcePage({ kind }: { kind: string }) {
           error={error}
           headers={[...s.columns.map((c) => c[1]), "操作"]}
           rows={rows.map((row) => [
-            ...s.columns.map(([key]) => show(row[key], key)),
+            ...s.columns.map(([key]) => show(row[key], key, row)),
             <div className="actions">
               <Button disabled={!!row.archived} onClick={() => open(row)}>
                 编辑
@@ -652,6 +688,14 @@ export function ResourcePage({ kind }: { kind: string }) {
                   : f.type === "number"
                     ? Number(val)
                     : val;
+              }
+              if (kind === "plans") {
+                const warning = planLimitWarning(
+                  editing,
+                  Number(body.maxActiveHolders),
+                );
+                if (warning && !confirm(`${warning}。确认保存新的席位上限？`))
+                  throw new Error("已取消保存，席位上限未修改");
               }
               const response = await post(
                 s.url + (editing.id ? "/" + editing.id : ""),

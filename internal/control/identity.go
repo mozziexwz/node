@@ -1035,6 +1035,9 @@ type adminUserInput struct {
 	RateMbps             *int64  `json:"rateMbps"`
 	Level                *int    `json:"level"`
 	Reason               string  `json:"reason"`
+	// ForceExceedSeats lets an administrator restore or extend a holder past
+	// a full seat limit; it needs a reason and is audited when it is used.
+	ForceExceedSeats *bool `json:"forceExceedSeats"`
 }
 
 func (a *App) adminUsers(w http.ResponseWriter, r *http.Request) {
@@ -1086,6 +1089,11 @@ func (a *App) adminUser(w http.ResponseWriter, r *http.Request) {
 		if _, err := endOwnerRelayCodes(s, id, "owner_disabled", actor.ID, time.Now()); err != nil {
 			return err
 		}
+		// A deleted account releases its seats at once; its orders and their
+		// request records stay for history and late-payment review.
+		if err := cancelAccountPendingOrders(s, id, time.Now().UnixMilli()); err != nil {
+			return err
+		}
 		delete(s.Users, id)
 		revokeSessions(s, id)
 		for _, collection := range []string{"email_challenges", "sessions"} {
@@ -1111,6 +1119,11 @@ func (a *App) saveAdminUser(w http.ResponseWriter, r *http.Request, actor *User,
 	}
 	if id == "" && in.Password == "" {
 		Fail(w, 400, "新增用户必须设置密码")
+		return
+	}
+	forceSeats := in.ForceExceedSeats != nil && *in.ForceExceedSeats
+	if forceSeats && strings.TrimSpace(in.Reason) == "" {
+		Fail(w, 400, "超额保存必须填写原因")
 		return
 	}
 	var hash []byte
@@ -1147,6 +1160,10 @@ func (a *App) saveAdminUser(w http.ResponseWriter, r *http.Request, actor *User,
 			return errors.New("用户不存在")
 		}
 		before := *u
+		now := time.Now().UnixMilli()
+		// Seats are judged against the occupancy before this edit, so the
+		// account cannot first become a holder and then claim the exemption.
+		usage := buildPlanSeatUsage(s, now)
 		if in.OnlinePaymentAllowed != nil {
 			u.OnlinePaymentAllowed = *in.OnlinePaymentAllowed
 		}
@@ -1263,8 +1280,34 @@ func (a *App) saveAdminUser(w http.ResponseWriter, r *http.Request, actor *User,
 				return err
 			}
 		}
+		forcedSeat := false
+		if !created {
+			beforePlan := effectiveCurrentPlanID(s, &before, now)
+			if afterPlan := effectiveCurrentPlanID(s, u, now); afterPlan != "" && afterPlan != beforePlan {
+				// Restoring or extending makes the account hold a seat again: its
+				// own granted reservation converts, otherwise a free seat is needed.
+				if usage.limit(afterPlan) > 0 && !usage.hasReservation(afterPlan, u.ID, "") && usage.remainingSeats(afterPlan) <= 0 {
+					if !forceSeats {
+						return seatConflictError{usage.summary(afterPlan, planDisplayName(s, afterPlan))}
+					}
+					forcedSeat = true
+				}
+			}
+			// Suspending, or restoring a long-suspended account, cancels every
+			// still-valid online pending order so no stale reservation survives.
+			if u.Status != before.Status {
+				if err := cancelAccountPendingOrders(s, u.ID, now); err != nil {
+					return err
+				}
+			}
+		}
 		s.Users[u.ID] = u
 		out = safeUser(u)
+		if forcedSeat {
+			if err := identityAudit(s, actor.ID, "user.save.force_exceed_seats", u.ID, in.Reason); err != nil {
+				return err
+			}
+		}
 		if u.OnlinePaymentAllowed != before.OnlinePaymentAllowed {
 			if err := identityAudit(s, actor.ID, "user.online_payment.update", u.ID, fmt.Sprintf("%t -> %t; %s", before.OnlinePaymentAllowed, u.OnlinePaymentAllowed, in.Reason)); err != nil {
 				return err
@@ -1272,6 +1315,11 @@ func (a *App) saveAdminUser(w http.ResponseWriter, r *http.Request, actor *User,
 		}
 		return identityAudit(s, actor.ID, "user.save", u.ID, in.Reason)
 	})
+	var seatErr seatConflictError
+	if errors.As(err, &seatErr) {
+		Fail(w, 409, seatErr.Error())
+		return
+	}
 	if err != nil {
 		Fail(w, 400, err.Error())
 		return

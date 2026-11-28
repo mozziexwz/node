@@ -295,13 +295,21 @@ func onlinePaymentAllowed(s *State, userID string) bool {
 
 // Only sanitize response copies. Existing signed orders remain valid for
 // callback settlement; revocation must not discard money already paid.
-func memberOrderView(s *State, userID string, o Order) Order {
+func memberOrderView(s *State, userID string, o Order) orderView {
+	return memberOrderViewWithUsage(s, userID, o, buildPlanSeatUsage(s, time.Now().UnixMilli()))
+}
+
+// memberOrderViewWithUsage hides the payment link of an order still waiting
+// for a seat. The stored link is kept and shows again once the order moves up
+// and every other payment condition still holds.
+func memberOrderViewWithUsage(s *State, userID string, o Order, usage *planSeatUsage) orderView {
+	waitlisted := o.State == "pending" && usage.seatWaitlisted(o.ID)
 	ch, ok := LoadDoc[PaymentChannel](s, "payment_channels", o.ChannelID)
-	if !onlinePaymentAllowed(s, userID) || o.State != "pending" || o.ExpiresAt <= time.Now().UnixMilli() || !ok || !ch.Enabled ||
+	if waitlisted || !onlinePaymentAllowed(s, userID) || o.State != "pending" || o.ExpiresAt <= usage.now || !ok || !ch.Enabled ||
 		(ch.Type == "alipay" && !boolSetting(s, "payali")) || (ch.Type == "wxpay" && !boolSetting(s, "paywx")) {
 		o.PaymentURL = ""
 	}
-	return o
+	return orderView{Order: o, SeatWaitlisted: waitlisted}
 }
 func (a *App) paymentSaveChannel(w http.ResponseWriter, r *http.Request) {
 	if _, err := a.Admin(r); err != nil {
@@ -408,6 +416,34 @@ func (a *App) paymentDeleteChannel(w http.ResponseWriter, r *http.Request) {
 	}
 	WriteJSON(w, 200, map[string]bool{"ok": true})
 }
+// paymentReviewReason lists, in order, every business condition that sends a
+// verified payment to manual review instead of fulfilling it.
+func paymentReviewReason(s *State, o Order, u *User, usage *planSeatUsage, now int64) string {
+	switch {
+	case o.State == "cancelled":
+		return "兑换记录已取消后收到付款，请核对后人工处理"
+	case boolSetting(s, "maintenance"):
+		return "站点维护期间收到付款，请核对后人工处理"
+	case u == nil || u.Status != "active":
+		return "用户不存在或已停用"
+	case boolSetting(s, "purchaseRequireVerifiedEmail") && u.EmailVerifiedAt == 0:
+		return "当前兑换要求验证邮箱，请核对后处理"
+	case planPolicyAllowed(s, o.Plan, u, now) != nil:
+		return "用户已不满足此权益的兑换策略"
+	case planPurchaseLimit(s, o.Plan, o.UserID) != nil:
+		return "已达到该权益每位用户兑换次数上限"
+	case o.ExpiresAt <= now:
+		return "兑换通知超过兑换记录有效期"
+	case entitlementVersion(s, o.UserID) != o.EntitlementVersion:
+		return "兑换创建后用户权益已变更"
+	case !purchaseAllowed(u, now):
+		return "用户已不满足再次兑换门槛"
+	case !usage.allowed(o.Plan.ID, o.UserID, o.ID, seatReserved):
+		return "权益名额已满，本兑换记录付款时尚未获配席位"
+	}
+	return ""
+}
+
 func (a *App) paymentNotify(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
 	if err := r.ParseForm(); err != nil {
@@ -437,8 +473,9 @@ func (a *App) paymentNotify(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "fail", 400)
 		return
 	}
-	now := time.Now().UnixMilli()
 	err = a.Store.Update(func(s *State) error {
+		// Status, validity and seats are all judged at one time under the lock.
+		now := time.Now().UnixMilli()
 		o, ok := LoadDoc[Order](s, "orders", values.Get("out_trade_no"))
 		if !ok || o.ChannelID != ch.ID || o.AmountCents != amount || o.Currency != "CNY" {
 			return errors.New("order mismatch")
@@ -447,43 +484,38 @@ func (a *App) paymentNotify(w http.ResponseWriter, r *http.Request) {
 		if existing, ok := LoadDoc[string](s, "payment_trades", tradeKey); ok && existing != o.ID {
 			return errors.New("trade reused")
 		}
-		if o.State == "paid" || o.State == "paid_review" {
+		switch o.State {
+		case "paid", "paid_review", "refund_pending", "refunded":
 			if o.TradeNo != values.Get("trade_no") {
 				return errors.New("trade mismatch")
 			}
 			return nil
-		}
-		if o.State != "pending" && o.State != "expired" {
+		case "pending", "expired", "cancelled":
+		default:
 			return errors.New("invalid order state")
 		}
+		// The seat usage is computed before this order changes; the order is
+		// judged in the queue it was waiting in.
+		usage := buildPlanSeatUsage(s, now)
 		o.TradeNo = values.Get("trade_no")
 		o.PaidAt = now
 		u := s.Users[o.UserID]
-		switch {
-		case boolSetting(s, "maintenance"):
-			o.ReviewReason = "站点维护期间收到付款，请核对后人工处理"
-		case u == nil || u.Status != "active":
-			o.ReviewReason = "用户不存在或已停用"
-		case boolSetting(s, "purchaseRequireVerifiedEmail") && u.EmailVerifiedAt == 0:
-			o.ReviewReason = "当前兑换要求验证邮箱，请核对后处理"
-		case planPolicyAllowed(s, o.Plan, u, now) != nil:
-			o.ReviewReason = "用户已不满足此权益的兑换策略"
-		case planPurchaseLimit(s, o.Plan, o.UserID) != nil:
-			o.ReviewReason = "已达到该权益每位用户兑换次数上限"
-		case o.ExpiresAt <= now:
-			o.ReviewReason = "兑换通知超过兑换记录有效期"
-		case entitlementVersion(s, o.UserID) != o.EntitlementVersion:
-			o.ReviewReason = "兑换创建后用户权益已变更"
-		case !purchaseAllowed(u, now):
-			o.ReviewReason = "用户已不满足再次兑换门槛"
-		}
-		if o.ReviewReason != "" {
-			o.State = "paid_review"
-			if err := SaveDoc(s, "orders", o.ID, o); err != nil {
-				return err
+		reason := paymentReviewReason(s, o, u, usage, now)
+		if reason == "" {
+			// A business rule refusing fulfillment still settles a real
+			// payment as paid_review; only storage errors fail the callback.
+			if err := fulfillOrderWithOptions(s, &o, u, now, fulfillOptions{seat: seatReserved, usage: usage}); err != nil {
+				if !isFulfillRejection(err) {
+					return err
+				}
+				reason = "履约校验未通过：" + err.Error()
 			}
-		} else {
-			if err := fulfillOrder(s, &o, u, now); err != nil {
+		}
+		if reason != "" {
+			o.State = "paid_review"
+			o.ReviewReason = reason
+			o.PaymentURL = ""
+			if err := SaveDoc(s, "orders", o.ID, o); err != nil {
 				return err
 			}
 		}

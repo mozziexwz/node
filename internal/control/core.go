@@ -405,6 +405,18 @@ func (a *App) allow(key string, maximum int, window time.Duration) bool {
 	return true
 }
 
+// allowBoth consumes one event from each bucket only when both have room.
+func (a *App) allowBoth(first string, firstMax int, second string, secondMax int, window time.Duration) bool {
+	a.rateMu.Lock()
+	defer a.rateMu.Unlock()
+	if !a.rateAvailableLocked(first, firstMax, window) || !a.rateAvailableLocked(second, secondMax, window) {
+		return false
+	}
+	a.rateRecordLocked(first)
+	a.rateRecordLocked(second)
+	return true
+}
+
 // limited checks a bucket without consuming it and record adds one event.
 // Login uses the pair so only failed passwords count against an account.
 func (a *App) limited(key string, maximum int, window time.Duration) bool {

@@ -516,3 +516,101 @@ test(
     }
   },
 );
+
+test(
+  "payment return: cancelled, refund and waitlisted states stop or explain polling",
+  { timeout: 60000 },
+  async () => {
+    const compiled = await build({
+      stdin: {
+        contents: `
+          import React from 'react';
+          import {createRoot} from 'react-dom/client';
+          import './app.css';
+          import {PaymentReturn} from './payment-return';
+          createRoot(document.getElementById('fixture')).render(
+            React.createElement(PaymentReturn, {orderID: 'state-order'}),
+          );
+        `,
+        resolveDir: fileURLToPath(new URL("../src/", import.meta.url)),
+        loader: "jsx",
+      },
+      bundle: true,
+      write: false,
+      outdir: "in-memory",
+      format: "iife",
+      platform: "browser",
+    });
+    const script = compiled.outputFiles.find((file) =>
+      file.path.endsWith(".js"),
+    ).text;
+    const browser = await chromium.launch({
+      headless: true,
+      ...(process.platform === "win32" ? { channel: "chrome" } : {}),
+    });
+    const cases = [
+      { order: { state: "cancelled" }, text: "兑换记录已取消", polls: false },
+      { order: { state: "refund_pending" }, text: "退款处理中", polls: false },
+      {
+        order: { state: "refunded", resolution: "credited_wallet" },
+        text: "已转入枫叶",
+        polls: false,
+      },
+      {
+        order: { state: "refunded", resolution: "refunded_offline" },
+        text: "已线下退款",
+        polls: false,
+      },
+      {
+        order: { state: "pending", seatWaitlisted: true },
+        text: "名额调整，正在等待空位",
+        polls: true,
+      },
+    ];
+    try {
+      for (const item of cases) {
+        const page = await browser.newPage();
+        await page.clock.install();
+        const errors = [];
+        let details = 0;
+        page.on("pageerror", (e) => errors.push(e.message));
+        await page.route("**/*", async (route) => {
+          const url = new URL(route.request().url());
+          if (url.origin !== base) return route.abort();
+          if (url.pathname === "/")
+            return route.fulfill({
+              contentType: "text/html",
+              body: '<div id="fixture"></div>',
+            });
+          if (url.pathname === "/api/orders/state-order") {
+            details++;
+            return route.fulfill({
+              json: {
+                id: "state-order",
+                plan: { name: "合成测试权益" },
+                amountCents: 1200,
+                expiresAt: Date.now() + 600000,
+                ...item.order,
+              },
+            });
+          }
+          return route.fulfill({ status: 404, json: { error: "unexpected" } });
+        });
+        await page.goto(base);
+        await page.addScriptTag({ content: script });
+        await expect(page.getByLabel("兑换返回结果")).toContainText(item.text);
+        await page.clock.runFor(16000);
+        if (item.polls) await expect.poll(() => details).toBeGreaterThan(1);
+        else assert.equal(details, 1, item.text + " kept polling");
+        if (item.order.state !== "pending")
+          await expect(page.getByLabel("兑换返回结果")).not.toContainText(
+            "若已扣款，请勿重复付款",
+          );
+        assert.deepEqual(errors, []);
+        await page.close();
+      }
+    } finally {
+      await browser.close();
+    }
+  },
+);

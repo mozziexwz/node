@@ -4,20 +4,23 @@
 
 ## 权益和枫叶
 
-- `GET /api/plans` → `{plans: Plan[],purchasedCounts:{planId:次数},purchaseRequireVerifiedEmail}`。Plan 为 `{id,name,priceCents,days,trafficBytes,rateMbps,maxPurchasesPerUser,level,trial,currentHoldersOnly,enabled,version,createdAt}`。无示例权益；允许 0 枫叶、1–31 天，`level` 为 1–3。`maxPurchasesPerUser` 为 0–1000000 整数，0 无限；历史 paid 记录计次，免费/枫叶/在线渠道统一按事务检查。同 requestId 重试不再计次；限制调整时，正在支付的旧记录采用创建快照与当前限制中更严格的一项，条件不再满足的有效通知进入 `paid_review`，不能丢弃真实款项。
+- `GET /api/plans` → `{plans: Plan[],purchasedCounts:{planId:次数},purchaseRequireVerifiedEmail}`。Plan 为 `{id,name,priceCents,days,trafficBytes,rateMbps,maxPurchasesPerUser,maxActiveHolders,level,trial,currentHoldersOnly,enabled,version,createdAt}`。无示例权益；允许 0 枫叶、1–31 天，`level` 为 1–3。`maxPurchasesPerUser` 为 0–1000000 整数，0 无限；历史 paid 记录计次，免费/枫叶/在线渠道统一按事务检查。同 requestId 重试不再计次；限制调整时，正在支付的旧记录采用创建快照与当前限制中更严格的一项，条件不再满足的有效通知进入 `paid_review`，不能丢弃真实款项。
 - `currentHoldersOnly=true` 仅允许当前权益有效且 ID 匹配的用户续兑；历史持有、已到期或当前持有其他权益均不符合。下架（`enabled=false`）阻止新客户，但不阻止当前有效持有人续兑同一权益。旧 `trial` 是历史展示字段，不再实施跨全部体验权益的终身一次限制；体验限兑由该权益的 `maxPurchasesPerUser` 控制。管理员重置限兑计数会推进 `redemptionCountEpoch`，保留历史订单，但旧周期订单不占用新周期次数。
+- **在持席位上限** `maxActiveHolders` 为 0–1000000 整数，0（含旧记录与旧备份缺字段）为不限。上限同时计入同一权益的有效持有人（按用户去重：账号存在、`active`、`expiresAt > now`，且有效权益归属等于该权益；`planId` 为空的旧账号按最近成功订单推断）与已获配的在线待付预占。候选预占为正金额在线单、`pending`、`expiresAt > now`、账号存在且 `active`；已有效持有同一权益的续单不另占席；同一用户只取建单最早的一张；按 `createdAt` 升序、同毫秒按 `id` 升序排列。有限权益 `K = max(0, maxActiveHolders - activeHolders)`，前 `K` 人获配，`reservedSeats = min(K, 候选人数)`，`remainingSeats = K - reservedSeats`。调低上限时现有持有人继续持有；超额旧单保持 `pending` 和原到期时间（`seatWaitlisted:true`），前单取消、到期或扩容时按原顺序自动递补。新下单需要 `remainingSeats > 0`（同权益有效持有人豁免席位，其余条件照常）；在线回调只允许本单已获配预占兑现，仍在等待的单收到合法付款转 `paid_review`。到期边界为 `expiresAt <= now`；从 A 切换到 B 时在同一履约事务释放 A、占用 B；停用和删除账号立即释放在持与预占。
+- 席位视图：`GET /api/plans` 对有限权益返回 `remainingSeats`，满员时向新客返回 `soldOut:true`、`eligible:false`、`reason:"该权益当前名额已满"`；同权益有效持有人 `soldOut` 为 false，且仅在邮箱、再次兑换门槛与限兑条件都通过时保留 `eligible:true`（界面显示“名额已满 · 当前持有人可续兑”）。会员与访客不返回在持数和预占数。`GET /api/admin/plans` 另返回 `activeHolders`、`reservedSeats`。这些字段只读，不得提交回保存接口。
 - `GET /api/wallet` → `{balanceCents,ledger:[{id,userId,kind,amountCents,balanceAfter,reference,reason,createdAt,cardCode?}]}`。本人兑换码流水在读取时解密 `cardCode`；不把明文重新写入账本。
 - `POST /api/wallet/redeem` 输入 `{code,requestId}`。requestId 为 8–128 字符，返回 `{balanceCents}`。兑换码只增加枫叶，账本与使用记录原子提交。同 requestId 网络重试幂等；换新 requestId 再次使用无效或已使用代码返回 409“兑换码无效或已被使用”，不重复提示成功，也不泄露精确状态。
-- `GET /api/orders` → `{orders:Order[]}`；`GET /api/orders/{id}` → Order。
-- `POST /api/orders` 输入 `{planId,channelId,requestId,confirmReplace:true}`。枫叶渠道的技术 ID 仍为 `balance`，其余为实际在线渠道 ID。返回 Order；非枫叶渠道提供 `paymentUrl` 跳转真实收银台。枫叶扣减与权益发放原子完成。
+- `GET /api/orders` → `{orders:Order[]}`；`GET /api/orders/{id}` → Order。尚未获配席位的待付单返回只读 `seatWaitlisted:true` 并隐藏 `paymentUrl`；服务端保留原支付信息，递补后满足在线支付授权、渠道开关和有效期时恢复展示。已在网关打开的旧链接仍按真实回调处理。
+- `POST /api/orders` 输入 `{planId,channelId,requestId,confirmReplace:true}`。枫叶渠道的技术 ID 仍为 `balance`，其余为实际在线渠道 ID。返回 Order；非枫叶渠道提供 `paymentUrl` 跳转真实收银台。枫叶扣减与权益发放原子完成。事务前按用户限流：10 分钟最多 20 次请求，超出 429。取得写锁后读取 `now`：先核对 `order_requests`（同键同参返回原订单的当前会员视图，含已取消订单；同键异参 409），再依次检查维护、销售、账号、邮箱、再次兑换门槛、权益策略、限兑、每用户一张有效待付单与目标席位（不足 409“该权益当前名额已满”）。余额与零价单在同一事务记账、履约；正金额在线单另需在线支付授权与渠道校验，且每用户每小时最多成功创建 6 笔（`createdAt > now-1h` 的已提交正金额在线单，含之后取消、过期、付款或退款的订单；余额单、零价单、创建失败和同键重试不计），超出 429。在线单有效期统一 30 分钟。
+- `POST /api/orders/{id}/cancel`：需登录，锁内核对本人归属，不存在或非本人 404。尚有效的 `pending` 写入 `cancelled`、`cancelledAt` 并清空 `paymentUrl`，返回 200 与本人视图；已取消幂等返回 200。已到期仍标记 `pending` 的订单先提交为 `expired` 再返回 409“兑换记录已过期”。`paid`、`paid_review`、`refund_pending`、`refunded` 与已 `expired` 返回 409。维护期间仍可取消（只释放席位，不动资金）；整站备份冻结返回 503。
 - `purchaseRequireVerifiedEmail=true` 时，兑换事务要求当前用户邮箱已验证；开启此设置需 SMTP 测试就绪。有效渠道通知到达时若邮箱、次数、`currentHoldersOnly` 或 `trial` 条件已不满足，转 `paid_review`，不擅自退款或发放权益。
-- Order为 `{id,userId,plan,amountCents,currency:"CNY",channelId,state,requestId,tradeNo?,paymentUrl?,createdAt,expiresAt,paidAt?,entitlementVersion,reviewReason?}`。state为pending/paid/expired/paid_review；paid_review说明收到有效签名款项但需要管理员人工核对，不覆盖现有新权益。
+- Order为 `{id,userId,plan,amountCents,currency:"CNY",channelId,state,requestId,tradeNo?,paymentUrl?,createdAt,expiresAt,paidAt?,cancelledAt?,entitlementVersion,reviewReason?,seatWaitlisted?}`。state为 pending/paid/expired/cancelled/paid_review/refund_pending/refunded；paid_review说明收到有效签名款项但需要管理员人工核对，不覆盖现有新权益；`cancelled` 为本人取消或账号停用/删除时取消的待付单，晚到的真实付款转 `paid_review`。
 - 再次兑换门槛：剩余真实毫秒 `<30天` OR 剩余字节 `<10000000000`。新权益覆盖、非叠加。限兑按目标权益与当前计数周期检查，不因旧 `trial` 标记增加额外终身限制；`currentHoldersOnly` 另要求当前有效且同权益。每用户仅一个未过期待处理记录，30 分钟有效。
-- `GET /api/admin/plans`、`POST /api/admin/plans`、`PUT/DELETE /api/admin/plans/{id}`。保存体是 Plan 字段（创建省略 id/version/createdAt），`priceCents % 100 == 0`。兑换记录引用阻止删除，下架通过 `enabled:false`。
+- `GET /api/admin/plans`、`POST /api/admin/plans`、`PUT/DELETE /api/admin/plans/{id}`。保存体是 Plan 字段（创建省略 id/version/createdAt），`priceCents % 100 == 0`。兑换记录引用阻止删除，下架通过 `enabled:false`。`maxActiveHolders`：`POST` 缺省或 `null` 为 0；`PUT` 缺省或 `null` 沿用事务内旧值（旧页面保存其他字段不会清除上限），只有显式整数 0 才解除；字符串、小数、负数或超过 1000000 返回 400。保存与 `plans.save` 审计同一事务提交。
 - `GET /api/admin/cards` → `{cards:[{id,code,amountCents,status,batch,usedBy?,usedByEmail?,createdAt,usedAt?}]}`，完整 code，仅管理员可枚举。默认排除 archived；`?status=archived` 查看已归档，`?status=all` 查看全部，也可按 active/disabled/used 筛选。删除已用兑换码是归档，不删除兑换幂等或账本记录。
 - `POST /api/admin/cards` 输入 `{count,amountCents,batch}`，count 1–1000，返回完整cards。
 - `POST /api/admin/cards/batch` 输入 `{ids,action:"enable"|"disable"|"delete"|"export"}` → `{ok:true,cards}`。已使用兑换码不可再启用，删除转 archived；未用可删除。code 在数据库用 AES-GCM 密文，兑换匹配 SHA256。
-- `GET /api/admin/orders` → `{orders}`，额外返回每单userEmail；普通订单列表不返回其他用户信息。
+- `GET /api/admin/orders` → `{orders}`，额外返回每单userEmail 与读取时计算的 `seatWaitlisted`；对所有订单一律不返回 `paymentUrl`，管理页不显示“继续兑换”。普通订单列表不返回其他用户信息。
 
 ## 易支付
 
@@ -25,7 +28,7 @@
 - `GET /api/admin/payment-channels` → `{channels:[{id,name,version,type,gateway,merchantId,enabled,configured,notifyUrl,returnUrlTemplate}]}`。秘密永不回显。两个地址由 HTTPS `PUBLIC_URL` 自动生成，后台只读显示并可复制；每笔下单自动传入实际 `notify_url`、`return_url`，无需填写可编辑的通知地址。`returnUrlTemplate` 中 `{orderId}` 会替换为实际订单号，模板本身不是付款链接。普通用户渠道列表不提供这两个管理字段。
 - `POST /api/admin/payment-channels`、`PUT /api/admin/payment-channels/{id}` 输入 `{name,version:"v1"|"v2",type:"alipay"|"wxpay",gateway,merchantId,enabled,merchantKey?,privateKey?,platformPublicKey?}`。v1用merchantKey；v2用后两个RSA PEM/base64字段。留空保留同版本旧秘密；版本切换须补全。网关和PUBLIC_URL必须HTTPS。
 - `DELETE /api/admin/payment-channels/{id}`，有订单引用时阻止删除。
-- `GET/POST /api/payments/epay/{channel}/notify` 仅真实异步签名通知履约。返回纯文本success/fail。v1 MD5，v2 RSA SHA256；核验商户、渠道、订单、交易号、金额、状态和CNY（协议缺currency时绑定订单CNY）。重复幂等，交易号不能跨订单复用，晚到或权益变更转paid_review。
+- `GET/POST /api/payments/epay/{channel}/notify` 仅真实异步签名通知履约。返回纯文本success/fail。v1 MD5，v2 RSA SHA256；核验商户、渠道、订单、交易号、金额、状态和CNY（协议缺currency时绑定订单CNY）。重复幂等，交易号不能跨订单复用。`pending`、`expired`、`cancelled` 可接收首次有效付款；已取消、超时、账号失效、维护、邮箱、策略、限兑、权益版本、再次兑换门槛或本单尚未获配席位时写入具体 `reviewReason`、首次 `paidAt`、`tradeNo` 与 `paid_review` 并返回 success。符合条件时把预占与权益履约一起提交；履约在校验阶段返回的业务错误同样转 `paid_review`。`fail` 只用于验签或参数失败、存储写入失败与整站备份门禁，网关稍后重试。取消与回调争用同一事务锁：取消先提交则晚到付款转核对，付款先提交则取消返回 409。
 - 同步返回入口为 `PUBLIC_URL/?order={实际订单号}`。网页保留登录后的订单目标，只通过需认证且校验本人归属的 `GET /api/orders/{id}` 展示状态；不信任返回查询参数中的支付状态或签名，不通过同步回跳入账。在线订单创建弹窗与返回页均支持最多13次、间隔5秒的本地订单查询，单次请求10秒超时；终态、错误或次数耗尽停止自动查询，仍可手动刷新。`paid` 才刷新账户权益，`paid_review`、`expired`、待通知和查询错误明确区分。这里不是向支付平台主动查单。
 - 当前支付交互是已签名的真实网页跳转 `/submit.php` 或 `/api/pay/submit`；二维码API、主动查询、退款自动化尚未接入，不能显示演示二维码或“测试支付成功”。
 
