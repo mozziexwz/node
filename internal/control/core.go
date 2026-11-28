@@ -302,6 +302,13 @@ func (a *App) Authenticate(next http.Handler) http.Handler {
 				return
 			}
 		}
+		// Gateway callbacks are server-to-server and authenticated only by
+		// their signature: no session, origin or CSRF token decides a payment,
+		// even when a browser cookie happens to be attached.
+		if api && paymentNotifyPath(r) {
+			next.ServeHTTP(w, r)
+			return
+		}
 		unsafe := r.Method != "GET" && r.Method != "HEAD" && r.Method != "OPTIONS"
 		if unsafe {
 			origin := r.Header.Get("Origin")
@@ -333,6 +340,20 @@ func (a *App) Authenticate(next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+// paymentNotifyPath matches exactly the registered
+// GET/POST /api/payments/epay/{channel}/notify routes.
+func paymentNotifyPath(r *http.Request) bool {
+	if r.Method != "GET" && r.Method != "POST" {
+		return false
+	}
+	channel, ok := strings.CutPrefix(r.URL.Path, "/api/payments/epay/")
+	if !ok {
+		return false
+	}
+	channel, ok = strings.CutSuffix(channel, "/notify")
+	return ok && channel != "" && !strings.Contains(channel, "/")
 }
 
 func remoteIP(r *http.Request) string {

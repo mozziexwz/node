@@ -283,6 +283,13 @@ func validateOfflineFinancialReferences(s *State) error {
 			return errors.New("权益在持席位上限无效")
 		}
 	}
+	for id, raw := range s.Docs["payment_conflicts"] {
+		// Amounts are kept as received: a mismatch may carry a fraction.
+		var conflict PaymentConflict
+		if json.Unmarshal(raw, &conflict) != nil || !validPaymentConflict(id, conflict) {
+			return errors.New("付款冲突记录无效")
+		}
+	}
 	for _, raw := range s.Docs["payment_trades"] {
 		var orderID string
 		if json.Unmarshal(raw, &orderID) != nil {

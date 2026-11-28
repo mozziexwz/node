@@ -24,9 +24,12 @@ if version_check_tree "$version_fixture" v0.0.0; then printf '%s\n' 'FAIL: misma
 awk '/raw.githubusercontent.com\/mozziexwz\/node\/v2.13.0\/agent.sh/ {sub("/v2.13.0/agent.sh", "/v0.2.4/agent.sh")} {print}' "$TEST_REPO/apps/web/src/admin.tsx" > "$version_fixture/apps/web/src/admin.tsx"
 if version_check_tree "$version_fixture" "$INITIAL_VERSION"; then printf '%s\n' 'FAIL: stale shared admin command accepted' >&2; exit 1; fi
 cp -- "$TEST_REPO/apps/web/src/admin.tsx" "$version_fixture/apps/web/src/admin.tsx"
+sed "s#/blob/$INITIAL_VERSION/docs/relay-recovery.md#/blob/v0.2.4/docs/relay-recovery.md#" "$TEST_REPO/apps/web/src/admin.tsx" > "$version_fixture/apps/web/src/admin.tsx"
+if version_check_tree "$version_fixture" "$INITIAL_VERSION"; then printf '%s\n' 'FAIL: stale node-maintenance help link accepted' >&2; exit 1; fi
+cp -- "$TEST_REPO/apps/web/src/admin.tsx" "$version_fixture/apps/web/src/admin.tsx"
 sed '0,/"version": "[^"]*"/s//"version": "0.2.4"/' "$TEST_REPO/apps/web/package-lock.json" > "$version_fixture/apps/web/package-lock.json"
 if version_check_tree "$version_fixture" "$INITIAL_VERSION"; then printf '%s\n' 'FAIL: stale web package-lock version accepted' >&2; exit 1; fi
-printf '%s\n' 'PASS: cross-entrypoint version defaults, actual tag mismatch, stale admin command and package-lock rejection'
+printf '%s\n' 'PASS: cross-entrypoint version defaults, actual tag mismatch, stale admin command, help link and package-lock rejection'
 export BOOTSTRAP_TEST_TRACE="$TEST_WORK/manager-args"
 export BOOTSTRAP_TEST_EXIT=0
 MOCK_LATEST_BODY=$'{\n  "tag_name": "v2.13.0"\n}'

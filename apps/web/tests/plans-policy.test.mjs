@@ -384,6 +384,8 @@ test(
         });
       if (url.pathname === "/api/payment-channels")
         return requestRoute.fulfill({ json: { channels: [] } });
+      if (url.pathname === "/api/admin/payment-conflicts")
+        return requestRoute.fulfill({ json: { conflicts: [] } });
       if (request.method() !== "GET") {
         writes.push({
           path: url.pathname,

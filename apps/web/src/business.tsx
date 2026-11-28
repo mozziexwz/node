@@ -20,6 +20,12 @@ import {
 } from "./ui";
 import { ConfigUpload, SSHFields, SSH, prepareSSH, TaskDetail } from "./tools";
 import { PaymentReturn, orderStateLabel } from "./payment-return";
+import {
+  PaymentConflicts,
+  ResolveOrderDialog,
+  orderMatches,
+  orderStateFilters,
+} from "./order-resolve";
 import { relayMemberLabel, relayNeedsRecovery } from "./relay-status";
 import { RelayStatusDetail } from "./relay-status-view";
 import { RuleVerify } from "./relay-verify";
@@ -374,7 +380,7 @@ export function Plans({
   );
 }
 // Short labels for the order table; the return page uses the longer ones.
-export function orderListLabel(o: RecordData): string {
+export function orderListLabel(o: RecordData, admin = false): string {
   if (o.state === "refunded")
     return o.resolution === "credited_wallet" ? "已转入枫叶" : "已线下退款";
   return (
@@ -384,7 +390,7 @@ export function orderListLabel(o: RecordData): string {
         fulfilled: "权益已生效",
         pending: "待兑换",
         paid_review: "待人工核对",
-        refund_pending: "线下退款处理中",
+        refund_pending: admin ? "线下退款处理中" : "退款处理中",
         expired: "已过期",
         cancelled: "已取消",
       } as Record<string, string>
@@ -404,7 +410,13 @@ export function Orders({
   const { data, error, reload } = useData(
     admin ? "/api/admin/orders" : "/api/orders",
   );
-  const [message, setMessage] = useState("");
+  const [message, setMessage] = useState(""),
+    [stateFilter, setStateFilter] = useState("all"),
+    [query, setQuery] = useState(""),
+    [resolving, setResolving] = useState<RecordData | null>(null);
+  const orders = array(data, "orders").filter(
+    (o) => !admin || orderMatches(o, stateFilter, query),
+  );
   async function cancel(o: RecordData) {
     if (
       !confirm(
@@ -441,6 +453,26 @@ export function Orders({
           }}
         />
       )}
+      {admin && (
+        <div className="form-grid" role="search" aria-label="筛选兑换记录">
+          <Select
+            label="兑换状态"
+            value={stateFilter}
+            onChange={(e) => setStateFilter(e.target.value)}
+          >
+            {orderStateFilters.map(([value, label]) => (
+              <option key={value} value={value}>
+                {label}
+              </option>
+            ))}
+          </Select>
+          <Field
+            label="兑换编号 / 邮箱 / 交易号"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+          />
+        </div>
+      )}
       <div className="card flush">
         <Table
           headers={[
@@ -452,7 +484,7 @@ export function Orders({
             "时间",
             "操作",
           ]}
-          rows={array(data, "orders").map((o) => [
+          rows={orders.map((o) => [
             <span className="mono">{o.id}</span>,
             ...(admin ? [o.userEmail || o.userId] : []),
             o.plan?.name,
@@ -465,7 +497,7 @@ export function Orders({
                     : "orange"
                 }
               >
-                {orderListLabel(o)}
+                {orderListLabel(o, admin)}
               </Badge>
               {o.state === "pending" && o.seatWaitlisted && (
                 <Badge tone="red">等待空位</Badge>
@@ -485,7 +517,13 @@ export function Orders({
             </>,
             date(o.createdAt),
             admin ? (
-              "—"
+              ["paid_review", "refund_pending"].includes(o.state) ? (
+                <Button onClick={() => setResolving(o)}>
+                  {o.state === "paid_review" ? "处置" : "登记退款 / 退回"}
+                </Button>
+              ) : (
+                "—"
+              )
             ) : (
               <div className="actions">
                 {o.paymentUrl && o.state === "pending" && (
@@ -508,6 +546,18 @@ export function Orders({
           ])}
         />
       </div>
+      {admin && resolving && (
+        <ResolveOrderDialog
+          key={resolving.id}
+          order={resolving}
+          onClose={() => setResolving(null)}
+          onDone={() => {
+            setResolving(null);
+            reload();
+          }}
+        />
+      )}
+      {admin && <PaymentConflicts />}
     </>
   );
 }

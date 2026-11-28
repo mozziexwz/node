@@ -1096,11 +1096,10 @@ func (a *App) adminUser(w http.ResponseWriter, r *http.Request) {
 		}
 		delete(s.Users, id)
 		revokeSessions(s, id)
-		for _, collection := range []string{"email_challenges", "sessions"} {
-			for key := range s.Docs[collection] {
-				if c, ok := LoadDoc[emailChallenge](s, collection, key); ok && c.Owner == id {
-					DeleteDoc(s, collection, key)
-				}
+		// Sessions were already revoked above; only challenges live in Docs.
+		for key := range s.Docs["email_challenges"] {
+			if c, ok := LoadDoc[emailChallenge](s, "email_challenges", key); ok && c.Owner == id {
+				DeleteDoc(s, "email_challenges", key)
 			}
 		}
 		return identityAudit(s, actor.ID, "user.delete", id, "")

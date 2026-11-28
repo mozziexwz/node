@@ -304,6 +304,8 @@ func memberOrderView(s *State, userID string, o Order) orderView {
 // and every other payment condition still holds.
 func memberOrderViewWithUsage(s *State, userID string, o Order, usage *planSeatUsage) orderView {
 	waitlisted := o.State == "pending" && usage.seatWaitlisted(o.ID)
+	// Who handled a manual settlement, and how, is administrator data.
+	o.ResolvedBy, o.ResolutionNote, o.RefundReference, o.RefundLockedBy, o.RefundLockedAt = "", "", "", "", 0
 	ch, ok := LoadDoc[PaymentChannel](s, "payment_channels", o.ChannelID)
 	if waitlisted || !onlinePaymentAllowed(s, userID) || o.State != "pending" || o.ExpiresAt <= usage.now || !ok || !ch.Enabled ||
 		(ch.Type == "alipay" && !boolSetting(s, "payali")) || (ch.Type == "wxpay" && !boolSetting(s, "paywx")) {
@@ -464,35 +466,70 @@ func (a *App) paymentNotify(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "fail", 400)
 		return
 	}
+	outTradeNo, tradeNo := values.Get("out_trade_no"), values.Get("trade_no")
+	reject := func(reason string) {
+		commerceLog().Warn("payment callback rejected", paymentLogAttrs(ch.ID, outTradeNo, tradeNo, reason)...)
+		http.Error(w, "fail", 400)
+	}
 	secrets, err := a.paymentSecrets(ch)
 	if err == nil {
 		err = paymentVerify(values, ch.Version, secrets)
 	}
-	amount, amountErr := paymentCents(values.Get("money"))
-	if err != nil || amountErr != nil || values.Get("pid") != ch.MerchantID || values.Get("trade_status") != "TRADE_SUCCESS" || values.Get("type") != ch.Type || values.Get("trade_no") == "" || (values.Get("currency") != "" && strings.ToUpper(values.Get("currency")) != "CNY") {
-		http.Error(w, "fail", 400)
+	if err != nil {
+		reject("verify_failed")
 		return
 	}
+	if values.Get("pid") != ch.MerchantID || values.Get("type") != ch.Type || values.Get("trade_status") != "TRADE_SUCCESS" {
+		reject("merchant_or_status_mismatch")
+		return
+	}
+	amount, amountErr := paymentCents(values.Get("money"))
+	if amountErr != nil || tradeNo == "" {
+		reject("invalid_parameters")
+		return
+	}
+	currency := strings.ToUpper(values.Get("currency"))
+	outcome := ""
 	err = a.Store.Update(func(s *State) error {
 		// Status, validity and seats are all judged at one time under the lock.
 		now := time.Now().UnixMilli()
-		o, ok := LoadDoc[Order](s, "orders", values.Get("out_trade_no"))
-		if !ok || o.ChannelID != ch.ID || o.AmountCents != amount || o.Currency != "CNY" {
-			return errors.New("order mismatch")
+		o, ok := LoadDoc[Order](s, "orders", outTradeNo)
+		tradeKey := ch.ID + ":" + tradeNo
+		conflict := ""
+		switch {
+		case !ok:
+			conflict = "order_missing"
+		case o.ChannelID != ch.ID:
+			conflict = "channel_mismatch"
+		case o.AmountCents != amount:
+			conflict = "amount_mismatch"
+		case currency != "" && currency != "CNY" || o.Currency != "CNY":
+			conflict = "currency_mismatch"
 		}
-		tradeKey := ch.ID + ":" + values.Get("trade_no")
-		if existing, ok := LoadDoc[string](s, "payment_trades", tradeKey); ok && existing != o.ID {
-			return errors.New("trade reused")
-		}
-		switch o.State {
-		case "paid", "paid_review", "refund_pending", "refunded":
-			if o.TradeNo != values.Get("trade_no") {
-				return errors.New("trade mismatch")
+		if conflict == "" {
+			if existing, found := LoadDoc[string](s, "payment_trades", tradeKey); found && existing != o.ID {
+				conflict = "trade_reused"
 			}
-			return nil
-		case "pending", "expired", "cancelled":
-		default:
-			return errors.New("invalid order state")
+		}
+		if conflict == "" {
+			switch o.State {
+			case "paid", "paid_review", "refund_pending", "refunded":
+				if o.TradeNo == tradeNo {
+					// A replay keeps the settlement, lock, PaidAt and ledger.
+					outcome = "replay"
+					return nil
+				}
+				conflict = "trade_mismatch"
+			case "pending", "expired", "cancelled":
+			default:
+				return errors.New("invalid order state")
+			}
+		}
+		if conflict != "" {
+			// A verified payment that cannot be bound to this order is kept
+			// for an offline refund instead of failing into gateway retries.
+			outcome = conflict
+			return recordPaymentConflict(s, ch.ID, tradeNo, outTradeNo, amount, currency, conflict, now)
 		}
 		// The seat usage is computed before this order changes; the order is
 		// judged in the queue it was waiting in.
@@ -515,15 +552,28 @@ func (a *App) paymentNotify(w http.ResponseWriter, r *http.Request) {
 			o.State = "paid_review"
 			o.ReviewReason = reason
 			o.PaymentURL = ""
+			outcome = "paid_review"
 			if err := SaveDoc(s, "orders", o.ID, o); err != nil {
 				return err
 			}
+		} else {
+			outcome = "paid"
 		}
 		return SaveDoc(s, "payment_trades", tradeKey, o.ID)
 	})
 	if err != nil {
-		http.Error(w, "fail", 400)
+		reason := "storage_failed"
+		if errors.Is(err, ErrBackupPauseActive) {
+			reason = "backup_paused"
+		}
+		reject(reason)
 		return
+	}
+	switch outcome {
+	case "paid", "replay":
+		commerceLog().Info("payment callback settled", paymentLogAttrs(ch.ID, outTradeNo, tradeNo, outcome)...)
+	default:
+		commerceLog().Warn("payment callback needs review", paymentLogAttrs(ch.ID, outTradeNo, tradeNo, outcome)...)
 	}
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")

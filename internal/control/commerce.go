@@ -107,13 +107,22 @@ type Order struct {
 	RedemptionCountEpoch int64  `json:"redemptionCountEpoch"`
 	ReviewReason         string `json:"reviewReason,omitempty"`
 	CancelledAt          int64  `json:"cancelledAt,omitempty"`
+	// Manual settlement of a paid_review order (see commerce_resolve.go).
+	ResolvedAt      int64  `json:"resolvedAt,omitempty"`
+	ResolvedBy      string `json:"resolvedBy,omitempty"`
+	Resolution      string `json:"resolution,omitempty"`
+	ResolutionNote  string `json:"resolutionNote,omitempty"`
+	RefundReference string `json:"refundReference,omitempty"`
+	RefundLockedAt  int64  `json:"refundLockedAt,omitempty"`
+	RefundLockedBy  string `json:"refundLockedBy,omitempty"`
 }
 
 // orderView is a response-only copy. seatWaitlisted is computed at read time
 // and never persisted or accepted from a client.
 type orderView struct {
 	Order
-	SeatWaitlisted bool `json:"seatWaitlisted,omitempty"`
+	SeatWaitlisted bool               `json:"seatWaitlisted,omitempty"`
+	ResolveCheck   *orderResolveCheck `json:"resolveCheck,omitempty"`
 }
 
 // commerceStatusError carries an explicit HTTP status out of a transaction.
@@ -195,7 +204,17 @@ func commerceID() string {
 }
 func commerceHash(v string) string { h := sha256.Sum256([]byte(v)); return hex.EncodeToString(h[:]) }
 func commerceAudit(s *State, user, action, object string) error {
-	if err := SaveDoc(s, "commerce_audit", commerceID(), map[string]any{"userId": user, "action": action, "objectId": object, "createdAt": time.Now().UnixMilli()}); err != nil {
+	return commerceAuditNote(s, user, action, object, "")
+}
+
+// commerceAuditNote also keeps the administrator's note; notes stay in the
+// audit and admin views and never reach logs or member responses.
+func commerceAuditNote(s *State, user, action, object, note string) error {
+	entry := map[string]any{"userId": user, "action": action, "objectId": object, "createdAt": time.Now().UnixMilli()}
+	if note != "" {
+		entry["note"] = note
+	}
+	if err := SaveDoc(s, "commerce_audit", commerceID(), entry); err != nil {
 		return err
 	}
 	pruneAudit(s, "commerce_audit")
@@ -356,7 +375,10 @@ func fulfillOrderWithOptions(s *State, o *Order, u *User, now int64, opts fulfil
 		u.RateMbps = o.Plan.RateMbps
 	}
 	o.State = "paid"
-	o.PaidAt = now
+	// A manual fulfillment keeps the time the money was first received.
+	if o.PaidAt == 0 {
+		o.PaidAt = now
+	}
 	nextEntitlementVersion := entitlementVersion(s, u.ID) + 1
 	if err := resetUserRuleTraffic(s, u.ID, nextEntitlementVersion); err != nil {
 		return err
@@ -410,6 +432,9 @@ func (a *App) RegisterCommerce(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/admin/cards", a.commerceGenerateCards)
 	mux.HandleFunc("POST /api/admin/cards/batch", a.commerceBatchCards)
 	mux.HandleFunc("GET /api/admin/orders", a.commerceOrders)
+	mux.HandleFunc("POST /api/admin/orders/{id}/resolve", a.commerceResolveOrder)
+	mux.HandleFunc("GET /api/admin/payment-conflicts", a.paymentConflicts)
+	mux.HandleFunc("POST /api/admin/payment-conflicts/{id}/resolve", a.resolvePaymentConflict)
 	a.registerPayments(mux)
 }
 func (a *App) commercePlans(w http.ResponseWriter, r *http.Request) {
@@ -892,11 +917,12 @@ func (a *App) commerceBatchCards(w http.ResponseWriter, r *http.Request) {
 func (a *App) commerceOrders(w http.ResponseWriter, r *http.Request) {
 	admin := strings.HasPrefix(r.URL.Path, "/api/admin/")
 	u, err := a.User(r)
-	if admin {
-		u, err = a.Admin(r)
-	}
 	if err != nil {
 		commerceError(w, 401, err)
+		return
+	}
+	if admin && u.Role != "admin" {
+		commerceError(w, 403, errors.New("仅管理员可执行此操作"))
 		return
 	}
 	out := []orderView{}
@@ -926,7 +952,7 @@ func adminOrderView(s *State, o Order, usage *planSeatUsage) orderView {
 		o.UserEmail = user.Email
 	}
 	o.PaymentURL = ""
-	return orderView{Order: o, SeatWaitlisted: o.State == "pending" && usage.seatWaitlisted(o.ID)}
+	return orderView{Order: o, SeatWaitlisted: o.State == "pending" && usage.seatWaitlisted(o.ID), ResolveCheck: orderResolveView(s, o, usage)}
 }
 
 func (a *App) commerceOrder(w http.ResponseWriter, r *http.Request) {

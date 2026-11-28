@@ -20,7 +20,16 @@
 - `GET /api/admin/cards` → `{cards:[{id,code,amountCents,status,batch,usedBy?,usedByEmail?,createdAt,usedAt?}]}`，完整 code，仅管理员可枚举。默认排除 archived；`?status=archived` 查看已归档，`?status=all` 查看全部，也可按 active/disabled/used 筛选。删除已用兑换码是归档，不删除兑换幂等或账本记录。
 - `POST /api/admin/cards` 输入 `{count,amountCents,batch}`，count 1–1000，返回完整cards。
 - `POST /api/admin/cards/batch` 输入 `{ids,action:"enable"|"disable"|"delete"|"export"}` → `{ok:true,cards}`。已使用兑换码不可再启用，删除转 archived；未用可删除。code 在数据库用 AES-GCM 密文，兑换匹配 SHA256。
-- `GET /api/admin/orders` → `{orders}`，额外返回每单userEmail 与读取时计算的 `seatWaitlisted`；对所有订单一律不返回 `paymentUrl`，管理页不显示“继续兑换”。普通订单列表不返回其他用户信息。
+- `GET /api/admin/orders` → `{orders}`，额外返回每单userEmail 与读取时计算的 `seatWaitlisted`；对所有订单一律不返回 `paymentUrl`，管理页不显示“继续兑换”。未登录 401，已登录非管理员 403。`paid_review` 行另返回实时 `resolveCheck:{fulfillable,reason?,seatShortage,activeHolders,reservedSeats,maxActiveHolders,currentPlanId?,currentPlanName?}`，供处置弹窗展示原权益、当前权益、核对原因与席位判定。普通订单列表不返回其他用户信息。
+- **异常付款处置** `POST /api/admin/orders/{id}/resolve`，仅管理员，输入 `{action,note,refundReference?,forceExceedSeats?}`。`note` 去首尾空白后 2–200 字符。写锁内重新读取订单和原用户，按前置状态执行，权益或流水、订单状态、操作人、备注与 `order.resolve.<action>` 审计同一事务提交；成功 200 返回管理员订单视图，前置状态不符或处置已结束 409，并发请求最多一次生效。线下退款强制两阶段：先锁定，再去网关退款，取得凭证后结案。
+  - `fulfill`（`paid_review` → `paid`，`resolution:"fulfilled"`）：原用户存在且 `active`，订单 `entitlementVersion` 等于账号当前版本（用户已换权益时即使勾选超额也只能转枫叶或线下退款），重新检查维护、邮箱、再次兑换门槛、当前权益策略、限兑与当前席位（`seatNew`）。权益期限从实际发放时刻计算，保留首次 `paidAt`，处理时间写 `resolvedAt`。席位不足时只有显式 `forceExceedSeats:true` 才放行席位这一项，并额外写审计 `order.resolve.fulfill.force_exceed_seats`；其他条件不满足 409。维护期间暂停。
+  - `credit_wallet`（`paid_review` → `refunded`，`resolution:"credited_wallet"`）：只记入原 `userId` 的现存 `active` 账户，`appendLedger` 一笔正额 `refund_wallet`，金额 `amountCents`，引用订单 ID，会员可见摘要固定“异常付款转入枫叶”。账号已删除、已停用或余额溢出 409（走线下退款）。
+  - `start_offline_refund`（`paid_review` → `refund_pending`）：去网关退款**之前**必须先锁定，记录 `refundLockedAt`、`refundLockedBy` 与备注；可用于原用户已删除或已停用的订单。锁定期间 `fulfill`、`credit_wallet` 与重复锁定均 409。
+  - `complete_offline_refund`（`refund_pending` → `refunded`，`resolution:"refunded_offline"`）：必须提交独立字段 `refundReference`（外部退款单号或凭证，去首尾空白后 4–128 字符），保留原交易号；退款结果不明时严禁结案。
+  - `reopen_review`（`refund_pending` → `paid_review`）：仅在核实尚未在网关发起退款（或网关明确拒退且资金未退回）时使用，清空锁定人与时间，保留 `reviewReason` 与 `paidAt`。
+  - `refundReference` 只用于 `complete_offline_refund`，`forceExceedSeats` 只用于 `fulfill`，其他动作携带返回 400。维护期间可处理 `credit_wallet`、`start_offline_refund`、`complete_offline_refund` 与 `reopen_review`，仅 `fulfill` 等待解除维护；整站备份冻结 503。
+  - Order 另有 `resolvedAt?,resolvedBy?,resolution?,resolutionNote?,refundReference?,refundLockedAt?,refundLockedBy?`；会员视图（列表、详情、创建、取消、回跳）移除 `resolvedBy`、`resolutionNote`、`refundReference`、`refundLockedBy`、`refundLockedAt`，只保留 `resolution` 用于区分“已转入枫叶”与“已线下退款”。
+- **付款冲突记录** `GET /api/admin/payment-conflicts[?state=open|resolved|all]` → `{conflicts:[{id,channelId,tradeNo,outTradeNo,truncated?,amountCents,currency,reason,state:"open"|"resolved",firstSeenAt,lastSeenAt,count,resolvedAt?,resolvedBy?,resolutionNote?,refundReference?}]}`；`POST /api/admin/payment-conflicts/{id}/resolve` 输入 `{note,refundReference}`（规则同上），仅 `state=="open"` 可结案，并发或重复结案 409，同一事务写审计 `payment_conflict.resolve`。`id` 为 `commerceHash(channelId+":"+tradeNo)`（按完整原始交易号计算的 64 位十六进制）；`tradeNo`、`outTradeNo` 超过 128 字节的部分截断并记 `truncated:true`，任何长度都不拒收。重复通知只累加 `count`、更新 `lastSeenAt`，不覆写首次字段，也不把已结案记录重开。`amountCents` 可为非整元（金额不符时按收到的金额记录）。该集合属于财务集合，不进入网页安全恢复白名单，离线恢复校验其结构。
 
 ## 易支付
 
@@ -28,9 +37,10 @@
 - `GET /api/admin/payment-channels` → `{channels:[{id,name,version,type,gateway,merchantId,enabled,configured,notifyUrl,returnUrlTemplate}]}`。秘密永不回显。两个地址由 HTTPS `PUBLIC_URL` 自动生成，后台只读显示并可复制；每笔下单自动传入实际 `notify_url`、`return_url`，无需填写可编辑的通知地址。`returnUrlTemplate` 中 `{orderId}` 会替换为实际订单号，模板本身不是付款链接。普通用户渠道列表不提供这两个管理字段。
 - `POST /api/admin/payment-channels`、`PUT /api/admin/payment-channels/{id}` 输入 `{name,version:"v1"|"v2",type:"alipay"|"wxpay",gateway,merchantId,enabled,merchantKey?,privateKey?,platformPublicKey?}`。v1用merchantKey；v2用后两个RSA PEM/base64字段。留空保留同版本旧秘密；版本切换须补全。网关和PUBLIC_URL必须HTTPS。
 - `DELETE /api/admin/payment-channels/{id}`，有订单引用时阻止删除。
+- `GET/POST /api/payments/epay/{channel}/notify` 精确匹配后先执行整站备份门禁（503），再交给签名处理器；该端点独立于浏览器会话，即使带 Cookie 也不使用会话身份、浏览器来源或会话 CSRF 令牌认定付款（其他 API 写请求照常检查来源与 CSRF）。验签、商户、渠道与 `trade_status` 通过后：订单不存在（`order_missing`）、属于其他渠道（`channel_mismatch`）、金额不符（`amount_mismatch`）、币种不符（`currency_mismatch`，从事务前预检移入此路径）、交易号已用于其他订单（`trade_reused`）、同单收到不同交易号（`trade_mismatch`）均写入 `payment_conflicts` 并在提交后返回 success，不修改订单、流水与 `payment_trades`；金额字段无法解析仍按参数失败返回 fail。`paid`、`paid_review`、`refund_pending`、`refunded` 收到相同交易号的重放返回 success，保留处理结果、锁状态、原 `paidAt` 与原流水。结构化日志只记录限长的 `channelId`、`outTradeNo`、`tradeNo` 与原因码（如 `verify_failed`、`order_missing`、`amount_mismatch`、`trade_reused`），不写密钥、签名、完整表单或管理员备注。
 - `GET/POST /api/payments/epay/{channel}/notify` 仅真实异步签名通知履约。返回纯文本success/fail。v1 MD5，v2 RSA SHA256；核验商户、渠道、订单、交易号、金额、状态和CNY（协议缺currency时绑定订单CNY）。重复幂等，交易号不能跨订单复用。`pending`、`expired`、`cancelled` 可接收首次有效付款；已取消、超时、账号失效、维护、邮箱、策略、限兑、权益版本、再次兑换门槛或本单尚未获配席位时写入具体 `reviewReason`、首次 `paidAt`、`tradeNo` 与 `paid_review` 并返回 success。符合条件时把预占与权益履约一起提交；履约在校验阶段返回的业务错误同样转 `paid_review`。`fail` 只用于验签或参数失败、存储写入失败与整站备份门禁，网关稍后重试。取消与回调争用同一事务锁：取消先提交则晚到付款转核对，付款先提交则取消返回 409。
 - 同步返回入口为 `PUBLIC_URL/?order={实际订单号}`。网页保留登录后的订单目标，只通过需认证且校验本人归属的 `GET /api/orders/{id}` 展示状态；不信任返回查询参数中的支付状态或签名，不通过同步回跳入账。在线订单创建弹窗与返回页均支持最多13次、间隔5秒的本地订单查询，单次请求10秒超时；终态、错误或次数耗尽停止自动查询，仍可手动刷新。`paid` 才刷新账户权益，`paid_review`、`expired`、待通知和查询错误明确区分。这里不是向支付平台主动查单。
-- 当前支付交互是已签名的真实网页跳转 `/submit.php` 或 `/api/pay/submit`；二维码API、主动查询、退款自动化尚未接入，不能显示演示二维码或“测试支付成功”。
+- 当前支付交互是已签名的真实网页跳转 `/submit.php` 或 `/api/pay/submit`；二维码API、主动查询、退款自动化尚未接入，不能显示演示二维码或“测试支付成功”。异常付款与付款冲突的退款由管理员在网关后台操作，面板只做锁定与登记。
 
 ## 线路管理
 

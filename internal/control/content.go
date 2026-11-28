@@ -115,7 +115,7 @@ func (a *App) listArticles(w http.ResponseWriter, r *http.Request) {
 		return nil
 	})
 	if err != nil {
-		Fail(w, 401, err.Error())
+		Fail(w, 500, "文章读取失败")
 		return
 	}
 	sortArticles(out)

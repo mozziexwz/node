@@ -221,8 +221,19 @@ func TestPaymentCallbackBoundAmountMerchantAndLatePayment(t *testing.T) {
 		values.Set("sign", sig)
 		return commerceTestRequest(mux, nil, "GET", "/api/payments/epay/channel/notify?"+values.Encode(), nil).Code
 	}
-	if send() != 400 {
-		t.Fatal("wrong amount accepted")
+	// Wrong amount: recorded as a payment conflict and acknowledged, never
+	// settled against the order.
+	if send() != 200 {
+		t.Fatal("verified wrong-amount payment not acknowledged")
+	}
+	if err := a.Store.View(func(s *State) error {
+		o, _ := LoadDoc[Order](s, "orders", "order")
+		if c, ok := LoadDoc[PaymentConflict](s, "payment_conflicts", paymentConflictID("channel", "trade")); o.State != "pending" || !ok || c.Reason != "amount_mismatch" {
+			t.Fatalf("wrong amount settled the order: %+v", o)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
 	}
 	values.Set("money", "12.34")
 	values.Set("pid", "wrong")
