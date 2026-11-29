@@ -64,7 +64,13 @@ if ($null -eq $config -or $config.socks5Port -ne $Socks5Port -or
 $profiles = @($config.profiles | Where-Object { $_.profileName -ceq $config.activeProfile })
 if ($profiles.Count -ne 1 -or [string]$profiles[0].handshakeMode -cne $ExpectedMode) { throw 'The isolated handshake mode did not match.' }
 $nodes = @($profiles[0].servers)
-if ($nodes.Count -ne 1 -or [string]$nodes[0].ipAddress -cne $ExpectedNode -or
+# Compared as addresses, so an IPv6 entry matches however the configuration spells it.
+$authorizedNode = $null; $configuredNode = $null
+if ($nodes.Count -ne 1 -or
+    -not [Net.IPAddress]::TryParse($ExpectedNode, [ref]$authorizedNode) -or
+    -not [Net.IPAddress]::TryParse([string]$nodes[0].ipAddress, [ref]$configuredNode) -or
+    $authorizedNode.AddressFamily -ne $configuredNode.AddressFamily -or
+    [Convert]::ToBase64String($authorizedNode.GetAddressBytes()) -cne [Convert]::ToBase64String($configuredNode.GetAddressBytes()) -or
     -not [string]::IsNullOrWhiteSpace([string]$nodes[0].domainName)) {
     throw 'The isolated configuration does not match the explicitly authorized node.'
 }

@@ -85,6 +85,12 @@ python -B scripts/test-msboost-fullpath.py --run --config "$privateClientJson" -
 python -B scripts/test-msboost-fullpath.py --run --config "$privateForwardClientJson" --node "$entryIp" --expected-exit "$finalIp" --target "35.155.204.207:8585" --launcher "$launcher" --core "$core" --menu
 ```
 
+入口是 IPv6 地址时（网站 v2.15.0 起的 IPv6 中转入口），`--node` 填入口的公网 IPv6，大小写和是否压缩都可以：脚本按规范写法与配置里的 `ipAddress` 比较，非公网地址按网站中转目标校验的同一份清单拒绝。出口仍是最终节点的 IPv4，必须用 `--expected-exit` 指定。旧版 BAT 的入口测速只支持 IPv4，这时不能加 `--menu`，只验收经 SOCKS5 的全程测速；到 IPv6 入口的延迟用启动器 v1.2.1 及更新版本的网络检测核对：
+
+```powershell
+python -B scripts/test-msboost-fullpath.py --run --config "$privateIpv6ClientJson" --node "$entryIpv6" --expected-exit "$finalIp" --target "35.155.204.207:8585" --launcher "$launcher" --core "$core"
+```
+
 脚本为各握手模式创建只允许当前用户及 SYSTEM 访问的临时配置，清除继承的 MIERU 配置环境，使用独立回环 SOCKS5 端口并关闭 RPC，核验监听属于本次创建的核心 PID。结束时只终止该 PID，删除自己的临时配置，并比对原 BAT、核心、输入配置、状态文件及已有核心进程。输出只含公开测量结果，不打印凭据、原始配置或核心日志。`--menu` 调用原 `Check-IpAddress` 页面，仅替换控制台输出捕获与回车等待；出口查询、入口 TCP 与全程测速仍执行真实函数。
 
 真实上线前，在干净测试 VPS 走原部署入口，核对两个服务运行、20424 仅监听回环、SOCKS5/Mieru 自测通过，再用新 BAT 查询出口、入口和游戏项。改变游戏公网目标后直接复测，无需重装节点。

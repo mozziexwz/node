@@ -4,6 +4,8 @@ Use --check for syntax-only checks without reading credentials or using network.
 Use --run only after the explicitly authorized node's v2 service has been deployed.
 For transparent forwarding, --node must match the entry IP in the supplied
 configuration; --expected-exit supplies the final node IP for actual menu checks.
+An IPv6 entry is compared in canonical form and needs --expected-exit, the final
+node's IPv4; --menu stays IPv4-only because the BAT measures IPv4 entries only.
 The supplied configuration controls credentials and the entry port; this harness
 never rewrites their values or infers which final node executes target connects. Reports
 contain results only; core configuration, credentials and raw logs never print.
@@ -41,6 +43,11 @@ DENIED_IPV4 = (
     (0xc0000000, 24), (0xc0000200, 24), (0xc0586300, 24),
     (0xc0a80000, 16), (0xc6120000, 15), (0xc6336400, 24),
     (0xcb007100, 24), (0xe0000000, 4), (0xf0000000, 4))
+# IPv6 entries: the website's relay target policy (internal/executor/validation.go).
+DENIED_IPV6 = tuple(ipaddress.IPv6Network(network) for network in (
+    "::/96", "::ffff:0:0/96", "64:ff9b::/96", "100::/64", "2001::/32", "2001:2::/48",
+    "2001:10::/28", "2001:20::/28", "2001:db8::/32", "2002::/16", "3fff::/20", "5f00::/16",
+    "fc00::/7", "fe80::/10", "fec0::/10", "ff00::/8"))
 POWERSHELL = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32/WindowsPowerShell/v1.0/powershell.exe"
 HIDDEN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 SAFE_MESSAGES = frozenset((
@@ -64,6 +71,29 @@ def public_ipv4(value):
                                    for network, prefix in DENIED_IPV4):
         raise argparse.ArgumentTypeError("Use a canonical public unicast IPv4 address")
     return value
+
+
+def public_entry(value):
+    """An entry is a canonical public IPv4, or a public IPv6 returned in canonical form."""
+    if ":" not in value:
+        return public_ipv4(value)
+    try:
+        address = ipaddress.IPv6Address(value)
+    except (ValueError, ipaddress.AddressValueError):
+        raise argparse.ArgumentTypeError("Use a public unicast IPv4 or IPv6 address")
+    if address.scope_id is not None or any(address in network for network in DENIED_IPV6):
+        raise argparse.ArgumentTypeError("Use a public unicast IPv4 or IPv6 address")
+    return str(address)
+
+
+def canonical_ip(value):
+    """The canonical text of an IP address, or None; 2001:DB8::1 and 2001:db8::1 match."""
+    if not isinstance(value, str):
+        return None
+    try:
+        return str(ipaddress.ip_address(value))
+    except ValueError:
+        return None
 
 
 def public_target(value):
@@ -153,7 +183,7 @@ def active_profile(config):
 
 def validate_authorized_node(config):
     servers = active_profile(config).get("servers", [])
-    if (len(servers) != 1 or servers[0].get("ipAddress") != NODE or
+    if (len(servers) != 1 or canonical_ip(servers[0].get("ipAddress")) != NODE or
             servers[0].get("domainName")):
         raise ValueError("The source configuration does not match the explicitly authorized entry node")
 
@@ -281,8 +311,8 @@ def main():
     action.add_argument("--check", action="store_true", help="Syntax checks only; no core, credentials or network")
     action.add_argument("--run", action="store_true", help="Run authorized live checks after v2 deployment")
     parser.add_argument("--config", type=Path, help="Explicit newly fetched private client JSON; required for --run")
-    parser.add_argument("--node", type=public_ipv4, help="Explicit authorized entry IPv4; required for --run, must match client config")
-    parser.add_argument("--expected-exit", type=public_ipv4, help="Expected actual menu exit IPv4; defaults to --node, set final node for transparent forwarding")
+    parser.add_argument("--node", type=public_entry, help="Explicit authorized entry IPv4 or IPv6; required for --run, must match client config")
+    parser.add_argument("--expected-exit", type=public_ipv4, help="Expected actual menu exit IPv4; defaults to an IPv4 --node, set final node for transparent forwarding or an IPv6 entry")
     parser.add_argument("--launcher", type=Path, required=True, help="Actual full-path BAT, read-only")
     parser.add_argument("--core", type=Path, required=True, help="Existing MSBOOST.exe, never replace or stop existing instances")
     parser.add_argument("--menu", action="store_true", help="Also run actual Check-IpAddress once for the first selected target in the first mode")
@@ -299,6 +329,11 @@ def main():
         parser.error("--launcher and --core must name existing files")
     if args.run and (args.config is None or NODE is None):
         parser.error("--run requires explicit --config and --node")
+    if NODE is not None and ":" in NODE:
+        if args.expected_exit is None:
+            parser.error("an IPv6 --node requires --expected-exit, the final node's IPv4")
+        if args.menu:
+            parser.error("--menu checks the BAT's entry latency, which measures IPv4 entries only")
     check_syntax()
     if args.check:
         print(json.dumps({"syntax_checked": True, "network_used": False, "core_started": False}))
