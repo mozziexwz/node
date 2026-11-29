@@ -1,11 +1,10 @@
-import { useEffect } from "react";
 import { array, post } from "./api";
-import { Button, Notice, Table, Badge, ErrorNotice, useData, date, bytes, AsyncForm, Check, Loading } from "./ui";
+import { Button, Notice, Table, Badge, ErrorNotice, useData, useVisibleInterval, date, bytes, AsyncForm, Check, Loading } from "./ui";
 
 export function WholeSiteBackups() {
   const { data, error, loading, reload } = useData("/api/admin/disaster-backups");
   const { data: settings, reload: reloadSettings } = useData("/api/admin/settings");
-  useEffect(() => { const timer = setInterval(reload, 15000); return () => clearInterval(timer); }, []);
+  useVisibleInterval(reload, 15000);
   const schedule = data?.schedule;
   const runs = array(data, "runs");
   const localAt = Math.max(0, ...runs.map((r) => r.localVerifiedAt || 0));

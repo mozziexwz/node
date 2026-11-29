@@ -14,6 +14,7 @@ import {
   ErrorNotice,
   AsyncForm,
   useData,
+  useVisibleInterval,
   leaves,
   date,
   gb,
@@ -602,13 +603,10 @@ export function Routes({ user }: { user: RecordData }) {
       setMessage((e as Error).message);
     }
   }
-  useEffect(() => {
-    const id = setInterval(() => {
-      reloadRules();
-      reload();
-    }, 5000);
-    return () => clearInterval(id);
-  }, []);
+  useVisibleInterval(() => {
+    reloadRules();
+    reload();
+  }, 5000);
   return (
     <>
       <Header

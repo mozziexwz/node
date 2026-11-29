@@ -83,6 +83,7 @@ func main() {
 	backups.Start(ctx)
 	app.StartCommerce(ctx)
 	app.StartEmailLog(ctx)
+	app.StartHousekeeping(ctx)
 	app.StartRelay(ctx)
 	mux.HandleFunc("GET /api/health", func(w http.ResponseWriter, r *http.Request) {
 		control.WriteJSON(w, 200, map[string]any{"status": "ok", "version": version})

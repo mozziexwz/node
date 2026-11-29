@@ -310,6 +310,26 @@ export function Modal({
     </dialog>
   );
 }
+// Polls only while the tab is visible and refreshes once when it becomes
+// visible again; a hidden tab sends nothing. The latest callback is used
+// without restarting the timer. A null interval disables polling.
+export function useVisibleInterval(callback: () => void, ms: number | null) {
+  const saved = useRef(callback);
+  saved.current = callback;
+  useEffect(() => {
+    if (ms === null) return;
+    const tick = () => {
+      if (!document.hidden) saved.current();
+    };
+    const timer = window.setInterval(tick, ms);
+    document.addEventListener("visibilitychange", tick);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", tick);
+    };
+  }, [ms]);
+}
+
 export function useData<T = RecordData>(url: string | null) {
   const [data, setData] = useState<T | null>(null),
     [error, setError] = useState(""),

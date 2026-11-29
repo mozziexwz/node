@@ -35,6 +35,7 @@ import {
   ErrorNotice,
   AsyncForm,
   useData,
+  useVisibleInterval,
   leaves,
   date,
 } from "./ui";
@@ -412,11 +413,10 @@ export function ResourcePage({ kind }: { kind: string }) {
     setEditing(row);
   }
   const rows = array(data, s.key);
-  useEffect(() => {
-    if (!["executors", "agents"].includes(kind)) return;
-    const timer = setInterval(reload, 10000);
-    return () => clearInterval(timer);
-  }, [kind]);
+  useVisibleInterval(
+    reload,
+    ["executors", "agents"].includes(kind) ? 10000 : null,
+  );
   return (
     <>
       <Header title={s.title}>
@@ -1741,13 +1741,10 @@ export function AdminRules() {
       (!route || r.routeId === route) &&
       matchesVerifyFilter(r, verifyFilter),
   );
-  useEffect(() => {
-    const timer = setInterval(() => {
-      reload();
-      reloadAccounting();
-    }, 5000);
-    return () => clearInterval(timer);
-  }, []);
+  useVisibleInterval(() => {
+    reload();
+    reloadAccounting();
+  }, 5000);
   async function change(r: RecordData, action: "pause" | "resume" | "delete") {
     if (relayNeedsRecovery(r)) {
       setMessage(

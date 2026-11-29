@@ -33,6 +33,8 @@ type Store struct {
 	// writes counts payload changes committed by this process. In-memory
 	// indexes compare it to know when they must be rebuilt.
 	writes atomic.Int64
+	// decodes counts full payload decodes, for measuring hot paths.
+	decodes atomic.Int64
 }
 
 func newState() *State {
@@ -90,6 +92,40 @@ func (s *Store) Close() error { return s.db.Close() }
 // Writes reports how many changed payloads this process has committed.
 func (s *Store) Writes() int64 { return s.writes.Load() }
 
+// Decodes reports how many times this process decoded the whole payload.
+func (s *Store) Decodes() int64 { return s.decodes.Load() }
+
+// Revision reads only the database revision, which every committed payload
+// change increments, including writes made by another process.
+func (s *Store) Revision() (int64, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	var revision int64
+	err := s.db.QueryRowContext(ctx, "SELECT revision FROM control_state WHERE id=1").Scan(&revision)
+	return revision, err
+}
+
+// Snapshot decodes a private copy of the state together with the revision
+// of that same row, read in one statement.
+func (s *Store) Snapshot() (*State, int64, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	var raw string
+	var revision int64
+	if err := s.db.QueryRowContext(ctx, "SELECT revision, payload FROM control_state WHERE id=1").Scan(&revision, &raw); err != nil {
+		return nil, 0, err
+	}
+	state := newState()
+	s.decodes.Add(1)
+	if err := json.Unmarshal([]byte(raw), state); err != nil {
+		return nil, 0, fmt.Errorf("decode persisted state: %w", err)
+	}
+	if state.Users == nil || state.Sessions == nil || state.Settings == nil || state.Docs == nil {
+		return nil, 0, errors.New("incomplete persisted database state")
+	}
+	return state, revision, nil
+}
+
 func (s *Store) View(fn func(*State) error) error   { return s.transaction(false, fn) }
 func (s *Store) Update(fn func(*State) error) error { return s.transaction(true, fn) }
 
@@ -133,6 +169,7 @@ func (s *Store) transactionWithBackupPause(write, gateOperation bool, fn func(*S
 		return err
 	}
 	state := newState()
+	s.decodes.Add(1)
 	if err = json.Unmarshal([]byte(raw), state); err != nil {
 		return fmt.Errorf("decode persisted state: %w", err)
 	}

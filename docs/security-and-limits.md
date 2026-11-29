@@ -65,6 +65,8 @@
 ## 数据层与验收边界
 
 - 支持SQLite与PostgreSQL连接。当前业务状态存于单行JSON文档，SQLite使用BEGIN IMMEDIATE、PostgreSQL使用FOR UPDATE配合事务串行化读改写，已覆盖低并发正确性测试。不是独立关系表、行级财务账本分区或大规模查询索引架构。
+- **鉴权只读索引**：非公开 API 请求先读 `control_state.revision`，未变化时直接用内存中的不可变索引（整站备份门禁、会话和对应用户）判断门禁与身份，变化时在同一条语句里读出 `revision, payload` 重建；会话有效期每次按当前时间检查。另一进程写入的门禁、撤销的会话或停用的账号在下一次请求即可见。普通 `Store.View/Update` 仍各自解码私有快照，恢复预演对快照的临时修改不会进入索引；所有写事务仍在数据库锁内检查门禁。实测（Windows 本机，SQLite，2000 会员、6000 订单）：稳定请求每次解码次数由 2 降为 0，单请求耗时约 28 ms 降至约 1.7 ms。
+- **定时清理范围**：通用的每小时清理只删除 `ExpiresAt < now-1h` 的 `email_challenges`，不删除有效验证码。`relay_v2_command_history`、`relay_v2_retired_instances`、`tasks`、`task_operations`、`task_idempotency`、`cleanup_consumed` 以及 `orders`、`ledger`、`cards`、`order_requests`、`redeem_requests`、`payment_trades`、`payment_conflicts` 按各自生命周期保留，不按条数或终态通用删除。
 - **尚未完成**按用户/任务/订单/流水/流量分表迁移、1000用户容量和持续负载测试、多实例高可用、长时间流量/数据库增长压测、PostgreSQL独立部署并发压测，以及完整权限渗透与浏览器XSS专项审计。不能宣称已具备1000用户生产容量。
 - 部署 MSBOOST 和升级节点在客户自有 VPS 上配置 fail2ban 保护 SSH：同一 IP 15 分钟内 5 次失败封禁 1 天，再犯翻倍，最长 1 周，只封 SSH 端口。白名单为回环地址、全部在用执行机的公网连接 IP 和本次 SSH 的来源地址（本地版为本机来源地址的 /16），并且先于软件包写入。只写带标记的 `/etc/fail2ban/jail.d/zz-msboost.conf` 和 `/etc/fail2ban/fail2ban.d/zz-msboost.conf`，优先级低于 `jail.local`；服务器已有自己的 fail2ban 配置时不安装也不改动。失败时撤回本次改动，任务继续并如实报告 `unavailable` 或 `review_required`，不假报已启用；卸载不删除 fail2ban。白名单里的执行机不受这层限制，针对同一台 VPS 的密码尝试仍受任务限频和 SSH 指纹核对约束。自备中转、前置机和中转码不配置 fail2ban。
 - 自动化覆盖范围必须以对应版本的实际测试结果为准；测试文件存在不等于已经运行通过。商务边界、并发兑换码、支付通知、目标认证、入口隐私、IPv6、监听 ACK、流量计量、恢复防回滚，以及密码、续兑/体验限制、排序、随机端口、流量重置、诊断、等级、清理、工单和 BBR 等功能，都须以目标版本的 CI 和现场验收记录核对。
