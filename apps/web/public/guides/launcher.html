@@ -1100,6 +1100,15 @@ main { min-width: 0; }
     <div class="card"><b><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20"/><path d="M2 12h20"/></svg>到游戏整体高</b><p>多半是节点 VPS 离游戏服务器太远，换一台离游戏服务器更近的 VPS。</p></div>
     <div class="card bad"><b><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><path d="M12 17h.01"/></svg>到游戏测不出来</b><p>先确认“游戏测速目标”是你玩的服务器（<a href="#game">第 6 节</a>）。仍然超时的话，可能是节点到游戏服务器的网络有问题。</p></div>
   </div>
+  <h3><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20"/><path d="M2 12h20"/></svg>IPv6 中转入口</h3>
+  <p>有的中转线路入口是 IPv6 地址，「节点配置」页的入口会带方括号显示，例如 <code>[2001:db8::1]:443</code>。启动器 v1.2.1 起，网络检测能测出到这类入口的延迟。</p>
+  <ul>
+    <li><b>这台电脑要有 IPv6。</b>入口是 IPv6 时，电脑要能上 IPv6 网络才连得上中转。宽带没有 IPv6，或者路由器没开 IPv6，都连不上。</li>
+    <li><b>没有 IPv6 时</b>，开始加速和网络检测都会提示“本机没有可用的 IPv6 网络，无法连接 IPv6 中转入口；请换用 IPv4 线路或开启本机/路由器的 IPv6”。这时换一条入口是 IPv4 的线路，或者在路由器和电脑上开启 IPv6 后再试。</li>
+    <li><b>“当前到游戏服务器 IPv4”仍然显示 IPv4，这是正常的。</b>IPv6 只用在这台电脑到中转这一段，游戏看到的还是你节点的 IPv4。</li>
+    <li>入口是域名时，启动器会把它解析出的 IPv4、IPv6 地址依次试连，显示连上的那个。</li>
+    <li>旧版启动器（v1.2.0 及更早）用 IPv6 入口也能加速，只是测不出“当前到中转服务器延迟”，升级后就能测。</li>
+  </ul>
   <div class="tip"><svg class="mascot " viewBox="0 0 440 440" width="74" height="74" role="img" aria-label="小枫"><use href="#mf-body"/><ellipse cx="176" cy="226" rx="14" ry="18" fill="#2b1609"/><ellipse cx="232" cy="226" rx="14" ry="18" fill="#2b1609"/>
 <circle cx="171" cy="219" r="5.5" fill="#fff"/><circle cx="227" cy="219" r="5.5" fill="#fff"/><circle cx="180" cy="233" r="2.4" fill="#fff"/><circle cx="236" cy="233" r="2.4" fill="#fff"/><ellipse cx="148" cy="256" rx="17" ry="10" fill="#ff5f6d" opacity=".42"/><ellipse cx="260" cy="256" rx="17" ry="10" fill="#ff5f6d" opacity=".42"/><ellipse cx="204" cy="258" rx="8" ry="10" fill="#8a2a12" stroke="#2b1609" stroke-width="5"/><path d="M120 276q-26 18-30 46" stroke="#4a2511" stroke-width="13" stroke-linecap="round" fill="none"/><circle cx="89" cy="326" r="15" fill="#ffb347" stroke="#4a2511" stroke-width="8"/><path d="M290 268q36 2 58-18" stroke="#4a2511" stroke-width="13" stroke-linecap="round" fill="none"/><circle cx="352" cy="246" r="15" fill="#ffb347" stroke="#4a2511" stroke-width="8"/><circle cx="356" cy="236" r="30" fill="#dff2ff" fill-opacity=".85" stroke="#4a2511" stroke-width="9"/><path d="M378 258l26 26" stroke="#4a2511" stroke-width="16" stroke-linecap="round"/>
 <path d="M340 226q6-12 18-14" stroke="#fff" stroke-width="6" stroke-linecap="round" fill="none"/></svg><div class="bubble"><b><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/></svg>小枫说</b><p>“当前到游戏服务器 IPv4”不是你的节点 IP？先看「加速」页是不是选对了配置。用朋友的中转时，这里也应该是<b>你自己节点</b>的 IP：中转不会改变游戏出口。</p></div></div>
@@ -1226,6 +1235,10 @@ main { min-width: 0; }
     </div>
   </details>
   <details>
+    <summary><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"/><path d="M12 9v4"/><path d="M12 17h.01"/></svg>提示“本机没有可用的 IPv6 网络”</summary>
+    <div class="ans"><p>当前配置的中转入口是 IPv6 地址，而这台电脑没有能用的 IPv6 网络，所以连不上中转。换用入口是 IPv4 的线路，或者在路由器和电脑上开启 IPv6 后重试（见<a href="#check">第 5 节</a>）。</p></div>
+  </details>
+  <details>
     <summary><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><path d="M12 17h.01"/></svg>加速后延迟还是高</summary>
     <div class="ans"><p>看<a href="#check">网络检测</a>：到中转这段高，换一台线路更好的中转服务器；到游戏整体高，多半是节点 VPS 离游戏服务器太远。</p></div>
   </details>
@@ -1260,7 +1273,7 @@ main { min-width: 0; }
 <path d="M52 92l9 19 20 3-15 13 4 20-18-10-18 10 4-20-15-13 20-3z"/><path d="M362 74l6 13 14 2-10 9 3 14-13-7-12 7 2-14-10-9 14-2z"/></g>
 <circle cx="88" cy="40" r="7" fill="#ffd166"/><circle cx="330" cy="30" r="5" fill="#ffd166"/><use href="#mf-body"/><path d="M162 230q14-18 28 0M218 230q14-18 28 0" stroke="#2b1609" stroke-width="8" stroke-linecap="round" fill="none"/><ellipse cx="148" cy="256" rx="17" ry="10" fill="#ff5f6d" opacity=".42"/><ellipse cx="260" cy="256" rx="17" ry="10" fill="#ff5f6d" opacity=".42"/><path d="M187 250q17 26 34 0z" fill="#8a2a12" stroke="#2b1609" stroke-width="6" stroke-linejoin="round"/><path d="M196 262q8-6 16 0q-8 6-16 0z" fill="#ff8a7a"/><path d="M118 262q-34-30-38-74" stroke="#4a2511" stroke-width="13" stroke-linecap="round" fill="none"/><circle cx="79" cy="182" r="15" fill="#ffb347" stroke="#4a2511" stroke-width="8"/><path d="M290 262q34-30 38-74" stroke="#4a2511" stroke-width="13" stroke-linecap="round" fill="none"/><circle cx="329" cy="182" r="15" fill="#ffb347" stroke="#4a2511" stroke-width="8"/></svg>
     <div>
-      <p><b>祝游戏愉快！</b> 本指南适用于 MSBOOST 启动器 v1.2.0（截图取自 v1.1.0），界面截图中的 IP 地址都是示例。</p>
+      <p><b>祝游戏愉快！</b> 本指南适用于 MSBOOST 启动器 v1.2.1（截图取自 v1.1.0），界面截图中的 IP 地址都是示例。</p>
       <p>官网：<a href="https://msboost.de/">msboost.de</a></p>
       <p>Copyright © 2026 MSBOOST</p>
     </div>
