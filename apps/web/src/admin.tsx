@@ -220,6 +220,7 @@ const schemas: Record<string, Resource> = {
       ["ip", "连接 IP"],
       ["status", "启用状态"],
       ["online", "在线状态"],
+      ["slotUsage", "任务槽位（占用 / 总数）"],
       ["version", "程序版本"],
       ["lastSeenAt", "最后心跳"],
     ],
@@ -290,6 +291,8 @@ export function planLimitWarning(row: RecordData, next: number): string {
 
 function show(value: any, key: string, row: RecordData = {}) {
   if (key === "seatUsage") return planSeatUsage(row);
+  if (key === "slotUsage")
+    return `${Number(row.activeTasks || 0)} / ${Number(row.slots || 1)}`;
   if (key === "status")
     return (
       (

@@ -35,6 +35,7 @@ type Task struct {
 	Message         string                  `json:"message"`
 	CreatedAt       int64                   `json:"createdAt"`
 	UpdatedAt       int64                   `json:"updatedAt"`
+	ClaimedAt       int64                   `json:"claimedAt,omitempty"`
 	Idempotency     string                  `json:"-"`
 	RequestDigest   string                  `json:"-"`
 	Health          *executor.Health        `json:"health,omitempty"`
@@ -71,6 +72,10 @@ type ExecutorRecord struct {
 	Online       bool     `json:"online"`
 	Capabilities []string `json:"capabilities,omitempty"`
 	Version      string   `json:"version,omitempty"`
+	// Slots is the parallel job count the executor declared (absent: 1).
+	Slots int `json:"slots,omitempty"`
+	// ActiveTasks is computed for the admin list only.
+	ActiveTasks int `json:"activeTasks,omitempty"`
 }
 type taskEnvelope struct {
 	Job       executor.Job
@@ -79,6 +84,10 @@ type taskEnvelope struct {
 	QueuedAt  time.Time
 	ClaimedAt time.Time
 	Result    chan executor.Result
+	// Priority orders claims (see taskPriorityInteractive); Progress counts
+	// accepted phase updates.
+	Priority int
+	Progress int
 }
 type taskConfig struct {
 	Data    []byte
@@ -178,6 +187,7 @@ func (t *TaskService) Register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/executor/next", t.next)
 	mux.HandleFunc("POST /api/executor/heartbeat", t.heartbeat)
 	mux.HandleFunc("POST /api/executor/result", t.result)
+	mux.HandleFunc("POST /api/executor/progress", t.progress)
 	t.registerRelayCodes(mux)
 }
 func (t *TaskService) Start(ctx context.Context) {
@@ -296,15 +306,15 @@ func (t *TaskService) expire() {
 		}
 	}
 	for id, e := range t.envelopes {
-		limit := 5 * time.Minute
-		if !e.ClaimedAt.IsZero() {
-			limit = 45 * time.Minute
+		expired := false
+		if e.ClaimedAt.IsZero() {
+			// Unclaimed: whichever comes first of five minutes and the job's
+			// own deadline, so a short check does not linger in the queue.
+			expired = now.Sub(e.QueuedAt) >= taskQueueLimit || now.UnixMilli() >= e.Job.Deadline
+		} else {
+			expired = now.Sub(e.ClaimedAt) > 45*time.Minute
 		}
-		started := e.QueuedAt
-		if !e.ClaimedAt.IsZero() {
-			started = e.ClaimedAt
-		}
-		if now.Sub(started) > limit {
+		if expired {
 			due = append(due, expiredEnvelope{id: id, envelope: e, agentID: e.AgentID, claimedAt: e.ClaimedAt})
 		}
 	}
@@ -334,13 +344,18 @@ func (t *TaskService) expire() {
 					return err
 				}
 			}
-			v.State = "interrupted"
-			if v.Kind == "dd" {
-				v.State = "unknown"
+			if claimed {
+				v.State = "interrupted"
+				if v.Kind == "dd" {
+					v.State = "unknown"
+				}
+				v.Phase = "executor_timeout"
+				d := executor.PublicDiagnostic("executor_offline", "executor")
+				v.ErrorCode, v.Message, v.NextStep = d.Code, d.Message, d.NextStep
+			} else {
+				// Never claimed: nothing ran on the server, DD included.
+				settleQueueTimeout(&v)
 			}
-			v.Phase = "executor_timeout"
-			d := executor.PublicDiagnostic("executor_offline", "executor")
-			v.ErrorCode, v.Message, v.NextStep = d.Code, d.Message, d.NextStep
 			v.UpdatedAt = now.UnixMilli()
 			if err := SaveDoc(s, "tasks", item.id, v); err != nil {
 				return err
@@ -818,11 +833,26 @@ func (t *TaskService) create(w http.ResponseWriter, r *http.Request) {
 		Fail(w, 409, err.Error())
 		return
 	}
+	// The task is accepted even when every executor is busy; the response
+	// says so at once.
+	response := t.withQueue([]Task{job}, t.executorRecords())[0]
 	if duplicate {
-		WriteJSON(w, 200, job)
+		WriteJSON(w, 200, response)
 	} else {
-		WriteJSON(w, 202, job)
+		WriteJSON(w, 202, response)
 	}
+}
+
+func (t *TaskService) executorRecords() []ExecutorRecord {
+	var records []ExecutorRecord
+	_ = t.app.Store.View(func(s *State) error { records = ListDocs[ExecutorRecord](s, "executors"); return nil })
+	return records
+}
+
+// settleQueueTimeout ends a task no executor claimed in time.
+func settleQueueTimeout(v *Task) {
+	d := executor.PublicDiagnostic("queue_timeout", "")
+	v.State, v.Phase, v.ErrorCode, v.Message, v.NextStep, v.NeedsReview = "interrupted", "queue_timeout", d.Code, d.Message, d.NextStep, false
 }
 
 // operationsBusy is the durable busy check. It runs inside the creating
@@ -867,7 +897,9 @@ func (t *TaskService) list(w http.ResponseWriter, r *http.Request) {
 	}
 	rows := []Task{}
 	limits := map[string]TaskLimit{}
+	var executors []ExecutorRecord
 	_ = t.app.Store.View(func(s *State) error {
+		executors = ListDocs[ExecutorRecord](s, "executors")
 		for _, v := range ListDocs[Task](s, "tasks") {
 			// Relay server reads and actions are audited separately, not listed.
 			if v.UserID == u.ID && v.Kind != "fingerprint" && v.Kind != "relay-inventory" && v.Kind != "relay-manage" && v.Kind != "relay-verify" {
@@ -886,7 +918,7 @@ func (t *TaskService) list(w http.ResponseWriter, r *http.Request) {
 		rows[i].ConfigAvailable = ok && time.Now().Before(c.Expires)
 	}
 	t.mu.Unlock()
-	WriteJSON(w, 200, map[string]any{"tasks": rows, "limits": limits})
+	WriteJSON(w, 200, map[string]any{"tasks": t.withQueue(rows, executors), "limits": limits})
 }
 func (t *TaskService) get(w http.ResponseWriter, r *http.Request) {
 	u, err := t.app.User(r)
@@ -895,7 +927,12 @@ func (t *TaskService) get(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var job Task
-	if err := t.app.Store.View(func(s *State) error { job, _ = LoadDoc[Task](s, "tasks", r.PathValue("id")); return nil }); err != nil {
+	var executors []ExecutorRecord
+	if err := t.app.Store.View(func(s *State) error {
+		job, _ = LoadDoc[Task](s, "tasks", r.PathValue("id"))
+		executors = ListDocs[ExecutorRecord](s, "executors")
+		return nil
+	}); err != nil {
 		Fail(w, 500, "任务记录读取失败")
 		return
 	}
@@ -911,7 +948,7 @@ func (t *TaskService) get(w http.ResponseWriter, r *http.Request) {
 	// Administrators may audit metadata, never another user's temporary config.
 	job.ConfigAvailable = job.UserID == u.ID && ok && c.UserID == u.ID && time.Now().Before(c.Expires)
 	t.mu.Unlock()
-	WriteJSON(w, 200, job)
+	WriteJSON(w, 200, t.withQueue([]Task{job}, executors)[0])
 }
 func (t *TaskService) download(w http.ResponseWriter, r *http.Request) {
 	u, err := t.app.User(r)
@@ -1114,6 +1151,7 @@ func (t *TaskService) heartbeat(w http.ResponseWriter, r *http.Request) {
 		current.LastSeenAt = time.Now().UnixMilli()
 		current.IP = t.app.clientIP(r)
 		current.Capabilities = executorCapabilitiesFromRequest(r)
+		current.Slots = executorSlotsFromRequest(r)
 		if v := r.Header.Get("X-MSBOOST-Agent-Version"); len(v) <= 64 && v != "" && !strings.ContainsAny(v, "\x00\r\n\t ") {
 			current.Version = v
 		}
@@ -1135,6 +1173,8 @@ func (t *TaskService) heartbeat(w http.ResponseWriter, r *http.Request) {
 		Fail(w, 409, "执行机不可用")
 		return
 	}
+	// New executors enable their quick lane only while the panel says so.
+	w.Header().Set(executor.ExecutorLanesHeader, "quick")
 	WriteJSON(w, 200, map[string]bool{"ok": true})
 }
 func (t *TaskService) next(w http.ResponseWriter, r *http.Request) {
@@ -1143,36 +1183,51 @@ func (t *TaskService) next(w http.ResponseWriter, r *http.Request) {
 		agentAuthFail(w, err, "执行机令牌无效")
 		return
 	}
+	w.Header().Set(executor.ExecutorLanesHeader, "quick")
 	if a.Status == "draining" {
 		w.WriteHeader(204)
 		return
 	}
-	_ = t.app.Store.Update(func(s *State) error {
-		current, ok := LoadDoc[ExecutorRecord](s, "executors", a.ID)
-		if ok {
-			current.LastSeenAt = time.Now().UnixMilli()
-			current.IP = t.app.clientIP(r)
-			current.Capabilities = executorCapabilitiesFromRequest(r)
-			if v := r.Header.Get("X-MSBOOST-Agent-Version"); len(v) <= 64 && v != "" && !strings.ContainsAny(v, "\x00\r\n\t ") {
-				current.Version = v
+	quick := r.URL.Query().Get("lane") == "quick"
+	declared := executorCapabilitiesFromRequest(r)
+	slots := executorSlotsFromRequest(r)
+	ip := t.app.clientIP(r)
+	version := a.Version
+	if v := r.Header.Get("X-MSBOOST-Agent-Version"); len(v) <= 64 && v != "" && !strings.ContainsAny(v, "\x00\r\n\t ") {
+		version = v
+	}
+	// Several long polls per executor would otherwise rewrite the whole state
+	// on every poll; the 20-second heartbeat keeps the 90-second window fresh.
+	if time.Now().UnixMilli()-a.LastSeenAt >= 15000 || a.IP != ip || !slices.Equal(a.Capabilities, declared) || a.Version != version || max(a.Slots, 1) != slots {
+		_ = t.app.Store.Update(func(s *State) error {
+			current, ok := LoadDoc[ExecutorRecord](s, "executors", a.ID)
+			if ok {
+				current.LastSeenAt = time.Now().UnixMilli()
+				current.IP, current.Capabilities, current.Version, current.Slots = ip, declared, version, slots
+				return SaveDoc(s, "executors", a.ID, current)
 			}
-			return SaveDoc(s, "executors", a.ID, current)
-		}
-		return nil
-	})
+			return nil
+		})
+	}
 	timer := time.NewTimer(25 * time.Second)
 	defer timer.Stop()
 	ticker := time.NewTicker(300 * time.Millisecond)
 	defer ticker.Stop()
-	declared := executorCapabilitiesFromRequest(r)
 	for {
 		t.mu.Lock()
+		// A full executor gets nothing: it cannot hoard queued work.
+		if quick && t.claimedLocked(a.ID, true) >= 1 || !quick && t.claimedLocked(a.ID, false) >= slots {
+			t.mu.Unlock()
+			w.WriteHeader(204)
+			return
+		}
+		now := time.Now()
 		var next *taskEnvelope
 		for _, e := range t.envelopes {
-			if !capabilitiesSatisfy(declared, requiredCapabilities(e.Job.Request)) {
+			if !envelopeWaiting(e, now) || quick && !quickLaneKind(e.Job.Request.Kind) || !capabilitiesSatisfy(declared, requiredCapabilities(e.Job.Request)) {
 				continue
 			}
-			if e.AgentID == "" && time.Now().UnixMilli() < e.Job.Deadline && (next == nil || e.QueuedAt.Before(next.QueuedAt)) {
+			if next == nil || envelopeBefore(e, next) {
 				next = e
 			}
 		}
@@ -1194,6 +1249,8 @@ func (t *TaskService) next(w http.ResponseWriter, r *http.Request) {
 				v.State = "running"
 				v.Phase = "executing"
 				v.UpdatedAt = time.Now().UnixMilli()
+				v.ClaimedAt = v.UpdatedAt
+				v.Message = taskClaimMessage(v.Kind)
 				o, exists := LoadDoc[taskOperation](s, "task_operations", v.ID)
 				if !exists {
 					if err := saveTaskOperation(s, next); err != nil {
@@ -1307,6 +1364,14 @@ func (t *TaskService) result(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if operation.AgentID != a.ID || operation.LeaseHash != taskHash([]byte(out.Lease)) || (operation.Status != "claimed" && operation.Status != "review") || task.ID == "" || a.Status == "disabled" {
+		// The executor gave up on this job; do not let a left-over envelope
+		// occupy its slot until the claimed deadline. Durable busy checks
+		// still come from the task operation.
+		t.mu.Lock()
+		if current := t.envelopes[out.ID]; ok && current == memory && current.AgentID == a.ID && current.Job.Lease == out.Lease {
+			delete(t.envelopes, out.ID)
+		}
+		t.mu.Unlock()
 		Fail(w, 409, "任务已核对或授权失效；没有再次执行远程命令，请检查原任务记录")
 		return
 	}
@@ -1570,10 +1635,14 @@ func (t *TaskService) listExecutors(w http.ResponseWriter, r *http.Request) {
 	}
 	rows := []ExecutorRecord{}
 	_ = t.app.Store.View(func(s *State) error { rows = ListDocs[ExecutorRecord](s, "executors"); return nil })
+	t.mu.Lock()
 	for i := range rows {
 		rows[i].TokenHash = ""
 		rows[i].Online = (rows[i].Status == "active" || rows[i].Status == "draining") && rows[i].LastSeenAt > 0 && time.Now().UnixMilli()-rows[i].LastSeenAt < 90000
+		rows[i].Slots = max(rows[i].Slots, 1)
+		rows[i].ActiveTasks = t.claimedLocked(rows[i].ID, false)
 	}
+	t.mu.Unlock()
 	WriteJSON(w, 200, map[string]any{"executors": rows})
 }
 func (t *TaskService) addExecutor(w http.ResponseWriter, r *http.Request) {

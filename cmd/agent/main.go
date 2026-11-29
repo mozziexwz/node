@@ -49,7 +49,12 @@ func main() {
 		e.GostAMD64SHA256 = os.Getenv("GOST_AMD64_SHA256")
 		e.GostARM64URL = os.Getenv("GOST_ARM64_URL")
 		e.GostARM64SHA256 = os.Getenv("GOST_ARM64_SHA256")
-		err = executor.Run(ctx, *server, os.Getenv("MSBOOST_EXECUTOR_TOKEN"), e)
+		// An explicit but invalid slot count stops the service at start.
+		slots, slotErr := executor.ParseExecutorSlots(os.Getenv("MSBOOST_EXECUTOR_SLOTS"))
+		if slotErr != nil {
+			log.Fatal(slotErr)
+		}
+		err = executor.RunWithOptions(ctx, *server, os.Getenv("MSBOOST_EXECUTOR_TOKEN"), e, executor.RunOptions{Slots: slots})
 	case "relay":
 		err = relayruntime.Run(ctx, relayruntime.Config{ServerURL: *server, EnrollmentToken: os.Getenv("MSBOOST_RELAY_ENROLLMENT_TOKEN"), StateDir: *state, GostBinary: *gost, OfflinePolicy: *offlinePolicy, Version: buildinfo.Version, FirewallStatusPath: os.Getenv("MSBOOST_RELAY_FIREWALL_STATUS")})
 	default:

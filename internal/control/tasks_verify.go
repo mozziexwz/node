@@ -24,7 +24,7 @@ func (t *TaskService) VerifyRoute(ctx context.Context, userID string, config []b
 	now := time.Now()
 	result := make(chan executor.Result, 1)
 	job := Task{ID: ID(), UserID: userID, Kind: "relay-verify", Host: info.TargetHost, State: "queued", Phase: "queued", Message: "等待执行机校验中转目标", CreatedAt: now.UnixMilli(), UpdatedAt: now.UnixMilli()}
-	envelope := &taskEnvelope{Job: executor.Job{ID: job.ID, Lease: ID(), Request: request, Deadline: now.Add(10 * time.Minute).UnixMilli()}, UserID: userID, QueuedAt: now, Result: result}
+	envelope := &taskEnvelope{Job: executor.Job{ID: job.ID, Lease: ID(), Request: request, Deadline: now.Add(10 * time.Minute).UnixMilli()}, UserID: userID, QueuedAt: now, Result: result, Priority: taskPriorityFrom(ctx)}
 	err = t.app.Store.Update(func(s *State) error {
 		if maintenance, _ := s.Settings["maintenance"].(bool); maintenance {
 			return errors.New("系统维护中，暂停校验")
@@ -51,6 +51,37 @@ func (t *TaskService) VerifyRoute(ctx context.Context, userID string, config []b
 		}
 		return *out.Verify, nil
 	case <-ctx.Done():
+		// Nobody waits for this result any more: an executor must not take
+		// the unclaimed envelope and hold a slot for nothing.
+		t.withdrawUnclaimed(job.ID)
 		return zero, errors.New("校验任务超时")
 	}
+}
+
+// withdrawUnclaimed removes an envelope no executor has claimed yet and
+// settles its task as a queue timeout. A claimed envelope is left alone.
+func (t *TaskService) withdrawUnclaimed(id string) {
+	t.mu.Lock()
+	e := t.envelopes[id]
+	if e == nil || e.AgentID != "" {
+		t.mu.Unlock()
+		return
+	}
+	delete(t.envelopes, id)
+	t.mu.Unlock()
+	_ = t.app.Store.Update(func(s *State) error {
+		task, ok := LoadDoc[Task](s, "tasks", id)
+		if !ok || task.State != "queued" {
+			return nil
+		}
+		settleQueueTimeout(&task)
+		task.UpdatedAt = time.Now().UnixMilli()
+		if o, exists := LoadDoc[taskOperation](s, "task_operations", id); exists {
+			o.Status = "resolved"
+			if err := SaveDoc(s, "task_operations", id, o); err != nil {
+				return err
+			}
+		}
+		return SaveDoc(s, "tasks", id, task)
+	})
 }

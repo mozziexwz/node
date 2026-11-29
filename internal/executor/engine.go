@@ -34,6 +34,25 @@ type Engine struct {
 }
 
 func NewEngine() *Engine { return &Engine{Remote: SSHRemote{}} }
+
+// ProgressFunc receives a step boundary of one job. It is passed per job
+// through the context, never stored on the shared Engine, so parallel slots
+// cannot overwrite each other's callback.
+type ProgressFunc func(phase string)
+
+type progressKey struct{}
+
+// WithProgress attaches a job's progress callback to its context.
+func WithProgress(ctx context.Context, fn ProgressFunc) context.Context {
+	return context.WithValue(ctx, progressKey{}, fn)
+}
+
+// reportPhase is best effort and never blocks or changes the job.
+func reportPhase(ctx context.Context, phase string) {
+	if fn, ok := ctx.Value(progressKey{}).(ProgressFunc); ok && fn != nil {
+		fn(phase)
+	}
+}
 func randomHex(n int) string {
 	b := make([]byte, n)
 	if _, err := rand.Read(b); err != nil {
@@ -105,17 +124,28 @@ func failed(r Result, phase, message string) Result {
 	}
 	return failRemote(r, phase, nil, PublicDiagnostic(code, phase))
 }
+
+// Execute may run concurrently in several slots. It never writes the shared
+// Engine: defaults are filled in on a per-job copy.
 func (e *Engine) Execute(ctx context.Context, job Job) Result {
+	local := *e
+	if local.Remote == nil {
+		local.Remote = SSHRemote{}
+	}
+	if local.TCPProbe == nil {
+		local.TCPProbe = probeTCP
+	}
+	if local.Verifier == nil {
+		local.Verifier = &Verifier{}
+	}
+	if local.UDPProbe == nil {
+		local.UDPProbe = local.Verifier.ProbeUDP
+	}
+	return local.execute(ctx, job)
+}
+
+func (e *Engine) execute(ctx context.Context, job Job) Result {
 	r := Result{ID: job.ID, Lease: job.Lease}
-	if e.Remote == nil {
-		e.Remote = SSHRemote{}
-	}
-	if e.TCPProbe == nil {
-		e.TCPProbe = probeTCP
-	}
-	if e.UDPProbe == nil {
-		e.UDPProbe = e.verifier().ProbeUDP
-	}
 	if job.Request.Kind == "fingerprint" {
 		fp, alg, err := e.Remote.Probe(ctx, job.Request.SSH.Host, job.Request.SSH.Port)
 		if err != nil {
@@ -160,9 +190,11 @@ func (e *Engine) deploy(ctx context.Context, job Job, r Result) Result {
 	if err := verifyAsset(job.Script); err != nil {
 		return failed(r, "integrity", err.Error())
 	}
+	reportPhase(ctx, "preflight")
 	if checked, ok := e.preflightDebian(ctx, job.Request.SSH, r); !ok {
 		return checked
 	}
+	reportPhase(ctx, "install")
 	script := prepareAsset(job.Script) + bbrTuneScript + encodedAssignment("MSBOOST_SERVER_IP", job.Request.SSH.Host) + "export MSBOOST_SERVER_IP\nmsboost_phase=install\n"
 	script += encodedAssignment("node_user", "msboost-"+randomHex(8)) + encodedAssignment("node_pass", randomHex(24))
 	// Fresh mode replaces the prior managed authentication and port. The
@@ -190,6 +222,7 @@ func (e *Engine) deploy(ctx context.Context, job Job, r Result) Result {
 	if info.TargetHost != job.Request.SSH.Host {
 		return failed(r, "config", "安装结果入口与已确认的服务器不一致")
 	}
+	reportPhase(ctx, "self_test")
 	r.State = "succeeded"
 	r.Phase = "complete"
 	r.Message = "节点服务及全程 TCP 测速协议自测通过；公网 TCP 和 UDP 单独检查，游戏连通性尚未验证"
@@ -239,10 +272,12 @@ func (e *Engine) dd(ctx context.Context, job Job, r Result) Result {
 	// Supply it explicitly and detach stdin so an unexpected prompt cannot read
 	// the remaining outer bash script (including the preparation success marker).
 	script += "msboost_phase=prepare\nbash \"$work/installer.sh\" debian 12 --username root " + login + " --ssh-port \"$new_port\" </dev/null >\"$work/private.log\" 2>&1\nprintf 'MSBOOST_PREPARED=1\\n'\n"
+	reportPhase(ctx, "prepare")
 	out, err := e.Remote.Run(ctx, job.Request.SSH, script)
 	if err != nil || marker(out, "MSBOOST_PREPARED") != "1" {
 		return failRemote(r, "prepare", out, err)
 	}
+	reportPhase(ctx, "reboot")
 	commitCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
 	out, err = e.Remote.Run(commitCtx, job.Request.SSH, "set -e\n[ \"$(id -u)\" = 0 ]\nsystemctl reboot\nprintf 'MSBOOST_REBOOT_SUBMITTED=1\\n'\nsleep 120\n")
@@ -297,6 +332,7 @@ func (e *Engine) relay(ctx context.Context, job Job, r Result) Result {
 		return failed(r, "target", err.Error())
 	}
 	// Validate both SSH endpoints before any mutation, including their confirmed host keys.
+	reportPhase(ctx, "preflight")
 	for i, s := range []*SSH{&job.Request.SSH, job.Request.Front} {
 		if s == nil {
 			continue
@@ -309,6 +345,7 @@ func (e *Engine) relay(ctx context.Context, job Job, r Result) Result {
 	if rate == 0 {
 		rate = DefaultRelayRateMbps
 	}
+	reportPhase(ctx, "install")
 	port, udp, bbr, err := e.installRelay(ctx, job.Request.SSH, target, info.TargetPort, job.ID+"r", RelayRateBytes(rate), job.Request.Meta, rate, RelayUDP(info.UDP, info.TargetPort))
 	r.Health = &Health{BBR: bbr}
 	if err != nil {
@@ -360,6 +397,7 @@ func (e *Engine) relay(ctx context.Context, job Job, r Result) Result {
 	}
 	publicUDP := ""
 	if opts := job.Request.Verify; opts != nil {
+		reportPhase(ctx, "verify")
 		report := e.verifier().Verify(ctx, r.Config, *opts)
 		publicUDP = report.UDP
 		r.Verify = &report

@@ -38,9 +38,13 @@
 - 同时提供 `q` 和 `kind` 时取交集，不增加分页或总数字段；无匹配项返回 `{tasks:[]}`。先核验管理员权限，再校验参数和读取任务；普通用户或未登录请求返回 HTTP 403。
 - 搜索仅检查上述公开审计字段，不读取密码、执行信封或客户端配置。`configAvailable` 仍仅对任务所有者且临时配置未过期时为真；管理员不能凭审计结果下载其他用户的配置。
 
-Task 字段：`id,userId,kind,host,sshPort,sshFingerprint,mode?,remark?,state,phase,message,errorCode?,nextStep?,createdAt,updatedAt,configAvailable,configHost?,configPort?,health?,hops?,cleanup?,rateMbps?,codeTail?,verify?`。`verify` 是中转目标校验的结果，见下文「中转目标校验」。使用中转码的任务对使用者只显示打码的中转服务器 IP，不返回拥有者的 SSH 端口和指纹。指纹是公钥摘要，不是私钥；内部幂等摘要和租约不属于普通审计字段。
+Task 字段：`id,userId,kind,host,sshPort,sshFingerprint,mode?,remark?,state,phase,message,errorCode?,nextStep?,createdAt,updatedAt,claimedAt?,configAvailable,configHost?,configPort?,health?,hops?,cleanup?,rateMbps?,codeTail?,verify?`。`claimedAt` 为执行机领取时刻；领取后 `message` 换成按类型的固定文案（DD：“执行机已领取，正在准备 DD；完成前请勿重复提交”；部署：“执行机已领取，正在安装节点”；升级：“执行机已领取，正在升级节点”；其余：“执行机已领取，正在执行”），中转码任务同一路径。`queued` 任务在 `POST /api/tasks`、`GET /api/tasks` 与 `GET /api/tasks/{id}` 的响应中另带只读 `queuePosition`（从 0 起算：前面还有几个尚未过期、未领取、同一批执行机能处理且优先级不低于本任务的任务；已过 `deadline` 或已排队满 5 分钟的不计入）和 `executorsBusy`（在线且能力满足的执行机是否全部占满槽位）。两者只从内存计算，从不落库，也不接受请求体提交；所有在线执行机都已占满时仍然接受任务，创建响应同样带这两项。页面在 `executorsBusy && queuePosition === 0` 时显示“执行机正在处理其他任务，即将为你领取”，`queuePosition > 0` 时显示“执行机正在处理其他任务，前面还有 N 个任务”，并显示“已排队 X 秒”（按 `createdAt`）或“已执行 X 分 Y 秒”（按 `claimedAt`）。`verify` 是中转目标校验的结果，见下文「中转目标校验」。使用中转码的任务对使用者只显示打码的中转服务器 IP，不返回拥有者的 SSH 端口和指纹。指纹是公钥摘要，不是私钥；内部幂等摘要和租约不属于普通审计字段。
 
-状态为 `queued,running,succeeded,failed,executed,unknown,interrupted`。客户端轮询至终态。`executed` 仅用于 DD：准备成功、获得重启提交标志并确认预期断线；不声称新系统已经安装完成。提交证据不完整为 `unknown`，需从 VPS 控制台核实。控制面重启或响应超时不会重放已交付动作；非 DD 中断为 `interrupted`，对应 DD 为 `unknown`。
+状态为 `queued,running,succeeded,failed,executed,unknown,interrupted`。客户端轮询至终态。`executed` 仅用于 DD：准备成功、获得重启提交标志并确认预期断线；不声称新系统已经安装完成。提交证据不完整为 `unknown`，需从 VPS 控制台核实。控制面重启或响应超时不会重放已交付动作；已领取任务中断时非 DD 为 `interrupted`，对应 DD 为 `unknown`，并进入核对。
+
+**排队超时**：未领取的信封在 `min(排队时刻 + 5 分钟, deadline)` 结算（25 秒的指纹检查按自身期限及时结算），所有类型（含 `dd`）统一写入 `state:"interrupted"`、`phase:"queue_timeout"`、`errorCode:"queue_timeout"`，不设 `needsReview`，文案为“排队超时，任务未开始执行，服务器未做任何改动，可以直接重新提交”。`queue_timeout` 只由面板写入，不在执行机可回报的阶段白名单内。已领取任务的超时仍为 `executor_offline`（`dd` 为 `unknown`）并进入原有核对流程。同一台 VPS 不能同时有两个写操作任务的创建检查、SSH 凭据只存内存与任务不自动重放均不变。
+
+**领取优先级**：同级按排队时刻先后，只分两级。后台级仅限校验调度器按计划自动发起的 `relay-verify`；其余所有任务都是交互级（新类型默认交互级）。用户或管理员手动请求的校验（`POST /api/user/routes/{route}/verify`、管理员 `recheck`）在规则校验状态上记 `manual` 标记，调度器据此把生成的任务标为交互级，校验结束后清除。调度方只等 4 分钟，超时后立即撤下自己尚未领取的信封并按 `queue_timeout` 结算，本轮记为 `unavailable`，规则不计失败、不暂停。
 
 `GET /api/tasks/{id}/config` 返回原始客户端 JSON，仅所有者可读，服务器内存副本保留 10 分钟，重启即丢失。浏览器可存入加密 IndexedDB，不承诺跨浏览器或清除网站数据后的恢复；节点配置可以用 `fetch-config` 从服务器重新读取。部署、升级和取回的默认下载名为 `直连.json`，自备中转为 `自备中转.json`。自备备注用于配置 `profileName` / `activeProfile` 和下载名基础，文件名清理路径及控制字符；浏览器同时处理 Windows 保留名。自备中转监听端口从可用范围随机选择，不按区间起点顺序递增；仍须真实绑定成功才交付配置。备注不改变节点认证。
 
@@ -139,6 +143,7 @@ UI 折叠入口为“卸载 MSBOOST”或“卸载自备中转”。点击“继
 | `ssh_auth` | 认证失败；不能断言一定是密码或私钥错误，也可能禁止 root 用这种方式登录 |
 | `ssh_handshake` / `ssh_session` | 握手或会话建立失败 |
 | `task_timeout` / `executor_offline` | 执行超时/连接中断，或执行机响应中断 |
+| `queue_timeout` | 排队超时：任务未开始执行，服务器未做任何改动，可以直接重新提交（仅面板写入） |
 | `unsupported_system` / `missing_dependency` | 系统/架构不支持，或依赖不可用 |
 | `download_failed` / `integrity_failed` | 下载或资源完整性校验失败 |
 | `archive_failed` / `binary_unusable` / `install_failed` | 解压失败、已校验程序架构/启动检查失败、受管组件写入失败 |
@@ -148,7 +153,7 @@ UI 折叠入口为“卸载 MSBOOST”或“卸载自备中转”。点击“继
 | `invalid_config` / `invalid_request` | 配置或任务参数无效 |
 | `execution_failed` | 仅确定远端步骤失败，证据不足以进一步归因 |
 
-主要阶段为 `ssh_connect,ssh_host_key,ssh_auth,ssh_handshake,ssh_session,preflight,dependencies,download,integrity,extract,binary,bbr,install,service,config,target,relay,front,prepare,submission_unknown,ownership,cleanup,execution,executor`，UI 显示中文。CPU 上升、能探测到指纹等现象不能单独证明任务失败原因。
+主要阶段为 `ssh_connect,ssh_host_key,ssh_auth,ssh_handshake,ssh_session,preflight,dependencies,download,integrity,extract,binary,bbr,install,service,config,target,relay,front,prepare,submission_unknown,ownership,cleanup,execution,executor`，UI 显示中文。面板另写 `queue_timeout`、`executor_timeout`、`server_restart`、`waiting_result`；执行中进度另有 `reboot`（DD 正在提交重启，仅用于进度）。CPU 上升、能探测到指纹等现象不能单独证明任务失败原因。
 
 GOST 下载归档保持固定 SHA256 校验，程序在受保护的 `/usr/local/libexec/msboost-free` 磁盘目录暂存、校验和原子发布；不在 Debian 默认可能挂载为 `noexec` 的 `/run` 中执行 ELF，也不修改挂载安全选项。已有共享缓存程序只核验、不覆盖。DD 使用仓库固定版本的 `bin456789/reinstall` 脚本，显式传入 `--username root`、密码与 SSH 端口，关闭其标准输入以避免交互提示吞掉外层执行指令。
 
@@ -171,18 +176,20 @@ GOST 下载归档保持固定 SHA256 校验，程序在受保护的 `/usr/local/
 
 ## 执行机管理
 
-- `GET /api/admin/executors` 返回 `{executors:[{id,name,status,createdAt,lastSeenAt,ip,online}]}`。`status` 为 `active` / `draining` / `disabled`；draining 停止接新任务，仍可补报已有结果。有最近 90 秒内心跳的 active / draining 执行机显示在线；version 显示构建版本。
+- `GET /api/admin/executors` 返回 `{executors:[{id,name,status,createdAt,lastSeenAt,ip,online,slots,activeTasks}]}`；`slots` 为执行机声明的并行槽位（未声明按 1），`activeTasks` 为当前已领取未结束的普通任务数（只读计算）。`status` 为 `active` / `draining` / `disabled`；draining 停止接新任务，仍可补报已有结果。有最近 90 秒内心跳的 active / draining 执行机显示在线；version 显示构建版本。
 - `ip` 是最近一次轮询/心跳的请求来源，按控制面可信代理配置解析，不直接相信任意 `X-Forwarded-For`；可能是 NAT 出口，离线后保留最后观察值。
 - `POST /api/admin/executors` 接受 `{name}`，返回 `{executor,token}`。令牌只显示一次，数据库仅存哈希，不能认证 relay Agent。
 - `PATCH /api/admin/executors/{id}` 接受 `{name?,status?:"active"|"disabled"}`。
 - `POST /api/admin/executors/{id}/enrollment` 返回新 `{token}` 并清空心跳；有已交付待确认任务时拒绝重置。
 - `DELETE /api/admin/executors/{id}` 拒绝存在待核实任务的执行机。忙时普通停用进入 draining，完成后停用。独立紧急撤销接口 `POST /api/admin/executors/{id}/revoke` 要求 `{confirm:"REVOKE_EXECUTOR"}`，撤销凭据但不召回远程命令，任务保留待核对占用。
-- 执行机以 `Authorization: Bearer ...` 调用 `GET /api/executor/next`，长轮询 25 秒，无任务返回 204。带唯一租约的信封仅交付一次，丢失响应不能重新执行。
-- `POST /api/executor/result` 正常返回 200；同一执行机、授权及完全相同的已保存结果重复回传也返回 200，内容不同或授权失效返回 409。执行机在内存中最多保留结果 30 分钟，指数退避重试期间不领取下一任务，只补报结果、不再次执行命令；进程退出后不能从磁盘恢复敏感配置。
-- `POST /api/executor/heartbeat` 每 20 秒更新心跳，长任务期间仍发送。
+- 执行机以 `Authorization: Bearer ...` 调用 `GET /api/executor/next`，长轮询 25 秒，无任务返回 204。带唯一租约的信封仅交付一次，丢失响应不能重新执行。执行机用 `X-MSBOOST-Executor-Slots: N`（1–8）声明并行槽位；面板在锁内统计该执行机已领取且未结束的普通任务（不含快速通道），达到声明数（未声明按 1）时立即返回 204，防止囤积。`?lane=quick` 为快速通道：只交付 `fingerprint`，同一执行机限 1 个在途，不占普通槽位；普通通道仍可领取指纹任务以兼容旧执行机。若该执行机 `lastSeenAt` 距今不足 15 秒且来源 IP、能力、版本与槽位数均未变化，`next` 跳过记录心跳的整行写入。
+- `heartbeat`（200）与 `next`（200、204）响应头均带 `X-MSBOOST-Executor-Lanes: quick`。新执行机启动即发一次心跳，看到该头才启用快速通道；之后每次心跳或 `next` 响应都重新判断，缺少该头（例如面板回退）立即停用，已领取的任务照常完成并回传。
+- `POST /api/executor/progress` 输入 `{taskId,lease,phase}`：校验执行机令牌、租约哈希与领取记录一致，任务须为 `running` 且当前阶段不是 `waiting_result`（否则返回 200 `{ignored:true}`，防止晚到的进度把阶段倒退）。阶段按任务类型白名单（复用 `ValidPhase` 名称：`ssh_connect`、`preflight`、`install`、`prepare`、`self_test`、`verify`，另加仅用于进度的 `reboot`），未知阶段 400，租约不符 409，同一任务最多 20 次（之后 429）。`message` 取面板按阶段定义的固定文案，执行机不能提交自由文本。不复用心跳接口：心跳严格解码，旧面板对新接口返回 404，执行机直接忽略。
+- `POST /api/executor/result` 正常返回 200；同一执行机、授权及完全相同的已保存结果重复回传也返回 200，内容不同或授权失效返回 409。执行机在内存中按任务各自保留结果最多 30 分钟，指数退避重试，只补报结果、不再次执行命令；进程退出后不能从磁盘恢复敏感配置。单任务回传遇到 400、403、409、413 或 30 分钟超时只结束该单并记录日志，该槽位继续领取新任务，不中断其他槽位；429、503 和网络错误按退避重试。只有 401（令牌被撤销）才停止领取并在其他槽位当前的结果回传结束或各自超时后退出。
+- `POST /api/executor/heartbeat` 每 20 秒更新心跳，长任务期间仍发送：无待送达结果时发 1 次空心跳，有待送达结果时每个待送达任务各发 1 次带 `waitingResult` 的心跳，请求体格式不变。
 - 执行机与 relay Agent 接口（`/api/executor/*`、`/api/relay-agent/register`、`/api/relay-agent/v2/sync`、`/api/relay-agent/enrollment-check`）先在内存中核对令牌哈希，未知令牌不进入数据库事务；已知令牌仍在各自事务内再次校验，撤销立即生效。同一来源（IPv6 按 /64）10 分钟内鉴权失败 30 次后，后续未知令牌返回 429 并带 `Retry-After`，有效令牌不受影响；控制面暂时无法核对时返回 503。两者均应稍后重试，只有 401 表示令牌被拒绝。
 
-执行机以 `msboost-agent --capability executor` 运行，配置 `MSBOOST_SERVER_URL`、`MSBOOST_EXECUTOR_TOKEN` 和两架构的 `GOST_*_URL` / `GOST_*_SHA256`。控制面要求 HTTPS，仅 loopback 开发允许 HTTP。GOST 使用固定官方 `go-gost/gost` Release，不使用 `latest`。中转目标校验要求执行机本身能从 GitHub Release 下载固定版本的 mihomo，或设置 `MSBOOST_MIHOMO_BINARY`；下载失败时校验记为 `unavailable`，不算使用者的问题。远端免费中转要求 root SSH、systemd 247+ / `LoadCredential`；安装可在 Debian/Ubuntu 补齐 Python 3、curl、tar，其他系统需预先准备。清理预览不安装依赖。
+执行机以 `msboost-agent --capability executor` 运行，配置 `MSBOOST_SERVER_URL`、`MSBOOST_EXECUTOR_TOKEN`、`MSBOOST_EXECUTOR_SLOTS`（并行槽位，默认 2，合法 1–8，显式非法值启动即报错退出）和两架构的 `GOST_*_URL` / `GOST_*_SHA256`。每个槽位一个领取循环，另有 1 个快速通道循环；共享引擎在执行中不写任何字段，进度回调按任务经 `context` 传入，在部署的预检前、主安装前、自测前与 DD 的准备前、提交重启前回报，尽力而为（5 秒超时、不重试、不影响结果，任务结束即取消未完成的请求）。并发会同时打开多条 SSH 会话，中转校验还会启动 mihomo，配置较高时再调大槽位。新面板配旧执行机：串行执行、无进度，功能正常；旧面板配新执行机：进度接口 404 被忽略，快速通道不启用，多个领取循环按任务 ID 各自领取和回传。上线顺序为先升级面板，再用现有安装命令升级执行机。控制面要求 HTTPS，仅 loopback 开发允许 HTTP。GOST 使用固定官方 `go-gost/gost` Release，不使用 `latest`。中转目标校验要求执行机本身能从 GitHub Release 下载固定版本的 mihomo，或设置 `MSBOOST_MIHOMO_BINARY`；下载失败时校验记为 `unavailable`，不算使用者的问题。远端免费中转要求 root SSH、systemd 247+ / `LoadCredential`；安装可在 Debian/Ubuntu 补齐 Python 3、curl、tar，其他系统需预先准备。清理预览不安装依赖。
 
 执行机在每次轮询和心跳中声明能力：`X-MSBOOST-Executor-Capabilities: free_relay_socks_guard`（中转防护）、`X-MSBOOST-Scoped-Cleanup: 1`（按任务清理）、`X-MSBOOST-SSH-Key: 1`（密钥登录）、`X-MSBOOST-Relay-Code: 1`（中转带宽、使用者记录、`relay-check`、`relay-code`、`relay-inventory`、`relay-manage`）、`X-MSBOOST-Relay-Verify: 1`（中转目标校验：`relay`/`relay-code` 的 `verify`、`relay-inventory` 的 `reportVerified` 和 `relay-verify`）和 `X-MSBOOST-Node-Upgrade: 1`（`upgrade`、`fetch-config`）。新能力使用独立请求头，旧面板对第一个请求头做精确比较，不受影响。控制面只把任务派给声明了全部所需能力的执行机；创建时没有这样的在线执行机则拒绝并说明需要升级。手动配置中转现在也需要 `X-MSBOOST-Relay-Code`，以保证带宽和使用者记录生效。
 
