@@ -117,9 +117,12 @@ test(
       await dialog.getByRole("button", { name: "保存" }).click();
       await expect.poll(() => writes.length).toBe(2);
       assert.deepEqual(writes[1].body, { name: "新执行机" });
-      // Creating shows the one-time enrollment token; close it.
-      while ((await page.getByRole("dialog").count()) > 0)
-        await page.getByRole("dialog").getByRole("button", { name: /关闭/ }).first().click();
+      // Creating shows the one-time enrollment token once the response is
+      // handled (the write above is recorded before that); wait for it, close it.
+      const tokenDialog = page.getByRole("dialog").filter({ hasText: "fixture-token" });
+      await expect(tokenDialog).toBeVisible();
+      await tokenDialog.getByRole("button", { name: /关闭/ }).first().click();
+      await expect(page.getByRole("dialog")).toHaveCount(0);
 
       const stats = page.getByLabel("GOST 下载统计");
       await expect(stats).toContainText("远端缓存复用");
