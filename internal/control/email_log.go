@@ -40,6 +40,7 @@ var emailKinds = []emailKind{
 	{"relay_verify_paused", "中转线路已暂停"},
 	{"smtp_test", "SMTP 测试"},
 	{backupAlertKind, "整站备份提醒"},
+	{capacityAlertKind, "备份容量提醒"},
 }
 
 func emailKindLabel(kind string) string {

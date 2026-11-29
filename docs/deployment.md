@@ -71,6 +71,8 @@ msboost purge
 
 以上 upgrade 仅适用于已使用 systemd Caddy 的新版安装。升级先备份原配置和数据库，再替换应用；健康检查失败尝试恢复旧应用与本站配置，不自动回滚业务写入或数据库迁移。
 
+本站 Caddy 站点为所有响应加 `Permissions-Policy: camera=(), microphone=(), geolocation=()`；HTTPS 站点另加 `Strict-Transport-Security: max-age=31536000`，**默认不带 `includeSubDomains`**：面板部署在根域名上时，这个指令会让所有子域名在一年内被浏览器强制使用 HTTPS。确认全部子域名都已支持 HTTPS 后，才在 `/opt/msboost/.env` 中写入 `MSBOOST_HSTS_INCLUDE_SUBDOMAINS=1` 并执行 `repair` 或 `upgrade` 重新发布站点配置；HSTS 一旦被浏览器记住无法从服务器撤销，只能等到期。IP HTTP 调试模式（`http://IP`）不发送 HSTS。
+
 普通升级不升级 Caddy 软件包，本站生成配置没有变化时不重载 Caddy。需要改变本站代理配置时先验证完整共享配置，再通过 systemd reload；失败只回退本站文件，不覆盖其他网站。Caddy reload 通常不停止普通 HTTP 服务，但某些 WebSocket/长连接可能重连，不能承诺所有软件零中断。
 
 `uninstall` 移除本站反代入口、容器和专用网络，保留所有 MSBOOST 数据及扩展，用 `repair` 恢复。`purge` 需要两次确认，仅删除本站入口/扩展、`/opt/msboost` 和 `msboost_app_data`、`msboost_database_data` 两个业务卷。不会停止或卸载共享 Caddy，不删除共享证书、其他站点、其他容器、Docker 或独立 Agent。

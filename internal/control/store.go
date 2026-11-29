@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -39,6 +40,9 @@ type Store struct {
 	// decodes counts full payload decodes, for measuring hot paths.
 	decodes atomic.Int64
 }
+
+// slowTransaction is the write duration logged as a warning.
+const slowTransaction = 200 * time.Millisecond
 
 func newState() *State {
 	return &State{Users: map[string]*User{}, Sessions: map[string]*Session{}, Settings: map[string]any{}, Docs: map[string]map[string]json.RawMessage{}}
@@ -151,6 +155,13 @@ func (s *Store) transactionWithBackupPause(write, gateOperation bool, fn func(*S
 	// (SQLite) and FOR UPDATE (Postgres) also serialize independent processes.
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	// Every request waits behind a slow write; make them visible.
+	started := time.Now()
+	defer func() {
+		if elapsed := time.Since(started); write && elapsed > slowTransaction {
+			slog.Warn("slow store transaction", "ms", elapsed.Milliseconds(), "failed", err != nil)
+		}
+	}()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	conn, err := s.db.Conn(ctx)

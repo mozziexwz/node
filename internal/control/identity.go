@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math"
 	"math/big"
 	"net"
@@ -1363,6 +1364,8 @@ func revokeSessions(s *State, id string) {
 	}
 }
 func identityAudit(s *State, actor, action, target, reason string) error {
+	// Administrator actions are also logged, without reasons or values.
+	slog.Info("admin action", "action", action, "actor", limitLog(actor, 64), "target", limitLog(target, 128))
 	id := ID()
 	if err := SaveDoc(s, "audit", id, map[string]any{"id": id, "actor": actor, "action": action, "target": target, "reason": reason, "createdAt": time.Now().UnixMilli()}); err != nil {
 		return err

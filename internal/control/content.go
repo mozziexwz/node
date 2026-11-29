@@ -819,6 +819,7 @@ func (a *App) overview(w http.ResponseWriter, r *http.Request) {
 		out["tickets"] = len(s.Docs["tickets"])
 		out["version"] = a.Config.Version
 		out["database"] = "transactional"
+		a.overviewStats(s, out, time.Now())
 		return nil
 	})
 	if err != nil {
@@ -841,15 +842,57 @@ func (a *App) auditList(w http.ResponseWriter, r *http.Request) {
 		}
 		limit = n
 	}
+	collections := map[string]string{"identity": "audit", "commerce": "commerce_audit", "content": "content_audit"}
+	source := r.URL.Query().Get("source")
+	if source == "" {
+		source = "all"
+	}
+	if _, ok := collections[source]; !ok && source != "all" {
+		Fail(w, 400, "source 须为 all、identity、commerce 或 content")
+		return
+	}
+	query := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("q")))
+	if len(query) > 200 {
+		Fail(w, 400, "搜索词过长")
+		return
+	}
 	type event struct {
-		raw       json.RawMessage
+		item      map[string]any
 		createdAt int64
 	}
 	events := []event{}
 	err := a.Store.View(func(s *State) error {
-		for _, col := range []string{"content_audit", "audit", "commerce_audit"} {
+		for name, col := range collections {
+			if source != "all" && source != name {
+				continue
+			}
 			for _, raw := range s.Docs[col] {
-				events = append(events, event{raw: raw, createdAt: auditCreatedAt(raw)})
+				var item map[string]any
+				if json.Unmarshal(raw, &item) != nil {
+					continue
+				}
+				item["source"] = name
+				// The acting account's current email, for reading; the stored
+				// record keeps only the ID.
+				actor, _ := item["actor"].(string)
+				if actor == "" {
+					actor, _ = item["userId"].(string)
+				}
+				if u := s.Users[actor]; u != nil {
+					item["actorEmail"] = u.Email
+				}
+				if query != "" {
+					text := ""
+					for _, key := range []string{"action", "actor", "userId", "target", "objectId", "actorEmail"} {
+						if v, ok := item[key].(string); ok {
+							text += strings.ToLower(v) + "\n"
+						}
+					}
+					if !strings.Contains(text, query) {
+						continue
+					}
+				}
+				events = append(events, event{item: item, createdAt: auditCreatedAt(raw)})
 			}
 		}
 		return nil
@@ -860,9 +903,9 @@ func (a *App) auditList(w http.ResponseWriter, r *http.Request) {
 	}
 	// Newest first; the bounded response stays usable as audit history grows.
 	sort.SliceStable(events, func(i, j int) bool { return events[i].createdAt > events[j].createdAt })
-	items := make([]json.RawMessage, 0, min(limit, len(events)))
+	items := make([]map[string]any, 0, min(limit, len(events)))
 	for _, e := range events[:min(limit, len(events))] {
-		items = append(items, e.raw)
+		items = append(items, e.item)
 	}
 	WriteJSON(w, 200, map[string]any{"events": items, "total": len(events)})
 }

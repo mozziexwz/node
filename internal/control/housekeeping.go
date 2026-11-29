@@ -15,8 +15,10 @@ const emailChallengeGrace = time.Hour
 
 func (a *App) StartHousekeeping(ctx context.Context) {
 	go func() {
-		// Move older inline attachment bodies out of the state row.
+		// Move older inline attachment bodies out of the state row, and take
+		// the first capacity estimate for the overview.
 		a.migrateAllAttachments(ctx)
+		a.refreshCapacity(ctx)
 		ticker := time.NewTicker(time.Hour)
 		defer ticker.Stop()
 		for {
@@ -28,6 +30,7 @@ func (a *App) StartHousekeeping(ctx context.Context) {
 					log.Printf("email challenge cleanup deferred: %v", err)
 				}
 				a.migrateAllAttachments(ctx)
+				a.refreshCapacity(ctx)
 			}
 		}
 	}()

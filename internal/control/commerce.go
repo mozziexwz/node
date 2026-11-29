@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math"
 	"net/http"
 	"sort"
@@ -211,6 +212,9 @@ func commerceAudit(s *State, user, action, object string) error {
 // commerceAuditNote also keeps the administrator's note; notes stay in the
 // audit and admin views and never reach logs or member responses.
 func commerceAuditNote(s *State, user, action, object, note string) error {
+	if user != "system" {
+		slog.Info("admin action", "action", action, "actor", limitLog(user, 64), "target", limitLog(object, 128))
+	}
 	entry := map[string]any{"userId": user, "action": action, "objectId": object, "createdAt": time.Now().UnixMilli()}
 	if note != "" {
 		entry["note"] = note

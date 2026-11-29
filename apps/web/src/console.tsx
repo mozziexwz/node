@@ -39,6 +39,7 @@ import {
   Empty,
   useData,
   ErrorNotice,
+  date,
 } from "./ui";
 import { AuthPage } from "./auth";
 import { ToolPage, TasksPage } from "./tools";
@@ -57,6 +58,7 @@ import {
   EmailLog,
 } from "./admin";
 import { Articles, Tickets } from "./content";
+import { AuditLog } from "./audit-log";
 import { UsersPage } from "./users";
 import { RouteBuilder } from "./tunnels";
 import { Backups } from "./backups";
@@ -91,6 +93,7 @@ const labels: Record<string, [string, typeof Server]> = {
   executors: ["控制执行机", Server],
   relayAudit: ["中转码审计", FileSearch],
   emailLog: ["邮件记录", Mail],
+  audit: ["系统审计日志", FileSearch],
   cards: ["兑换码管理", CreditCard],
   invitations: ["邀请码管理", KeyRound],
   payments: ["兑换渠道", CreditCard],
@@ -100,12 +103,43 @@ const labels: Record<string, [string, typeof Server]> = {
   release: ["发布维护", Package],
 };
 // Administrators' overview; members get the guide instead.
-function Overview({ navigate }: { navigate: (v: string) => void }) {
+// Money waiting on an administrator: paid_review, locked offline refunds and
+// unbindable payments. Any of them turns the overview banner red.
+export function overviewAttention(data: Record<string, any> | null): string {
+  if (!data) return "";
+  const parts: string[] = [];
+  if (Number(data.paidReviewOrders) > 0)
+    parts.push(`${data.paidReviewOrders} 笔待人工核对`);
+  if (Number(data.refundPendingOrders) > 0)
+    parts.push(`${data.refundPendingOrders} 笔线下退款处理中`);
+  if (Number(data.openPaymentConflicts) > 0)
+    parts.push(`${data.openPaymentConflicts} 条付款冲突待处理`);
+  return parts.join("，");
+}
+
+const backupStatusLabels: Record<string, string> = {
+  normal: "正常",
+  warning: "接近内容预算",
+  exceeded: "超过 100 MiB 硬上限",
+};
+
+export function Overview({ navigate }: { navigate: (v: string) => void }) {
   const { data, error } = useData("/api/admin/overview");
+  const attention = overviewAttention(data);
   return (
     <>
       <Header title="运营概览" sub="查看免费工具、线路和系统的运行情况。" />
       <ErrorNotice error={error} />
+      {attention && (
+        <div className="mb16">
+          <Notice tone="red">
+            有异常付款需要处理：{attention}。{" "}
+            <a href="#orders" onClick={() => navigate("orders")}>
+              前往兑换记录管理
+            </a>
+          </Notice>
+        </div>
+      )}
       <div className="grid4">
         {[
           ["users", "注册用户", "人"],
@@ -122,6 +156,67 @@ function Overview({ navigate }: { navigate: (v: string) => void }) {
           </div>
         ))}
       </div>
+      <div className="grid4 mt24">
+        {[
+          ["activeMembers", "有效会员", "人"],
+          ["openTickets", "未关闭工单", "个"],
+          ["monthPaidOrders", "本月完成兑换", "笔"],
+          ["monthPaidCents", "本月兑换枫叶", "个"],
+        ].map(([k, n, u]) => (
+          <div className="card stat" key={k}>
+            <div className="stat-top">{n}</div>
+            <div className="stat-value">
+              {data?.[k] == null
+                ? "—"
+                : k === "monthPaidCents"
+                  ? Math.trunc(Number(data[k]) / 100)
+                  : data[k]}
+              <span>{u}</span>
+            </div>
+            {k === "openTickets" && Number(data?.unreadTickets) > 0 && (
+              <small>{data?.unreadTickets} 个有未读回复</small>
+            )}
+          </div>
+        ))}
+      </div>
+      <div className="grid3 mt24">
+        <div className="card stat">
+          <div className="stat-top">节点在线</div>
+          <div className="stat-value">
+            {data ? `${data.onlineAgents ?? 0} / ${data.totalAgents ?? 0}` : "—"}
+          </div>
+        </div>
+        <div className="card stat">
+          <div className="stat-top">执行机在线</div>
+          <div className="stat-value">
+            {data
+              ? `${data.onlineExecutors ?? 0} / ${data.totalExecutors ?? 0}`
+              : "—"}
+          </div>
+        </div>
+        <div className="card stat" aria-label="备份容量">
+          <div className="stat-top">可恢复备份容量</div>
+          <div className="stat-value">
+            {data?.backupStatus ? `${data.backupUsedPercent}%` : "—"}
+          </div>
+          {data?.backupStatus ? (
+            <small>
+              {backupStatusLabels[data.backupStatus] || data.backupStatus} ·
+              统计于 {date(data.backupEstimatedAt)}
+            </small>
+          ) : (
+            <small>每小时统计一次，尚未统计</small>
+          )}
+        </div>
+      </div>
+      {data?.backupStatus && data.backupStatus !== "normal" && (
+        <div className="mt16">
+          <Notice tone="orange">
+            可恢复备份容量{backupStatusLabels[data.backupStatus]}。请清理无用附件和记录；完整加密备份仍有
+            100 MiB 硬上限，长期需推进关系表迁移。
+          </Notice>
+        </div>
+      )}
       <div className="grid3 mt24">
         {["deploy", "relay", "dd"].map((k) => {
           const [n, I] = labels[k];
@@ -322,6 +417,9 @@ export default function App() {
       break;
     case "emailLog":
       page = admin ? <EmailLog /> : <Empty />;
+      break;
+    case "audit":
+      page = admin ? <AuditLog /> : <Empty />;
       break;
     case "tasks":
       page = <TasksPage user={user} settings={settings} />;

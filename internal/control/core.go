@@ -53,6 +53,7 @@ type App struct {
 	public           publicCache
 	credentials      credentialCache
 	auth             authCache
+	capacity         capacityCache
 }
 
 func New(c Config) (*App, error) {

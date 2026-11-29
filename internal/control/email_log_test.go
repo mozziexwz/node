@@ -138,6 +138,7 @@ func TestEmailLogRecordsEverySendPath(t *testing.T) {
 	a.passwordRecovery.wg.Wait()
 	identityResponse(t, identityRequest(h, "POST", "/api/admin/smtp/test", map[string]any{}, admin, adminCSRF), 200)
 	NewBackupService(a).notifyDisasterRun(context.Background(), disaster.BackupRun{ID: "run", Stage: "failed", UpdatedAt: time.Now().UnixMilli()})
+	a.capacityAlert(context.Background(), 73<<20, "warning")
 
 	want := map[string]struct{ userID, recipient string }{
 		"register":             {"", "20000001@qq.com"},
@@ -150,6 +151,7 @@ func TestEmailLogRecordsEverySendPath(t *testing.T) {
 		"relay_verify_paused":  {memberID, "12345678@qq.com"},
 		"smtp_test":            {"", "99999999@qq.com"},
 		backupAlertKind:        {adminID, "99999999@qq.com"},
+		capacityAlertKind:      {adminID, "99999999@qq.com"},
 	}
 	// A new kind of mail needs its sending path exercised here as well.
 	for _, k := range emailKinds {
@@ -464,8 +466,8 @@ func TestEmailKindsNameEveryTemplate(t *testing.T) {
 			t.Errorf("template %s has no name in the email log", kind)
 		}
 	}
-	// Every template plus the whole-site backup alert, which has none.
-	if len(emailKinds) != len(catalog)+1 || emailKindLabel(backupAlertKind) == "" {
+	// Every template plus the whole-site backup and capacity alerts, which have none.
+	if len(emailKinds) != len(catalog)+2 || emailKindLabel(backupAlertKind) == "" || emailKindLabel(capacityAlertKind) == "" {
 		t.Fatalf("%d names for %d templates", len(emailKinds), len(catalog))
 	}
 	for _, k := range emailKinds {
