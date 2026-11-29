@@ -351,7 +351,8 @@ func validateRestoreReferences(s *State) error {
 	}
 	for id, raw := range s.Docs["attachments"] {
 		var object attachmentObject
-		if json.Unmarshal(raw, &object) != nil || object.Metadata.ID != id || object.Metadata.Size != len(object.Bytes) {
+		// A backup always carries bodies inline (see inlineAttachmentDocs).
+		if json.Unmarshal(raw, &object) != nil || object.Metadata.ID != id || object.Metadata.Size != len(object.Bytes) || object.StoredInTable {
 			return errors.New("备份附件数据无效")
 		}
 		article, ok := LoadDoc[Article](s, "articles", object.ArticleID)

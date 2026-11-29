@@ -159,9 +159,21 @@ func TestPaymentV2HTTPCallbackAndOrderReturnOwnership(t *testing.T) {
 	if send(merchant, "POST").Code != http.StatusBadRequest {
 		t.Fatal("merchant key accepted as platform signer")
 	}
+	// A verified payment with the wrong amount is kept as a payment conflict
+	// and acknowledged; it never settles the order.
 	values.Set("money", "12.35")
-	if send(platform, "POST").Code != http.StatusBadRequest {
-		t.Fatal("wrong amount accepted")
+	if response := send(platform, "POST"); response.Code != 200 || response.Body.String() != "success" {
+		t.Fatalf("verified wrong-amount payment not recorded: %d %s", response.Code, response.Body.String())
+	}
+	if err := a.Store.View(func(s *State) error {
+		o, _ := LoadDoc[Order](s, "orders", "owned")
+		c, ok := LoadDoc[PaymentConflict](s, "payment_conflicts", paymentConflictID("rsa", "synthetic-platform-trade"))
+		if o.State != "pending" || !ok || c.Reason != "amount_mismatch" || c.AmountCents != 1235 {
+			t.Fatalf("wrong amount settled the order: %+v %+v", o, c)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
 	}
 	values.Set("money", "12.34")
 	for _, method := range []string{"POST", "GET"} {

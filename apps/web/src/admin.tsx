@@ -13,6 +13,7 @@ import { RelayCodeSettings } from "./relay-code";
 import { LauncherSettings, settingsTabKey } from "./launcher";
 import { NodeUpgradeSettings } from "./node-upgrade";
 import { RelayProbeSettings } from "./probe";
+import { GostDownloadPanel, GostMirrorSettings } from "./gost-mirrors";
 import {
   AdminRuleVerify,
   RelayVerifySettings,
@@ -34,6 +35,7 @@ import {
   ErrorNotice,
   AsyncForm,
   useData,
+  useVisibleInterval,
   leaves,
   date,
 } from "./ui";
@@ -124,7 +126,17 @@ const schemas: Record<string, Resource> = {
         type: "checkbox",
         default: false,
       },
+      {
+        key: "maxActiveHolders",
+        label: "在持席位上限（0不限）",
+        type: "number",
+        default: 0,
+        min: 0,
+        step: 1,
+      },
     ],
+    // seatUsage is read-only and computed by the server; it is never a form
+    // field, so a PUT cannot echo it back into a strict JSON decoder.
     columns: [
       ["name", "权益"],
       ["level", "等级"],
@@ -132,6 +144,7 @@ const schemas: Record<string, Resource> = {
       ["days", "天数"],
       ["rateMbps", "每规则限速"],
       ["maxPurchasesPerUser", "每人限兑"],
+      ["seatUsage", "在持 / 上限"],
       ["currentHoldersOnly", "仅当前持有人"],
       ["enabled", "已上架"],
     ],
@@ -203,12 +216,30 @@ const schemas: Record<string, Resource> = {
           ["draining", "等待现有任务完成（不接新任务）"],
         ],
       },
+      {
+        key: "relayPushEnabled",
+        label: "直连失败时经 SSH 推送 GOST（国内线路优质执行机按需开启）",
+        type: "checkbox",
+        default: false,
+      },
+      {
+        key: "relayPriority",
+        label: "自备中转任务优先级",
+        default: "normal",
+        options: [
+          ["normal", "普通"],
+          ["preferred", "优先（空闲时先领取中转任务）"],
+        ],
+      },
     ],
     columns: [
       ["name", "名称"],
       ["ip", "连接 IP"],
       ["status", "启用状态"],
       ["online", "在线状态"],
+      ["relayPushEnabled", "SSH 推送"],
+      ["relayPriority", "中转优先级"],
+      ["slotUsage", "任务槽位（占用 / 总数）"],
       ["version", "程序版本"],
       ["lastSeenAt", "最后心跳"],
     ],
@@ -255,7 +286,33 @@ const schemas: Record<string, Resource> = {
     ],
   },
 };
-function show(value: any, key: string) {
+// "12 / 50（预占 2）" or "12 / 不限": holders against the configured limit,
+// with granted pending reservations shown separately.
+export function planSeatUsage(row: RecordData): string {
+  const holders = Number(row.activeHolders || 0),
+    reserved = Number(row.reservedSeats || 0),
+    limit = Number(row.maxActiveHolders || 0);
+  return `${holders} / ${limit > 0 ? limit : "不限"}${reserved > 0 ? `（预占 ${reserved}）` : ""}`;
+}
+
+// Lowering a finite limit below current occupancy moves the newest granted
+// pending orders back to the waitlist; holders always keep their seats.
+export function planLimitWarning(row: RecordData, next: number): string {
+  const holders = Number(row.activeHolders || 0),
+    reserved = Number(row.reservedSeats || 0);
+  if (!row.id || !(next > 0) || next >= holders + reserved) return "";
+  const moved = Math.min(reserved, holders + reserved - next);
+  const parts: string[] = [];
+  if (moved > 0) parts.push(`将有 ${moved} 张已获配的待付单转为等待空位`);
+  if (next < holders) parts.push("现有持有人继续持有，新客暂停兑换");
+  return parts.join("；");
+}
+
+function show(value: any, key: string, row: RecordData = {}) {
+  if (key === "seatUsage") return planSeatUsage(row);
+  if (key === "relayPriority") return value === "preferred" ? "优先" : "普通";
+  if (key === "slotUsage")
+    return `${Number(row.activeTasks || 0)} / ${Number(row.slots || 1)}`;
   if (key === "status")
     return (
       (
@@ -306,12 +363,12 @@ export function ResourcePage({ kind }: { kind: string }) {
     [blockedAgent, setBlockedAgent] = useState<RecordData | null>(null),
     [deletedAgent, setDeletedAgent] = useState<RecordData | null>(null),
     [cleanupHelp, setCleanupHelp] = useState(false);
-  const agentBootstrapCommand = `curl -fsSL --proto '=https' --tlsv1.2 https://raw.githubusercontent.com/mozziexwz/node/v2.13.0/agent.sh -o /tmp/msboost-agent-install.sh && bash /tmp/msboost-agent-install.sh --capability ${kind === "executors" ? "executor" : "relay"} --server '${location.origin}'${kind === "executors" ? "" : " --offline-policy keep_last"}`;
+  const agentBootstrapCommand = `curl -fsSL --proto '=https' --tlsv1.2 https://raw.githubusercontent.com/mozziexwz/node/v2.14.0/agent.sh -o /tmp/msboost-agent-install.sh && bash /tmp/msboost-agent-install.sh --capability ${kind === "executors" ? "executor" : "relay"} --server '${location.origin}'${kind === "executors" ? "" : " --offline-policy keep_last"}`;
   const relayFreshResetCommand = `${agentBootstrapCommand} --fresh-reset --acknowledge-relay-restart`;
   const cleanupRole = kind === "executors" ? "executor" : "relay";
-  const cleanupCommand = `curl -fsSL --proto '=https' --tlsv1.2 https://raw.githubusercontent.com/mozziexwz/node/v2.13.0/deploy/cleanup-agent.sh -o /tmp/msboost-cleanup-agent.sh && bash /tmp/msboost-cleanup-agent.sh --capability ${cleanupRole} --check`;
+  const cleanupCommand = `curl -fsSL --proto '=https' --tlsv1.2 https://raw.githubusercontent.com/mozziexwz/node/v2.14.0/deploy/cleanup-agent.sh -o /tmp/msboost-cleanup-agent.sh && bash /tmp/msboost-cleanup-agent.sh --capability ${cleanupRole} --check`;
   const relayUninstallCommand = (id: string) =>
-    `curl -fsSL --proto '=https' --tlsv1.2 https://raw.githubusercontent.com/mozziexwz/node/v2.13.0/deploy/uninstall-agent.sh -o /tmp/msboost-relay-uninstall.sh && bash /tmp/msboost-relay-uninstall.sh --agent-id '${id}' --server '${location.origin}' --acknowledge-stop`;
+    `curl -fsSL --proto '=https' --tlsv1.2 https://raw.githubusercontent.com/mozziexwz/node/v2.14.0/deploy/uninstall-agent.sh -o /tmp/msboost-relay-uninstall.sh && bash /tmp/msboost-relay-uninstall.sh --agent-id '${id}' --server '${location.origin}' --acknowledge-stop`;
   async function freshResetAgent(row: RecordData) {
     if (
       !confirm(
@@ -341,6 +398,8 @@ export function ResourcePage({ kind }: { kind: string }) {
         f.key === "platformPublicKey"
       )
         v = "";
+      if (kind === "executors" && f.key === "relayPriority" && !v)
+        v = "normal";
       if (kind === "plans" && row.id) {
         if (f.key === "priceCents") v = Math.trunc(row.priceCents / 100);
         if (f.key === "trafficBytes") v = row.trafficBytes / 1e9;
@@ -354,11 +413,10 @@ export function ResourcePage({ kind }: { kind: string }) {
     setEditing(row);
   }
   const rows = array(data, s.key);
-  useEffect(() => {
-    if (!["executors", "agents"].includes(kind)) return;
-    const timer = setInterval(reload, 10000);
-    return () => clearInterval(timer);
-  }, [kind]);
+  useVisibleInterval(
+    reload,
+    ["executors", "agents"].includes(kind) ? 10000 : null,
+  );
   return (
     <>
       <Header title={s.title}>
@@ -384,6 +442,8 @@ export function ResourcePage({ kind }: { kind: string }) {
           L3 权益可使用 L1、L2、L3 线路，L2 可使用 L1、L2 线路，L1 仅可使用 L1
           线路。每人限兑次数填写 0
           表示不限兑；“仅允许当前该权益有效用户兑换”用于暂停接纳新用户，但保留当前有效持有人的续兑。重置限兑计数只影响该权益之后的限兑判断，不撤销历史订单或已生效权益。
+          在持席位上限含有效持有人和已获配的待付订单。降额优先保留在持用户，待付订单按建单先后取得剩余名额；“在持
+          / 上限”列只读，不随表单提交，明确填写 0 才解除上限。
         </Notice>
       )}
       {kind === "agents" && message && (
@@ -411,7 +471,7 @@ export function ResourcePage({ kind }: { kind: string }) {
           error={error}
           headers={[...s.columns.map((c) => c[1]), "操作"]}
           rows={rows.map((row) => [
-            ...s.columns.map(([key]) => show(row[key], key)),
+            ...s.columns.map(([key]) => show(row[key], key, row)),
             <div className="actions">
               <Button disabled={!!row.archived} onClick={() => open(row)}>
                 编辑
@@ -559,6 +619,7 @@ export function ResourcePage({ kind }: { kind: string }) {
           ])}
         />
       </div>
+      {kind === "executors" && <GostDownloadPanel executors={rows} />}
       {cleanupHelp && (
         <Modal
           title={
@@ -643,7 +704,12 @@ export function ResourcePage({ kind }: { kind: string }) {
                     : f.key === "merchantKey")
                 )
                   continue;
-                if (kind === "executors" && !editing.id && f.key === "status")
+                // Creating an executor takes only its name.
+                if (
+                  kind === "executors" &&
+                  !editing.id &&
+                  ["status", "relayPushEnabled", "relayPriority"].includes(f.key)
+                )
                   continue;
                 const val = values[f.key];
                 if (f.optional && !val) continue;
@@ -652,6 +718,14 @@ export function ResourcePage({ kind }: { kind: string }) {
                   : f.type === "number"
                     ? Number(val)
                     : val;
+              }
+              if (kind === "plans") {
+                const warning = planLimitWarning(
+                  editing,
+                  Number(body.maxActiveHolders),
+                );
+                if (warning && !confirm(`${warning}。确认保存新的席位上限？`))
+                  throw new Error("已取消保存，席位上限未修改");
               }
               const response = await post(
                 s.url + (editing.id ? "/" + editing.id : ""),
@@ -677,7 +751,9 @@ export function ResourcePage({ kind }: { kind: string }) {
                     !(
                       kind === "executors" &&
                       !editing.id &&
-                      f.key === "status"
+                      ["status", "relayPushEnabled", "relayPriority"].includes(
+                        f.key,
+                      )
                     ),
                 )
                 .map((f) =>
@@ -849,7 +925,7 @@ export function ResourcePage({ kind }: { kind: string }) {
             </a>
             <a
               className="btn"
-              href="https://github.com/mozziexwz/node/blob/v2.13.0/docs/relay-recovery.md"
+              href="https://github.com/mozziexwz/node/blob/v2.14.0/docs/relay-recovery.md"
               target="_blank"
               rel="noopener noreferrer"
             >
@@ -1376,6 +1452,7 @@ export function Settings({ onRefresh }: { onRefresh: () => void }) {
           ["relayCodes", "中转码"],
           ["relayVerify", "中转校验"],
           ["relayProbe", "探针"],
+          ["gostMirrors", "中转加速站"],
           ["launcher", "MSBOOST 启动器"],
           ["localApp", "MSBOOST 本地版"],
           ["nodeUpgrade", "升级节点"],
@@ -1407,6 +1484,8 @@ export function Settings({ onRefresh }: { onRefresh: () => void }) {
           <RelayVerifySettings onSaved={onRefresh} />
         ) : tab === "relayProbe" ? (
           <RelayProbeSettings onSaved={onRefresh} />
+        ) : tab === "gostMirrors" ? (
+          <GostMirrorSettings onSaved={onRefresh} />
         ) : tab === "captcha" ? (
           <AsyncForm
             onSubmit={async (f) => {
@@ -1662,13 +1741,10 @@ export function AdminRules() {
       (!route || r.routeId === route) &&
       matchesVerifyFilter(r, verifyFilter),
   );
-  useEffect(() => {
-    const timer = setInterval(() => {
-      reload();
-      reloadAccounting();
-    }, 5000);
-    return () => clearInterval(timer);
-  }, []);
+  useVisibleInterval(() => {
+    reload();
+    reloadAccounting();
+  }, 5000);
   async function change(r: RecordData, action: "pause" | "resume" | "delete") {
     if (relayNeedsRecovery(r)) {
       setMessage(

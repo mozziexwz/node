@@ -390,7 +390,16 @@ SELECT
   AND payload::jsonb #>> '{docs,articles,ci-article,body}' = 'before-snapshot'
   AND payload::jsonb #>> '{docs,articles,ci-article,attachments,0,id}' = 'ci-attachment'
   AND payload::jsonb #>> '{docs,attachments,ci-attachment,articleId}' = 'ci-article'
-  AND payload::jsonb #>> '{docs,attachments,ci-attachment,bytes}' = 'cHJvb2Y='
+  AND (
+    payload::jsonb #>> '{docs,attachments,ci-attachment,bytes}' = 'cHJvb2Y='
+    -- The restored panel moves inline bodies into attachment_blobs at start;
+    -- either side of that move must still hold exactly the original bytes.
+    OR (
+      payload::jsonb #>> '{docs,attachments,ci-attachment,storedInTable}' = 'true'
+      AND payload::jsonb #>> '{docs,attachments,ci-attachment,sha256}' = encode(sha256(decode('cHJvb2Y=', 'base64')), 'hex')
+      AND EXISTS (SELECT 1 FROM attachment_blobs b WHERE b.id = 'ci-attachment' AND b.article_id = 'ci-article' AND b.data = decode('cHJvb2Y=', 'base64'))
+    )
+  )
   AND payload::jsonb #>> '{docs,payment_channels,ci-channel,enabled}' = 'false'
   AND payload::jsonb->'sessions' = '{}'::jsonb
   AND NOT (payload::jsonb->'docs' ? 'backup_pause')

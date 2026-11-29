@@ -52,6 +52,8 @@ type App struct {
 	relayProbe       relayProbeMonitor
 	public           publicCache
 	credentials      credentialCache
+	auth             authCache
+	capacity         capacityCache
 }
 
 func New(c Config) (*App, error) {
@@ -241,21 +243,11 @@ func (a *App) identity(r *http.Request) (*requestIdentity, error) {
 	if err != nil || len(cookie.Value) < 32 || len(cookie.Value) > 200 {
 		return nil, errors.New("请先登录")
 	}
-	i := &requestIdentity{hash: tokenHash(cookie.Value)}
-	err = a.Store.View(func(s *State) error {
-		session := s.Sessions[i.hash]
-		if session == nil || session.ExpiresAt <= time.Now().UnixMilli() {
-			return errors.New("会话已失效，请重新登录")
-		}
-		user := s.Users[session.UserID]
-		if user == nil || user.Status != "active" {
-			return errors.New("账号已停用或不存在")
-		}
-		u, ss := *user, *session
-		i.user, i.session = &u, &ss
-		return nil
-	})
-	return i, err
+	index, err := a.authSnapshot()
+	if err != nil {
+		return nil, err
+	}
+	return index.identityFrom(tokenHash(cookie.Value))
 }
 
 func (a *App) User(r *http.Request) (*User, error) {
@@ -289,18 +281,27 @@ func (a *App) Authenticate(next http.Handler) http.Handler {
 		// Cover GET-based payment callbacks and executor polling as well as
 		// ordinary writes. Store.Update remains the authoritative race barrier
 		// for requests and workers already in flight when the gate was acquired.
+		var index *authIndex
 		if api && !publicRead {
-			gateErr := a.Store.View(func(s *State) error {
-				if backupPauseGatePresent(s) {
-					return ErrBackupPauseActive
-				}
-				return nil
-			})
+			// One revision read per request; the gate, sessions and users are
+			// decoded only after the database changed.
+			var gateErr error
+			index, gateErr = a.authSnapshot()
+			if gateErr == nil && index.gate {
+				gateErr = ErrBackupPauseActive
+			}
 			if gateErr != nil {
 				w.Header().Set("Retry-After", "30")
 				Fail(w, http.StatusServiceUnavailable, "控制面暂不可用或正在进行整站备份，请稍后重试；此响应不代表节点中转已停止")
 				return
 			}
+		}
+		// Gateway callbacks are server-to-server and authenticated only by
+		// their signature: no session, origin or CSRF token decides a payment,
+		// even when a browser cookie happens to be attached.
+		if api && paymentNotifyPath(r) {
+			next.ServeHTTP(w, r)
+			return
 		}
 		unsafe := r.Method != "GET" && r.Method != "HEAD" && r.Method != "OPTIONS"
 		if unsafe {
@@ -323,7 +324,13 @@ func (a *App) Authenticate(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
-		identity, err := a.identity(r)
+		var identity *requestIdentity
+		var err error
+		if cookie, cookieErr := r.Cookie("msboost_session"); cookieErr == nil && len(cookie.Value) >= 32 && len(cookie.Value) <= 200 {
+			identity, err = index.identityFrom(tokenHash(cookie.Value))
+		} else {
+			err = errors.New("请先登录")
+		}
 		if err == nil {
 			if unsafe && subtle.ConstantTimeCompare([]byte(r.Header.Get("X-CSRF-Token")), []byte(identity.session.CSRFToken)) != 1 {
 				Fail(w, http.StatusForbidden, "CSRF 校验失败，请刷新页面")
@@ -333,6 +340,20 @@ func (a *App) Authenticate(next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+// paymentNotifyPath matches exactly the registered
+// GET/POST /api/payments/epay/{channel}/notify routes.
+func paymentNotifyPath(r *http.Request) bool {
+	if r.Method != "GET" && r.Method != "POST" {
+		return false
+	}
+	channel, ok := strings.CutPrefix(r.URL.Path, "/api/payments/epay/")
+	if !ok {
+		return false
+	}
+	channel, ok = strings.CutSuffix(channel, "/notify")
+	return ok && channel != "" && !strings.Contains(channel, "/")
 }
 
 func remoteIP(r *http.Request) string {
@@ -402,6 +423,18 @@ func (a *App) allow(key string, maximum int, window time.Duration) bool {
 		return false
 	}
 	a.rateRecordLocked(key)
+	return true
+}
+
+// allowBoth consumes one event from each bucket only when both have room.
+func (a *App) allowBoth(first string, firstMax int, second string, secondMax int, window time.Duration) bool {
+	a.rateMu.Lock()
+	defer a.rateMu.Unlock()
+	if !a.rateAvailableLocked(first, firstMax, window) || !a.rateAvailableLocked(second, secondMax, window) {
+		return false
+	}
+	a.rateRecordLocked(first)
+	a.rateRecordLocked(second)
 	return true
 }
 

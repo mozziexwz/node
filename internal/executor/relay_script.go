@@ -32,6 +32,8 @@ firewalld_zone=''
 [[ "$udp" =~ ^[01]$ ]]
 cleanup() {
   rm -rf -- "$work"
+  # A pushed archive is consumed or removed, whatever the outcome.
+  if [ "${use_staged:-0}" = 1 ]; then rm -f -- "$managed/.push-${task_id}.tar.gz"; fi
   if [ "$installed" = 0 ]; then
     if [ "$ufw_owned" = 1 ]; then ufw --force delete allow "$port/tcp" >/dev/null 2>&1 || true; fi
     if [ "$ufw_udp_owned" = 1 ]; then ufw --force delete allow "$port/udp" >/dev/null 2>&1 || true; fi
@@ -62,8 +64,17 @@ import socket,sys
 with socket.create_connection((sys.argv[1],int(sys.argv[2])),timeout=10): pass
 PY
 msboost_phase=download
-curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 --max-time 180 "$gost_url" -o "$work/gost.tar.gz"
+` + relayGostScript + `
+if [ "$gost_source" = cache ]; then
+  msboost_phase=binary
+  "$binary" -V >/dev/null
+  msboost_phase=install
+else
 ` + relayBinaryScript + `
+  # A configured binary digest that differs from the verified archive's
+  # content is a configuration error; never publish under a wrong name.
+  if [ -n "$gost_bin_sha" ] && [ "$binary_sha" != "$gost_bin_sha" ]; then relay_fail integrity_failed; fi
+fi
 install -d -m 0700 "$confdir"
 printf '%s\n' msboost-free-v1 > "$confdir/managed-by"
 ` + "cat > \"$confdir/guard.py\" <<'PY'\n" + freeRelayGuardPython + "\nPY\nchmod 0600 -- \"$confdir/guard.py\"\n" + `

@@ -1,0 +1,14 @@
+/* Admin payment-review dialog: facts as a two-column list. */
+.resolve-facts {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 6px 16px;
+  margin: 0 0 16px;
+}
+.resolve-facts dt {
+  color: var(--sub);
+}
+.resolve-facts dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}

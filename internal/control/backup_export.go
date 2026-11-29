@@ -1,6 +1,7 @@
 package control
 
 import (
+	"bytes"
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
@@ -41,10 +42,47 @@ func ExportPostgresBackup(databaseURL, key, keyFile string, output io.Writer) er
 	if err != nil {
 		return errors.New("无法读取现有站点快照，或快照超过 100 MB；没有创建或修改业务库")
 	}
+	// Bodies moved to attachment_blobs are read in the same repeatable-read
+	// snapshot; an older database without the table has only inline bodies.
+	inlined, err := inlineExportAttachments(ctx, tx, []byte(raw))
+	if err != nil {
+		return err
+	}
+	raw = string(inlined)
 	if err = tx.Commit(); err != nil {
 		return errors.New("只读备份事务失败")
 	}
 	return exportStateBackup([]byte(raw), aead, output)
+}
+
+func inlineExportAttachments(ctx context.Context, tx *sql.Tx, raw []byte) ([]byte, error) {
+	if !bytes.Contains(raw, []byte(`"storedInTable":true`)) {
+		return raw, nil
+	}
+	var state State
+	if json.Unmarshal(raw, &state) != nil {
+		return nil, errors.New("数据库快照结构无效")
+	}
+	for id, doc := range state.Docs["attachments"] {
+		var object attachmentObject
+		if json.Unmarshal(doc, &object) != nil {
+			return nil, errors.New("附件元数据无效")
+		}
+		if !object.StoredInTable {
+			continue
+		}
+		var data []byte
+		if err := tx.QueryRowContext(ctx, "SELECT data FROM attachment_blobs WHERE id=$1", id).Scan(&data); err != nil || len(data) != object.Metadata.Size {
+			return nil, errors.New("附件正文缺失或大小不一致，未导出")
+		}
+		object.Bytes, object.StoredInTable, object.SHA256 = data, false, ""
+		encoded, err := json.Marshal(object)
+		if err != nil {
+			return nil, err
+		}
+		state.Docs["attachments"][id] = encoded
+	}
+	return json.Marshal(&state)
 }
 
 func backupExportCipher(key, keyFile string) (cipher.AEAD, error) {

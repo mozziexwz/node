@@ -635,7 +635,46 @@ const phases: Record<string, string> = {
   cleanup: "清理",
   verify: "目标校验",
   node_check: "节点检查",
+  bbr: "BBR 网络参数",
+  reboot: "提交重启",
+  queue_timeout: "排队超时（未开始执行）",
 };
+// While a task runs, a progress phase reads as the step in progress; once it
+// ends, the same name shows the result label above.
+const runningPhases: Record<string, string> = {
+  ssh_connect: "正在连接 SSH",
+  preflight: "正在检查运行环境",
+  install: "正在安装",
+  self_test: "正在本地自测",
+  prepare: "正在准备重装（未提交重启）",
+  reboot: "正在提交重启",
+  verify: "正在校验目标",
+};
+export function taskPhaseLabel(task: RecordData): string {
+  if (task.state === "running" && runningPhases[task.phase])
+    return runningPhases[task.phase];
+  return phases[task.phase] || "等待结果";
+}
+// Queue time counts from creation, run time from the claim.
+export function taskTiming(task: RecordData, now = Date.now()): string {
+  if (task.state === "queued" && task.createdAt) {
+    const seconds = Math.max(0, Math.floor((now - task.createdAt) / 1000));
+    return `已排队 ${seconds} 秒`;
+  }
+  if (task.state === "running" && task.claimedAt) {
+    const seconds = Math.max(0, Math.floor((now - task.claimedAt) / 1000));
+    return `已执行 ${Math.floor(seconds / 60)} 分 ${seconds % 60} 秒`;
+  }
+  return "";
+}
+// queuePosition and executorsBusy are read-only facts of a queued task.
+export function taskQueueNotice(task: RecordData): string {
+  if (task.state !== "queued" || typeof task.queuePosition !== "number")
+    return "";
+  if (task.queuePosition > 0)
+    return `执行机正在处理其他任务，前面还有 ${task.queuePosition} 个任务`;
+  return task.executorsBusy ? "执行机正在处理其他任务，即将为你领取" : "";
+}
 // A node's configuration has one TCP binding and, when the node serves UDP, a
 // UDP binding on the same port right after it.
 function nodeBindings(bindings: unknown) {
@@ -697,7 +736,13 @@ export function TaskDetail({
   const [current, setCurrent] = useState(task),
     [config, setConfig] = useState<unknown>(null),
     [status, setStatus] = useState(""),
-    [error, setError] = useState("");
+    [error, setError] = useState(""),
+    [now, setNow] = useState(Date.now());
+  useEffect(() => {
+    if (!["queued", "running"].includes(current.state)) return;
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [current.state]);
   useEffect(() => {
     let live = true;
     const timer = setInterval(() => {
@@ -774,10 +819,19 @@ export function TaskDetail({
       <p className="mt16">
         {current.message || phases[current.phase] || "等待执行机接收任务"}
       </p>
+      {taskQueueNotice(current) && (
+        <Notice tone="orange">{taskQueueNotice(current)}</Notice>
+      )}
       <div className="kv">
         <span>执行阶段</span>
-        <strong>{phases[current.phase] || "等待结果"}</strong>
+        <strong>{taskPhaseLabel(current)}</strong>
       </div>
+      {taskTiming(current, now) && (
+        <div className="kv">
+          <span>{current.state === "queued" ? "排队时间" : "执行时间"}</span>
+          <strong>{taskTiming(current, now)}</strong>
+        </div>
+      )}
       {current.errorCode && <small>诊断编号：{current.errorCode}</small>}
       {current.nextStep && (
         <Notice tone="orange">下一步：{current.nextStep}</Notice>
@@ -1799,15 +1853,19 @@ export function TasksPage({
                   ]
                 : []),
               t.host,
-              <Badge
-                tone={
-                  ["failed", "unknown", "interrupted"].includes(t.state)
-                    ? "red"
-                    : "orange"
-                }
-              >
-                {states[t.state] || t.state}
-              </Badge>,
+              <>
+                <Badge
+                  tone={
+                    ["failed", "unknown", "interrupted"].includes(t.state)
+                      ? "red"
+                      : "orange"
+                  }
+                >
+                  {states[t.state] || t.state}
+                </Badge>
+                {taskTiming(t) && <small>{taskTiming(t)}</small>}
+                {taskQueueNotice(t) && <small>{taskQueueNotice(t)}</small>}
+              </>,
               noConfigKinds.includes(t.kind)
                 ? "不生成配置"
                 : files[t.id]

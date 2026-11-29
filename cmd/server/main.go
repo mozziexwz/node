@@ -20,7 +20,7 @@ import (
 	"github.com/mozziexwz/node/internal/control"
 )
 
-var version = "2.13.0-dev"
+var version = "2.14.0-dev"
 
 func env(key, fallback string) string {
 	if v := os.Getenv(key); v != "" {
@@ -83,6 +83,7 @@ func main() {
 	backups.Start(ctx)
 	app.StartCommerce(ctx)
 	app.StartEmailLog(ctx)
+	app.StartHousekeeping(ctx)
 	app.StartRelay(ctx)
 	mux.HandleFunc("GET /api/health", func(w http.ResponseWriter, r *http.Request) {
 		control.WriteJSON(w, 200, map[string]any{"status": "ok", "version": version})

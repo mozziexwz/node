@@ -149,7 +149,16 @@ caddy_publish() (
   if [[ $mode == enable ]]; then
     site=$(env_get "$INSTALL_ROOT/.env" MSBOOST_SITE_ADDRESS)
     valid_domain "$site" || { [[ $site == http://* ]] && valid_ipv4 "${site#http://}"; } || { die 'Caddy 站点地址无效'; return 1; }
-    sed "s|MSBOOST_SITE_ADDRESS_PLACEHOLDER|$site|g" "$INSTALL_ROOT/deploy/Caddyfile" > "$candidate" || return
+    # HSTS only for an HTTPS site (never the IP HTTP debug mode). Without
+    # includeSubDomains by default: on a root domain it would force HTTPS on
+    # every subdomain for a year. MSBOOST_HSTS_INCLUDE_SUBDOMAINS=1 in .env
+    # opts in explicitly.
+    hsts=''
+    if [[ $site != http://* ]]; then
+      hsts='Strict-Transport-Security "max-age=31536000"'
+      if [[ $(env_get "$INSTALL_ROOT/.env" MSBOOST_HSTS_INCLUDE_SUBDOMAINS) == 1 ]]; then hsts='Strict-Transport-Security "max-age=31536000; includeSubDomains"'; fi
+    fi
+    sed -e "s|MSBOOST_SITE_ADDRESS_PLACEHOLDER|$site|g" -e "s|# MSBOOST_HSTS_PLACEHOLDER|$hsts|" "$INSTALL_ROOT/deploy/Caddyfile" > "$candidate" || return
     chmod 0644 "$candidate" || return
     if [[ $had == 1 ]] && cmp -s "$candidate" "$CADDY_SITE"; then changed=0
     else mv -f -- "$candidate" "$CADDY_SITE" || return; fi

@@ -28,6 +28,9 @@ fi
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 caddy_publish enable
 grep -qx 'systemctl reload caddy.service' "$TRACE" || fail 'missing initial reload'
+grep -Fq 'Permissions-Policy "camera=(), microphone=(), geolocation=()"' "$CADDY_SITE" || fail 'missing Permissions-Policy'
+grep -Fxq '        Strict-Transport-Security "max-age=31536000"' "$CADDY_SITE" || fail 'HTTPS site lacks default HSTS'
+! grep -q 'includeSubDomains\|MSBOOST_HSTS_PLACEHOLDER' "$CADDY_SITE" || fail 'HSTS includes subdomains by default or placeholder left'
 cp "$CADDY_SITE" "$WORK/site.before"
 : > "$TRACE"
 caddy_publish enable
@@ -49,8 +52,15 @@ cp "$CADDY_SITE" "$WORK/manual.before"
 if caddy_publish enable; then fail 'manual changes overwritten'; fi
 cmp "$CADDY_SITE" "$WORK/manual.before"
 sha256sum "$CADDY_SITE" | cut -d' ' -f1 > "$INSTALL_ROOT/proxy/managed.sha256"
+printf 'MSBOOST_SITE_ADDRESS=panel.example.com\nMSBOOST_HSTS_INCLUDE_SUBDOMAINS=1\n' > "$INSTALL_ROOT/.env"
+caddy_publish enable
+grep -Fq 'Strict-Transport-Security "max-age=31536000; includeSubDomains"' "$CADDY_SITE" || fail 'explicit includeSubDomains not applied'
+printf 'MSBOOST_SITE_ADDRESS=http://203.0.113.10\n' > "$INSTALL_ROOT/.env"
+caddy_publish enable
+! grep -q 'Strict-Transport-Security' "$CADDY_SITE" || fail 'HSTS sent in IP HTTP debug mode'
+grep -Fq 'Permissions-Policy' "$CADDY_SITE" || fail 'IP mode lost Permissions-Policy'
 caddy_publish disable
 [[ ! -e $CADDY_SITE && -f $INSTALL_ROOT/.env ]]
 cmp "$CADDY_ROOT/sites-enabled/other.caddy" "$WORK/other.before"
 ! grep -Eq 'systemctl (stop|restart|disable)' "$TRACE" || fail 'shared service stopped'
-printf '%s\n' 'PASS: unchanged proxy not reloaded, invalid/reload failure rolls back only own site, manual edits preserved, uninstall leaves other sites and shared Caddy running'
+printf '%s\n' 'PASS: unchanged proxy not reloaded, invalid/reload failure rolls back only own site, manual edits preserved, HSTS only for HTTPS (subdomains opt-in), uninstall leaves other sites and shared Caddy running'

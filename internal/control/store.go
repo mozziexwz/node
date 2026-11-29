@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -24,6 +25,9 @@ type State struct {
 	Sessions map[string]*Session                   `json:"sessions"`
 	Settings map[string]any                        `json:"settings"`
 	Docs     map[string]map[string]json.RawMessage `json:"docs"`
+	// blobs reaches attachment bodies on this transaction's connection; it is
+	// never serialized and is nil outside a Store transaction.
+	blobs *blobAccess
 }
 
 type Store struct {
@@ -33,7 +37,12 @@ type Store struct {
 	// writes counts payload changes committed by this process. In-memory
 	// indexes compare it to know when they must be rebuilt.
 	writes atomic.Int64
+	// decodes counts full payload decodes, for measuring hot paths.
+	decodes atomic.Int64
 }
+
+// slowTransaction is the write duration logged as a warning.
+const slowTransaction = 200 * time.Millisecond
 
 func newState() *State {
 	return &State{Users: map[string]*User{}, Sessions: map[string]*Session{}, Settings: map[string]any{}, Docs: map[string]map[string]json.RawMessage{}}
@@ -73,6 +82,14 @@ func openStore(c Config) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
+	blobType := "BLOB"
+	if dialect == "postgres" {
+		blobType = "BYTEA"
+	}
+	if _, err = db.ExecContext(ctx, "CREATE TABLE IF NOT EXISTS attachment_blobs (id TEXT PRIMARY KEY, article_id TEXT NOT NULL, data "+blobType+" NOT NULL, created_at BIGINT NOT NULL)"); err != nil {
+		db.Close()
+		return nil, err
+	}
 	initial, _ := json.Marshal(newState())
 	query := "INSERT INTO control_state(id,payload,revision) VALUES(1,?,0) ON CONFLICT(id) DO NOTHING"
 	if dialect == "postgres" {
@@ -90,6 +107,40 @@ func (s *Store) Close() error { return s.db.Close() }
 // Writes reports how many changed payloads this process has committed.
 func (s *Store) Writes() int64 { return s.writes.Load() }
 
+// Decodes reports how many times this process decoded the whole payload.
+func (s *Store) Decodes() int64 { return s.decodes.Load() }
+
+// Revision reads only the database revision, which every committed payload
+// change increments, including writes made by another process.
+func (s *Store) Revision() (int64, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	var revision int64
+	err := s.db.QueryRowContext(ctx, "SELECT revision FROM control_state WHERE id=1").Scan(&revision)
+	return revision, err
+}
+
+// Snapshot decodes a private copy of the state together with the revision
+// of that same row, read in one statement.
+func (s *Store) Snapshot() (*State, int64, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	var raw string
+	var revision int64
+	if err := s.db.QueryRowContext(ctx, "SELECT revision, payload FROM control_state WHERE id=1").Scan(&revision, &raw); err != nil {
+		return nil, 0, err
+	}
+	state := newState()
+	s.decodes.Add(1)
+	if err := json.Unmarshal([]byte(raw), state); err != nil {
+		return nil, 0, fmt.Errorf("decode persisted state: %w", err)
+	}
+	if state.Users == nil || state.Sessions == nil || state.Settings == nil || state.Docs == nil {
+		return nil, 0, errors.New("incomplete persisted database state")
+	}
+	return state, revision, nil
+}
+
 func (s *Store) View(fn func(*State) error) error   { return s.transaction(false, fn) }
 func (s *Store) Update(fn func(*State) error) error { return s.transaction(true, fn) }
 
@@ -104,6 +155,13 @@ func (s *Store) transactionWithBackupPause(write, gateOperation bool, fn func(*S
 	// (SQLite) and FOR UPDATE (Postgres) also serialize independent processes.
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	// Every request waits behind a slow write; make them visible.
+	started := time.Now()
+	defer func() {
+		if elapsed := time.Since(started); write && elapsed > slowTransaction {
+			slog.Warn("slow store transaction", "ms", elapsed.Milliseconds(), "failed", err != nil)
+		}
+	}()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	conn, err := s.db.Conn(ctx)
@@ -114,6 +172,11 @@ func (s *Store) transactionWithBackupPause(write, gateOperation bool, fn func(*S
 	begin := "BEGIN"
 	if write && s.dialect == "sqlite" {
 		begin = "BEGIN IMMEDIATE"
+	}
+	// Reads on PostgreSQL see one snapshot for the payload and the
+	// attachment bodies read after it.
+	if !write && s.dialect == "postgres" {
+		begin = "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY"
 	}
 	if _, err = conn.ExecContext(ctx, begin); err != nil {
 		return err
@@ -133,6 +196,7 @@ func (s *Store) transactionWithBackupPause(write, gateOperation bool, fn func(*S
 		return err
 	}
 	state := newState()
+	s.decodes.Add(1)
 	if err = json.Unmarshal([]byte(raw), state); err != nil {
 		return fmt.Errorf("decode persisted state: %w", err)
 	}
@@ -142,6 +206,7 @@ func (s *Store) transactionWithBackupPause(write, gateOperation bool, fn func(*S
 	if write && !gateOperation && backupPauseGatePresent(state) {
 		return ErrBackupPauseActive
 	}
+	state.blobs = &blobAccess{ctx: ctx, conn: conn, dialect: s.dialect}
 	if err = fn(state); err != nil {
 		return err
 	}
@@ -155,7 +220,8 @@ func (s *Store) transactionWithBackupPause(write, gateOperation bool, fn func(*S
 		// deterministic, so identical bytes mean there is nothing to persist.
 		changed = string(encoded) != raw
 		if changed {
-			if backupPackedBudget(len(encoded)) > backupMaxBytes && len(encoded) >= len(raw) {
+			// Table-stored attachment bodies count as they will be packed.
+			if backupPackedBudget(len(encoded)+attachmentTableBytes(state)) > backupMaxBytes && len(encoded) >= len(raw) {
 				return errBackupStateCapacity
 			}
 			query = "UPDATE control_state SET payload=?,revision=revision+1 WHERE id=1"

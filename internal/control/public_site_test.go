@@ -350,10 +350,14 @@ func TestAuditListIsNewestFirstAndBounded(t *testing.T) {
 	})
 	w := contentCall(t, mux, admin, "GET", "/api/admin/audit?limit=2", nil)
 	var out struct {
-		Events []map[string]int64 `json:"events"`
-		Total  int                `json:"total"`
+		Events []struct {
+			CreatedAt int64  `json:"createdAt"`
+			Source    string `json:"source"`
+		} `json:"events"`
+		Total int `json:"total"`
 	}
-	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &out) != nil || out.Total != 3 || len(out.Events) != 2 || out.Events[0]["createdAt"] != 3 || out.Events[1]["createdAt"] != 2 {
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &out) != nil || out.Total != 3 || len(out.Events) != 2 ||
+		out.Events[0].CreatedAt != 3 || out.Events[0].Source != "identity" || out.Events[1].CreatedAt != 2 || out.Events[1].Source != "commerce" {
 		t.Fatalf("audit list: %d %s", w.Code, w.Body.String())
 	}
 	if w := contentCall(t, mux, admin, "GET", "/api/admin/audit?limit=5000", nil); w.Code != 400 {

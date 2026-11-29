@@ -48,6 +48,7 @@ export function navigationGroups(
               "executors",
               "relayAudit",
               "emailLog",
+              "audit",
               "invitations",
               "backups",
               "settings",

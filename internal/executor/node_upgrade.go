@@ -91,9 +91,11 @@ func (e *Engine) upgrade(ctx context.Context, job Job, r Result) Result {
 		return failure
 	}
 	old := before.info
+	reportPhase(ctx, "preflight")
 	if checked, ok := e.preflightDebian(ctx, job.Request.SSH, r); !ok {
 		return checked
 	}
+	reportPhase(ctx, "install")
 	script := prepareAsset(job.Script) + bbrTuneScript + encodedAssignment("MSBOOST_SERVER_IP", job.Request.SSH.Host) + "export MSBOOST_SERVER_IP\nmsboost_phase=install\n[ -f /etc/msboost/install.env ]\n"
 	// An upgrade adds UDP to a TCP-only node when its port is free for it.
 	script += "MSBOOST_UDP=1 bash \"$work/installer.sh\" >\"$work/private.log\" 2>&1\n" + nodeConfigTail + fail2banStep(job.Request.Fail2ban)

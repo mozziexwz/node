@@ -14,12 +14,19 @@ import {
   ErrorNotice,
   AsyncForm,
   useData,
+  useVisibleInterval,
   leaves,
   date,
   gb,
 } from "./ui";
 import { ConfigUpload, SSHFields, SSH, prepareSSH, TaskDetail } from "./tools";
-import { PaymentReturn } from "./payment-return";
+import { PaymentReturn, orderStateLabel } from "./payment-return";
+import {
+  PaymentConflicts,
+  ResolveOrderDialog,
+  orderMatches,
+  orderStateFilters,
+} from "./order-resolve";
 import { relayMemberLabel, relayNeedsRecovery } from "./relay-status";
 import { RelayStatusDetail } from "./relay-status-view";
 import { RuleVerify } from "./relay-verify";
@@ -211,6 +218,11 @@ export function Plans({
           const emailRequired = !!(
             data?.purchaseRequireVerifiedEmail && !user.emailVerifiedAt
           );
+          const finite = Number(p.maxActiveHolders || 0) > 0;
+          const full = finite && Number(p.remainingSeats ?? 1) <= 0;
+          // The server clears soldOut only for a holder exempt from the
+          // seat limit, and keeps eligible only when renewal still passes.
+          const holderRenewal = full && !p.soldOut && policy.eligible;
           const blockedReason = !policy.eligible
             ? policy.reason || "当前账号暂不符合此权益的兑换条件"
             : purchaseLimitReached
@@ -228,6 +240,11 @@ export function Plans({
                   {p.enabled && p.currentHoldersOnly && (
                     <Badge>仅限当前持有人续兑</Badge>
                   )}
+                  {full && (
+                    <Badge tone={holderRenewal ? "orange" : "red"}>
+                      {holderRenewal ? "名额已满 · 当前持有人可续兑" : "名额已满"}
+                    </Badge>
+                  )}
                 </div>
               </div>
               <div className="price num">
@@ -244,6 +261,12 @@ export function Plans({
                     ? `每位用户限兑${p.maxPurchasesPerUser}次，已兑换${data?.purchasedCounts?.[p.id] || 0}次`
                     : "兑换次数不限"}
                 </li>
+                {finite && (
+                  <li>
+                    剩余名额 {Math.max(0, Number(p.remainingSeats || 0))} / 上限{" "}
+                    {p.maxActiveHolders}
+                  </li>
+                )}
                 {!p.enabled ? (
                   <li>已下架，仅当前仍有效且持有此权益的用户可续兑</li>
                 ) : p.currentHoldersOnly ? (
@@ -357,6 +380,25 @@ export function Plans({
     </>
   );
 }
+// Short labels for the order table; the return page uses the longer ones.
+export function orderListLabel(o: RecordData, admin = false): string {
+  if (o.state === "refunded")
+    return o.resolution === "credited_wallet" ? "已转入枫叶" : "已线下退款";
+  return (
+    (
+      {
+        paid: "兑换成功",
+        fulfilled: "权益已生效",
+        pending: "待兑换",
+        paid_review: "待人工核对",
+        refund_pending: admin ? "线下退款处理中" : "退款处理中",
+        expired: "已过期",
+        cancelled: "已取消",
+      } as Record<string, string>
+    )[o.state] || orderStateLabel(o)
+  );
+}
+
 export function Orders({
   admin = false,
   returnOrderID = null,
@@ -369,6 +411,30 @@ export function Orders({
   const { data, error, reload } = useData(
     admin ? "/api/admin/orders" : "/api/orders",
   );
+  const [message, setMessage] = useState(""),
+    [stateFilter, setStateFilter] = useState("all"),
+    [query, setQuery] = useState(""),
+    [resolving, setResolving] = useState<RecordData | null>(null);
+  const orders = array(data, "orders").filter(
+    (o) => !admin || orderMatches(o, stateFilter, query),
+  );
+  async function cancel(o: RecordData) {
+    if (
+      !confirm(
+        o.seatWaitlisted
+          ? "取消这笔等待空位的兑换？取消后可重新选择权益。"
+          : "取消这笔待兑换记录？若已在支付页面付款，请勿取消，等待结果即可。",
+      )
+    )
+      return;
+    try {
+      await post(`/api/orders/${encodeURIComponent(o.id)}/cancel`, {});
+      setMessage("");
+    } catch (e) {
+      setMessage((e as Error).message);
+    }
+    reload();
+  }
   return (
     <>
       <Header
@@ -377,7 +443,7 @@ export function Orders({
       >
         <Button onClick={reload}>刷新</Button>
       </Header>
-      <ErrorNotice error={error} />
+      <ErrorNotice error={error || message} />
       {returnOrderID && (
         <PaymentReturn
           key={returnOrderID}
@@ -387,6 +453,26 @@ export function Orders({
             onPaid?.();
           }}
         />
+      )}
+      {admin && (
+        <div className="form-grid" role="search" aria-label="筛选兑换记录">
+          <Select
+            label="兑换状态"
+            value={stateFilter}
+            onChange={(e) => setStateFilter(e.target.value)}
+          >
+            {orderStateFilters.map(([value, label]) => (
+              <option key={value} value={value}>
+                {label}
+              </option>
+            ))}
+          </Select>
+          <Field
+            label="兑换编号 / 邮箱 / 交易号"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+          />
+        </div>
       )}
       <div className="card flush">
         <Table
@@ -399,25 +485,31 @@ export function Orders({
             "时间",
             "操作",
           ]}
-          rows={array(data, "orders").map((o) => [
+          rows={orders.map((o) => [
             <span className="mono">{o.id}</span>,
             ...(admin ? [o.userEmail || o.userId] : []),
             o.plan?.name,
             `${leaves(o.amountCents)} 个`,
             <>
-              <Badge tone={o.state === "paid_review" ? "red" : "orange"}>
-                {(
-                  {
-                    paid: "兑换成功",
-                    fulfilled: "权益已生效",
-                    pending: "待兑换",
-                    paid_review: "待人工核对",
-                    expired: "已过期",
-                  } as Record<string, string>
-                )[o.state] || o.state}
+              <Badge
+                tone={
+                  ["paid_review", "refund_pending"].includes(o.state)
+                    ? "red"
+                    : "orange"
+                }
+              >
+                {orderListLabel(o, admin)}
               </Badge>
+              {o.state === "pending" && o.seatWaitlisted && (
+                <Badge tone="red">等待空位</Badge>
+              )}
               {o.reviewReason && <small>{o.reviewReason}</small>}
-              {o.state === "pending" && (
+              {o.state === "pending" && o.seatWaitlisted && (
+                <small>
+                  名额调整，正在等待空位；原截止时间 {date(o.expiresAt)}。
+                </small>
+              )}
+              {o.state === "pending" && !o.seatWaitlisted && (
                 <small>
                   原订单处理中，将于 {date(o.expiresAt)}{" "}
                   到期；处理完成或到期后可再次兑换。
@@ -425,21 +517,48 @@ export function Orders({
               )}
             </>,
             date(o.createdAt),
-            o.paymentUrl && o.state === "pending" ? (
-              <a
-                className="btn"
-                target="_blank"
-                rel="noreferrer"
-                href={o.paymentUrl}
-              >
-                继续兑换
-              </a>
+            admin ? (
+              ["paid_review", "refund_pending"].includes(o.state) ? (
+                <Button onClick={() => setResolving(o)}>
+                  {o.state === "paid_review" ? "处置" : "登记退款 / 退回"}
+                </Button>
+              ) : (
+                "—"
+              )
             ) : (
-              "—"
+              <div className="actions">
+                {o.paymentUrl && o.state === "pending" && (
+                  <a
+                    className="btn"
+                    target="_blank"
+                    rel="noreferrer"
+                    href={o.paymentUrl}
+                  >
+                    继续兑换
+                  </a>
+                )}
+                {o.state === "pending" && o.expiresAt > Date.now() ? (
+                  <Button onClick={() => void cancel(o)}>取消兑换</Button>
+                ) : (
+                  "—"
+                )}
+              </div>
             ),
           ])}
         />
       </div>
+      {admin && resolving && (
+        <ResolveOrderDialog
+          key={resolving.id}
+          order={resolving}
+          onClose={() => setResolving(null)}
+          onDone={() => {
+            setResolving(null);
+            reload();
+          }}
+        />
+      )}
+      {admin && <PaymentConflicts />}
     </>
   );
 }
@@ -484,13 +603,10 @@ export function Routes({ user }: { user: RecordData }) {
       setMessage((e as Error).message);
     }
   }
-  useEffect(() => {
-    const id = setInterval(() => {
-      reloadRules();
-      reload();
-    }, 5000);
-    return () => clearInterval(id);
-  }, []);
+  useVisibleInterval(() => {
+    reloadRules();
+    reload();
+  }, 5000);
   return (
     <>
       <Header

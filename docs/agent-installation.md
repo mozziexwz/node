@@ -53,6 +53,16 @@ Relay 只支持 `keep_last`：面板离线时保留最后确认配置。新版�
 卸载不自动删除面板记录、关联业务或释放预留端口；后台仍有记录时，另行处理关联业务后删除或封存。网站 uninstall/purge 不处理独立 Agent 或客户 VPS。修复旧版卸载问题只需下载新卸载脚本，不需要先升级面板或 Agent。
 
 
+## 执行机并行槽位
+
+执行机默认同时执行 2 个任务，另开 1 个只做 SSH 指纹检查的快速通道，长时间部署期间提交的指纹检查不必排在部署后面。槽位数由服务环境 `/etc/msboost-executor.env` 中的 `MSBOOST_EXECUTOR_SLOTS` 决定（1–8，非法值会让服务启动即退出）。安装和升级时：本次运行显式传入的 `MSBOOST_EXECUTOR_SLOTS` 优先，其次沿用文件里已有的值，否则写入 2。修改文件后执行 `systemctl restart msboost-executor`。每个槽位会同时打开 SSH 会话，中转校验还会启动 mihomo，执行机配置较高时再调大。
+
+升级顺序：先升级面板，再用现有安装命令升级执行机。旧执行机连新面板照常串行执行；新执行机连旧面板时不会启用快速通道，进度上报被忽略，任务照常完成。暂时无法升级执行机时，在后台再增加一台执行机也能立即缓解排队，领取接口会把任务分给空闲的执行机。
+
+## 中转 GOST 下载加速
+
+执行机服务环境写入固定的 `GOST_AMD64_BIN_SHA256` / `GOST_ARM64_BIN_SHA256`（官方 v3.3.0 解压后程序的 SHA-256），同一台客户服务器的第 2 条中转直接复用已缓存的 GOST，不再下载。执行机单元带 `CacheDirectory=msboost-executor`（`0700`），在 `ProtectSystem=strict` 下也有可写缓存目录；Go 侧依次使用 `MSBOOST_GOST_CACHE_DIR`、`$CACHE_DIRECTORY/gost-cache`、私有临时目录。后台把国内线路优质执行机设为「SSH 推送」后，客户服务器直连 GitHub 过慢时由执行机经现有 SSH 连接推送自己缓存并校验过的归档，不开放任何执行机端口；推送不可用时自动改用后台「系统设置 → 中转加速站」中的加速前缀。`cleanup-agent.sh --capability executor` 会列出并清理这个缓存目录（只允许其中的固定归档和下载临时文件，否则停止），缓存不进入私有备份。
+
 ## 执行机卸载与残缺安装清理
 
 后台执行机、节点列表提供“本机清理说明”。在目标 VPS 下载同版本 `deploy/cleanup-agent.sh`，先使用 `--capability executor --check` 或 `--capability relay --check` 查看受管路径；确认后改用 `--cleanup`，终端要求输入角色确认词及本机主机名。默认扫描不停止服务、不删除文件。

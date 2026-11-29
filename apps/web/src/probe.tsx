@@ -12,6 +12,7 @@ import {
   Check,
   ErrorNotice,
   useData,
+  useVisibleInterval,
 } from "./ui";
 import {
   ProbePoint,
@@ -514,18 +515,8 @@ export function ProbePage({
   const { data, error, loading, reload } = useData("/api/user/probe");
   const [hours, setHours] = useState(24),
     [table, setTable] = useState(false);
-  useEffect(() => {
-    // Hidden tabs stop asking and refresh once when they are shown again.
-    const refresh = () => {
-      if (!document.hidden) reload();
-    };
-    const timer = window.setInterval(refresh, 60000);
-    document.addEventListener("visibilitychange", refresh);
-    return () => {
-      window.clearInterval(timer);
-      document.removeEventListener("visibilitychange", refresh);
-    };
-  }, []);
+  // Hidden tabs stop asking and refresh once when they are shown again.
+  useVisibleInterval(reload, 60000);
   const routes: ProbeRoute[] = Array.isArray(data?.routes) ? data.routes : [];
   const interval = Math.max(60, Number(data?.intervalSeconds) || 120) * 1000;
   const now = Number(data?.now) || Date.now();

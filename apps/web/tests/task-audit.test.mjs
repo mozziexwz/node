@@ -466,3 +466,50 @@ test(
     }
   },
 );
+
+test(
+  "task queue: position, busy notice, queue and run time, progress and queue timeout labels",
+  { timeout: 30000 },
+  async () => {
+    const browser = await launch();
+    const now = Date.now();
+    const tasks = [
+      { id: "queued-next", kind: "deploy", host: "198.51.100.61", state: "queued", phase: "queued", message: "等待执行机领取一次性任务", createdAt: now - 12000, queuePosition: 0, executorsBusy: true },
+      { id: "queued-third", kind: "relay", host: "198.51.100.62", state: "queued", phase: "queued", message: "等待执行机领取一次性任务", createdAt: now - 5000, queuePosition: 2, executorsBusy: true },
+      { id: "running-install", kind: "deploy", host: "198.51.100.63", state: "running", phase: "install", message: "正在安装，完成前请勿重复提交", createdAt: now - 200000, claimedAt: now - 125000 },
+      { id: "queue-timeout", kind: "dd", host: "198.51.100.64", state: "interrupted", phase: "queue_timeout", errorCode: "queue_timeout", message: "排队超时，任务未开始执行，服务器未做任何改动，可以直接重新提交", createdAt: now - 400000 },
+    ];
+    const { page, errors, external } = await mount(
+      browser,
+      '<TasksPage user={{id:"fixture-user",role:"user"}} settings={{}}/>',
+      (route, url) => {
+        if (url.pathname === "/api/tasks")
+          return route.fulfill({ json: { tasks } });
+        const id = url.pathname.split("/").pop();
+        return route.fulfill({ json: tasks.find((t) => t.id === id) });
+      },
+    );
+    try {
+      const hosts = Object.fromEntries(tasks.map((t) => [t.id, t.host]));
+      const row = (id) =>
+        page.locator("tbody tr").filter({ hasText: hosts[id] });
+      await expect(row("queued-next")).toContainText(/已排队 1\d 秒/);
+      await expect(row("queued-next")).toContainText("执行机正在处理其他任务，即将为你领取");
+      await expect(row("queued-third")).toContainText("执行机正在处理其他任务，前面还有 2 个任务");
+      await expect(row("running-install")).toContainText(/已执行 2 分 \d+ 秒/);
+      await row("running-install").getByRole("button", { name: "详情" }).click();
+      const dialog = page.getByRole("dialog");
+      await expect(dialog).toContainText("正在安装");
+      await expect(dialog).toContainText(/执行时间已执行 2 分 \d+ 秒/);
+      await dialog.getByRole("button", { name: /关闭/ }).first().click();
+      await row("queue-timeout").getByRole("button", { name: "详情" }).click();
+      await expect(page.getByRole("dialog")).toContainText("排队超时（未开始执行）");
+      await expect(page.getByRole("dialog")).toContainText("可以直接重新提交");
+      await expect(page.getByRole("dialog")).not.toContainText("排队时间");
+      assert.deepEqual(errors, []);
+      assert.deepEqual(external, []);
+    } finally {
+      await browser.close();
+    }
+  },
+);

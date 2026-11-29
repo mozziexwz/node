@@ -38,10 +38,39 @@ const output = ts.transpileModule(source, {
     module: ts.ModuleKind.ESNext,
   },
 }).outputText;
-const { unitInteger, integerUnit, userDraft, userPatch, sortedUsers, DAY_MS } =
-  await import(
-    "data:text/javascript;base64," + Buffer.from(output).toString("base64")
+const {
+  unitInteger,
+  integerUnit,
+  userDraft,
+  userPatch,
+  sortedUsers,
+  seatConflict,
+  withSeatOverride,
+  DAY_MS,
+} = await import(
+  "data:text/javascript;base64," + Buffer.from(output).toString("base64")
+);
+
+test("seat over-allocation is offered only after a 409 and needs a reason", () => {
+  const conflict = Object.assign(
+    new Error("权益「月度」名额已满（在持 0 / 预占 1 / 上限 1）"),
+    { status: 409 },
   );
+  assert.match(seatConflict(conflict), /在持 0 \/ 预占 1 \/ 上限 1/);
+  assert.equal(
+    seatConflict(Object.assign(new Error("邮箱无效"), { status: 400 })),
+    "",
+  );
+  assert.equal(seatConflict(new Error("network")), "");
+  const patch = { status: "active", reason: "补偿用户" };
+  assert.deepEqual(withSeatOverride(patch, false), patch);
+  assert.equal(withSeatOverride(patch, true).forceExceedSeats, true);
+  assert.equal(Object.hasOwn(patch, "forceExceedSeats"), false);
+  assert.throws(
+    () => withSeatOverride({ status: "active", reason: "  " }, true),
+    /原因/,
+  );
+});
 
 test("online payment defaults closed and ordinary edits preserve explicit grants", whitelistDraftTest);
 

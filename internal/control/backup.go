@@ -362,6 +362,15 @@ func (b *BackupService) pack(s *State) ([]byte, error) {
 			shallow.Docs[name] = docs
 		}
 	}
+	// Envelope v1 keeps attachment bodies inline: read the table-stored ones
+	// from this same snapshot into the copy being packed.
+	if len(s.Docs["attachments"]) > 0 {
+		inlined, err := inlineAttachmentDocs(s)
+		if err != nil {
+			return nil, err
+		}
+		shallow.Docs["attachments"] = inlined
+	}
 	raw, err := json.Marshal(&shallow)
 	if err != nil {
 		return nil, err
@@ -771,6 +780,12 @@ func (b *BackupService) preflight(w http.ResponseWriter, r *http.Request) {
 	}
 	var report RestorePreflight
 	err = b.app.Store.View(func(current *State) error {
+		// Compare like with like: the backup holds inline bodies.
+		inlined, e := inlineAttachmentDocs(current)
+		if e != nil {
+			return e
+		}
+		current.Docs["attachments"] = inlined
 		_, result, e := mergeSafeRestore(current, s)
 		report = result
 		if e == nil {
@@ -814,6 +829,11 @@ func (b *BackupService) restore(w http.ResponseWriter, r *http.Request) {
 		if err := validateRestoreIdle(s); err != nil {
 			return err
 		}
+		inlined, err := inlineAttachmentDocs(s)
+		if err != nil {
+			return err
+		}
+		s.Docs["attachments"] = inlined
 		merged, report, err := mergeSafeRestore(s, restored)
 		if err != nil {
 			return err
@@ -834,7 +854,14 @@ func (b *BackupService) restore(w http.ResponseWriter, r *http.Request) {
 			return err
 		}
 		recoveryRequired = restoredRelayRecoveryRequired(merged)
+		blobs := s.blobs
 		*s = *merged
+		// Restored attachments are inline; bodies they replaced are removed in
+		// this transaction and the migration moves the new ones later.
+		s.blobs = blobs
+		if err := deleteOrphanBlobs(s); err != nil {
+			return err
+		}
 		if err := SaveDoc(s, "backups", rollback.ID, rollback); err != nil {
 			return err
 		}

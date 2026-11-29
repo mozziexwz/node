@@ -5,16 +5,49 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/mozziexwz/node/internal/buildinfo"
 )
+
+// Parallel slots and the quick lane. The executor declares its slots on
+// every poll; a panel that supports the quick lane says so in a response
+// header on heartbeat and next. Older panels ignore both.
+const (
+	ExecutorSlotsHeader  = "X-MSBOOST-Executor-Slots"
+	ExecutorLanesHeader  = "X-MSBOOST-Executor-Lanes"
+	MaxExecutorSlots     = 8
+	DefaultExecutorSlots = 2
+)
+
+// ParseExecutorSlots reads MSBOOST_EXECUTOR_SLOTS. Empty means the default;
+// anything else must be an integer from 1 to MaxExecutorSlots.
+func ParseExecutorSlots(value string) (int, error) {
+	if strings.TrimSpace(value) == "" {
+		return DefaultExecutorSlots, nil
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(value))
+	if err != nil || n < 1 || n > MaxExecutorSlots {
+		return 0, fmt.Errorf("MSBOOST_EXECUTOR_SLOTS must be an integer from 1 to %d", MaxExecutorSlots)
+	}
+	return n, nil
+}
+
+// RunOptions configures RunWithOptions.
+type RunOptions struct {
+	// Slots is the number of normal work loops (1–MaxExecutorSlots).
+	Slots int
+}
 
 // Sent on every authenticated poll/heartbeat, not inferred from a release
 // number. A v0.3.x executor must never receive a new relay/front task after
@@ -47,14 +80,24 @@ func setCapabilityHeaders(h http.Header) {
 	h.Set(RelayVerifyHeader, "1")
 	h.Set(NodeUpgradeHeader, "1")
 	h.Set(NodeUDPHeader, "1")
+	h.Set(GostAccelerateHeader, "1")
 	h.Set("X-MSBOOST-Agent-Version", buildinfo.Version)
 }
 
-// Run polls authenticated envelopes. It never persists SSH credentials or logs
-// task bodies. A lost completion ACK is safe to retry; a job is never re-executed.
+// Run is the single-slot form of RunWithOptions.
 func Run(ctx context.Context, serverURL, token string, engine *Engine) error {
-	ctx, cancelRun := context.WithCancel(ctx)
-	defer cancelRun()
+	return RunWithOptions(ctx, serverURL, token, engine, RunOptions{Slots: 1})
+}
+
+// RunWithOptions polls authenticated envelopes in parallel work loops. It
+// never persists SSH credentials or logs task bodies. A lost completion ACK
+// is safe to retry; a job is never re-executed. A rejected or expired result
+// ends only that job; only a revoked token (401) stops the executor, after
+// every slot finished delivering what it holds.
+func RunWithOptions(ctx context.Context, serverURL, token string, engine *Engine, opts RunOptions) error {
+	if opts.Slots < 1 || opts.Slots > MaxExecutorSlots {
+		return fmt.Errorf("executor slots must be from 1 to %d", MaxExecutorSlots)
+	}
 	u, err := url.Parse(serverURL)
 	if err != nil || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
 		return errors.New("invalid server URL")
@@ -71,45 +114,148 @@ func Run(ctx context.Context, serverURL, token string, engine *Engine) error {
 	if engine == nil {
 		engine = NewEngine()
 	}
-	client := &http.Client{Timeout: 35 * time.Second, CheckRedirect: func(req *http.Request, via []*http.Request) error { return http.ErrUseLastResponse }}
-	base := strings.TrimRight(serverURL, "/")
-	var pending atomic.Pointer[Result]
-	go func() {
-		for waitContext(ctx, 20*time.Second) {
-			status := map[string]any{}
-			if out := pending.Load(); out != nil {
-				status = map[string]any{"taskId": out.ID, "lease": out.Lease, "waitingResult": true}
-			}
-			body, _ := json.Marshal(status)
-			request, _ := http.NewRequestWithContext(ctx, http.MethodPost, base+"/api/executor/heartbeat", bytes.NewReader(body))
-			request.Header.Set("Authorization", "Bearer "+token)
-			request.Header.Set("Content-Type", "application/json")
-			setCapabilityHeaders(request.Header)
-			response, err := client.Do(request)
-			if err == nil {
-				response.Body.Close()
-			}
-		}
-	}()
-	for ctx.Err() == nil {
-		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, base+"/api/executor/next", nil)
-		req.Header.Set("Authorization", "Bearer "+token)
-		setCapabilityHeaders(req.Header)
-		resp, err := client.Do(req)
+	c := &executorClient{
+		client:  &http.Client{Timeout: 35 * time.Second, CheckRedirect: func(req *http.Request, via []*http.Request) error { return http.ErrUseLastResponse }},
+		base:    strings.TrimRight(serverURL, "/"),
+		token:   token,
+		engine:  engine,
+		slots:   opts.Slots,
+		pending: map[string]string{},
+	}
+	// Claims and heartbeats stop on revocation; executing jobs and result
+	// deliveries keep the parent context so nothing in flight is cut off.
+	claimCtx, stopClaims := context.WithCancel(ctx)
+	defer stopClaims()
+	c.stopClaims = stopClaims
+	var loops sync.WaitGroup
+	loops.Add(1)
+	go func() { defer loops.Done(); c.heartbeats(claimCtx) }()
+	for i := 0; i < opts.Slots; i++ {
+		loops.Add(1)
+		go func() { defer loops.Done(); c.work(ctx, claimCtx, false) }()
+	}
+	loops.Add(1)
+	go func() { defer loops.Done(); c.work(ctx, claimCtx, true) }()
+	loops.Wait()
+	if c.revoked.Load() {
+		return errors.New("executor token rejected or disabled")
+	}
+	return ctx.Err()
+}
+
+type executorClient struct {
+	client     *http.Client
+	base       string
+	token      string
+	engine     *Engine
+	slots      int
+	stopClaims context.CancelFunc
+	revoked    atomic.Bool
+	// quick is true while the panel's last response offered the quick lane.
+	quick atomic.Bool
+	// progressOff is set once the panel answers 404 (an older panel).
+	progressOff atomic.Bool
+	mu          sync.Mutex
+	pending     map[string]string // task ID -> lease awaiting result ACK
+}
+
+func (c *executorClient) request(ctx context.Context, method, path string, body []byte) *http.Request {
+	var reader io.Reader
+	if body != nil {
+		reader = bytes.NewReader(body)
+	}
+	req, _ := http.NewRequestWithContext(ctx, method, c.base+path, reader)
+	req.Header.Set("Authorization", "Bearer "+c.token)
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	setCapabilityHeaders(req.Header)
+	req.Header.Set(ExecutorSlotsHeader, strconv.Itoa(c.slots))
+	return req
+}
+
+// observeLanes re-reads the quick-lane offer from every heartbeat and next
+// answer. A panel that stops sending it (for example after a downgrade)
+// disables the quick lane at once; a job already claimed still finishes.
+func (c *executorClient) observeLanes(response *http.Response) {
+	if response.StatusCode == http.StatusOK || response.StatusCode == http.StatusNoContent {
+		c.quick.Store(response.Header.Get(ExecutorLanesHeader) == "quick")
+	}
+}
+
+func (c *executorClient) revoke() {
+	if c.revoked.CompareAndSwap(false, true) {
+		log.Print("executor token rejected or disabled; finishing deliveries in progress before exit")
+	}
+	c.stopClaims()
+}
+
+// heartbeats sends one at start, so the quick lane is known within a second,
+// then every 20 seconds: one empty heartbeat, or one per result awaiting ACK.
+func (c *executorClient) heartbeats(ctx context.Context) {
+	send := func(status map[string]any) {
+		body, _ := json.Marshal(status)
+		response, err := c.client.Do(c.request(ctx, http.MethodPost, "/api/executor/heartbeat", body))
 		if err != nil {
-			if !waitContext(ctx, 3*time.Second) {
-				break
+			return
+		}
+		c.observeLanes(response)
+		response.Body.Close()
+	}
+	for {
+		c.mu.Lock()
+		waiting := make(map[string]string, len(c.pending))
+		for id, lease := range c.pending {
+			waiting[id] = lease
+		}
+		c.mu.Unlock()
+		if len(waiting) == 0 {
+			send(map[string]any{})
+		}
+		for id, lease := range waiting {
+			send(map[string]any{"taskId": id, "lease": lease, "waitingResult": true})
+		}
+		if !waitContext(ctx, 20*time.Second) {
+			return
+		}
+	}
+}
+
+// work is one claim loop. The quick loop claims only short read-only jobs
+// and idles while the panel does not offer the quick lane.
+func (c *executorClient) work(ctx, claimCtx context.Context, quick bool) {
+	path := "/api/executor/next"
+	if quick {
+		path += "?lane=quick"
+	}
+	for claimCtx.Err() == nil {
+		if quick && !c.quick.Load() {
+			if !waitContext(claimCtx, time.Second) {
+				return
 			}
 			continue
 		}
+		started := time.Now()
+		resp, err := c.client.Do(c.request(claimCtx, http.MethodGet, path, nil))
+		if err != nil {
+			if !waitContext(claimCtx, 3*time.Second) {
+				return
+			}
+			continue
+		}
+		c.observeLanes(resp)
 		if resp.StatusCode == http.StatusUnauthorized {
 			resp.Body.Close()
-			return errors.New("executor token rejected or disabled")
+			c.revoke()
+			return
 		}
-		if resp.StatusCode != 200 {
+		if resp.StatusCode != http.StatusOK {
 			resp.Body.Close()
-			if !waitContext(ctx, 3*time.Second) {
-				break
+			// A full executor gets an immediate 204; do not spin on it.
+			if resp.StatusCode != http.StatusNoContent || time.Since(started) < time.Second {
+				if !waitContext(claimCtx, 3*time.Second) {
+					return
+				}
 			}
 			continue
 		}
@@ -119,26 +265,83 @@ func Run(ctx context.Context, serverURL, token string, engine *Engine) error {
 		if err != nil {
 			continue
 		}
-		deadline := time.UnixMilli(job.Deadline)
-		if time.Until(deadline) > 45*time.Minute {
-			deadline = time.Now().Add(45 * time.Minute)
-		}
-		jobCtx, cancel := context.WithDeadline(ctx, deadline)
-		result := engine.Execute(jobCtx, job)
-		cancel()
-		job = RequestlessJob(job)
+		result := c.execute(ctx, job)
 		body, _ := json.Marshal(result)
-		pending.Store(&Result{ID: result.ID, Lease: result.Lease})
-		// A one-item memory outbox blocks new work until its ACK. No SSH secrets
-		// or result configuration is written to disk. Never replay execution.
-		err = deliverResult(ctx, client, base, token, body, resultRetryPolicy{maxAge: 30 * time.Minute, now: time.Now, wait: waitContext})
-		pending.Store(nil)
-		if err != nil {
-			return err
+		c.mu.Lock()
+		c.pending[result.ID] = result.Lease
+		c.mu.Unlock()
+		// A per-job memory outbox. No SSH secrets or result configuration is
+		// written to disk. Never replay execution.
+		err = deliverResult(ctx, c.client, c.base, c.token, body, resultRetryPolicy{maxAge: 30 * time.Minute, now: time.Now, wait: waitContext})
+		c.mu.Lock()
+		delete(c.pending, result.ID)
+		c.mu.Unlock()
+		switch {
+		case errors.Is(err, errResultUnauthorized):
+			c.revoke()
+			return
+		case err != nil && ctx.Err() == nil:
+			// Only this job ends; the slot keeps working.
+			log.Printf("task %s: %v", job.ID, err)
 		}
 	}
-	return ctx.Err()
 }
+
+// execute runs one job with its own progress reporter, which is cancelled
+// as soon as the job returns.
+func (c *executorClient) execute(ctx context.Context, job Job) Result {
+	deadline := time.UnixMilli(job.Deadline)
+	if time.Until(deadline) > 45*time.Minute {
+		deadline = time.Now().Add(45 * time.Minute)
+	}
+	jobCtx, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
+	progressCtx, stopProgress := context.WithCancel(jobCtx)
+	phases := make(chan string, 8)
+	sent := make(chan struct{})
+	go func() {
+		defer close(sent)
+		for phase := range phases {
+			c.reportProgress(progressCtx, job, phase)
+		}
+	}()
+	jobCtx = WithProgress(jobCtx, func(phase string) {
+		select {
+		case phases <- phase:
+		default:
+		}
+	})
+	result := c.engine.Execute(jobCtx, job)
+	stopProgress()
+	close(phases)
+	<-sent
+	return result
+}
+
+// reportProgress is best effort: five seconds, no retry, never blocking the
+// job or changing its result. An older panel answers 404 and is not asked
+// again.
+func (c *executorClient) reportProgress(ctx context.Context, job Job, phase string) {
+	if c.progressOff.Load() || ctx.Err() != nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	body, _ := json.Marshal(map[string]string{"taskId": job.ID, "lease": job.Lease, "phase": phase})
+	response, err := c.client.Do(c.request(ctx, http.MethodPost, "/api/executor/progress", body))
+	if err != nil {
+		return
+	}
+	if response.StatusCode == http.StatusNotFound {
+		c.progressOff.Store(true)
+	}
+	response.Body.Close()
+}
+
+var (
+	errResultUnauthorized = errors.New("result delivery unauthorized; executor token revoked")
+	errResultRejected     = errors.New("result delivery rejected; remote operation was not repeated; check the original task and VPS before releasing its hold")
+)
 
 type resultRetryPolicy struct {
 	maxAge time.Duration
@@ -166,8 +369,11 @@ func deliverResult(ctx context.Context, client *http.Client, base, token string,
 			if status == http.StatusOK {
 				return nil
 			}
-			if status == 401 || status == 403 || status == 409 || status == 400 || status == 413 {
-				return errors.New("result delivery rejected; remote operation was not repeated; check the original task and VPS before releasing its hold")
+			if status == http.StatusUnauthorized {
+				return errResultUnauthorized
+			}
+			if status == 403 || status == 409 || status == 400 || status == 413 {
+				return errResultRejected
 			}
 		}
 		remaining = deadline.Sub(p.now())

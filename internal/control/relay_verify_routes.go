@@ -40,6 +40,10 @@ type RuleVerify struct {
 	// UDP is the last check of the rule's UDP through the relay (see
 	// executor.ProbeUDP); empty while the rule has no UDP.
 	UDP string `json:"udp,omitempty"`
+	// Manual marks a check a user or administrator asked for: its task is
+	// claimed as interactive work, not as a background recheck. Cleared once
+	// that check has run.
+	Manual bool `json:"manual,omitempty"`
 }
 
 const (
@@ -428,6 +432,14 @@ func (a *App) verifyRule(ctx context.Context, key string, verify routeVerifier) 
 	}
 	checkCtx, cancel := context.WithTimeout(ctx, 4*time.Minute)
 	defer cancel()
+	// Scheduled rechecks never crowd out interactive work; a requested check
+	// is interactive. An unclaimed background check that times out counts as
+	// "no result this round" (VerifyUnavailable), never as a failure.
+	priority := taskPriorityBackground
+	if rule.Verify != nil && rule.Verify.Manual {
+		priority = taskPriorityInteractive
+	}
+	checkCtx = withTaskPriority(checkCtx, priority)
 	report, err := verify(checkCtx, rule.UserID, config, *options)
 	clear(config)
 	if err != nil {
@@ -449,6 +461,9 @@ func (a *App) verifyRule(ctx context.Context, key string, verify routeVerifier) 
 			return nil
 		}
 		policy := relayVerifySettings(s)
+		if current.Verify != nil {
+			current.Verify.Manual = false
+		}
 		events := applyRuleVerify(s, &current, report, policy, now)
 		if report.Code == executor.VerifyOK {
 			// The target is an MSBOOST node: a rule waiting for UDP opens it.
@@ -625,7 +640,7 @@ func (a *App) relayVerifyNow(w http.ResponseWriter, r *http.Request) {
 		if rule.Verify.CheckedAt > now-verifyManualGap.Milliseconds() {
 			return errors.New("刚刚校验过，请两分钟后再试")
 		}
-		rule.Verify.NextAt = now
+		rule.Verify.NextAt, rule.Verify.Manual = now, true
 		if rule.Verify.State == "pending" {
 			rule.Verify.Retries = 0
 		}
@@ -676,7 +691,7 @@ func (a *App) relayAdminVerify(w http.ResponseWriter, r *http.Request) {
 			if rule.Verify.State == "exempt" {
 				return errors.New("请先取消豁免")
 			}
-			rule.Verify.NextAt, action = now, "relay.verify.recheck"
+			rule.Verify.NextAt, rule.Verify.Manual, action = now, true, "relay.verify.recheck"
 		case "exempt":
 			if rule.Verify.State == "paused" && rule.State == "paused" {
 				relayResumeRule(&rule)

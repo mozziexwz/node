@@ -29,7 +29,7 @@ func checkContentBackupCapacity(s *State) error {
 	if err != nil {
 		return err
 	}
-	if size := backupPackedBudget(len(raw)); size > backupContentBudget {
+	if size := backupPackedBudget(len(raw) + attachmentTableBytes(s)); size > backupContentBudget {
 		return fmt.Errorf("附件保存会超过可恢复备份的内容预算（80 MiB，另预留 20 MiB 给业务记录）。请删除不需要的附件后重试；本次上传未保存")
 	}
 	return nil
@@ -43,7 +43,7 @@ func (b *BackupService) capacity(w http.ResponseWriter, r *http.Request) {
 	err := b.app.Store.View(func(s *State) error {
 		raw, err := json.Marshal(s)
 		if err == nil {
-			size = backupPackedBudget(len(raw))
+			size = backupPackedBudget(len(raw) + attachmentTableBytes(s))
 		}
 		return err
 	})

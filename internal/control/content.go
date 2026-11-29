@@ -43,6 +43,10 @@ type attachmentObject struct {
 	ArticleID string     `json:"articleId"`
 	Metadata  Attachment `json:"metadata"`
 	Bytes     []byte     `json:"bytes"`
+	// StoredInTable: the body is in attachment_blobs (see attachment_blobs.go);
+	// SHA256 then identifies its content for restore preflight digests.
+	StoredInTable bool   `json:"storedInTable,omitempty"`
+	SHA256        string `json:"sha256,omitempty"`
 }
 type TicketReply struct {
 	ID        string `json:"id"`
@@ -115,7 +119,7 @@ func (a *App) listArticles(w http.ResponseWriter, r *http.Request) {
 		return nil
 	})
 	if err != nil {
-		Fail(w, 401, err.Error())
+		Fail(w, 500, "文章读取失败")
 		return
 	}
 	sortArticles(out)
@@ -407,6 +411,9 @@ func (a *App) deleteArticle(w http.ResponseWriter, r *http.Request) {
 			// A restored/stale association must not delete another article's file.
 			if object, ok := LoadDoc[attachmentObject](s, "attachments", f.ID); ok && object.ArticleID == v.ID {
 				DeleteDoc(s, "attachments", f.ID)
+				if err := s.blobs.remove(f.ID); err != nil {
+					return err
+				}
 			}
 		}
 		DeleteDoc(s, "articles", v.ID)
@@ -477,7 +484,12 @@ func (a *App) uploadAttachment(w http.ResponseWriter, r *http.Request) {
 			return errors.New("每篇文章最多20个附件")
 		}
 		article.Attachments = append(article.Attachments, v)
-		if err := SaveDoc(s, "attachments", v.ID, attachmentObject{ArticleID: article.ID, Metadata: v, Bytes: b}); err != nil {
+		// The body goes to the table on this transaction's connection, so it
+		// commits or rolls back with the metadata below.
+		if err := s.blobs.put(v.ID, article.ID, b); err != nil {
+			return err
+		}
+		if err := SaveDoc(s, "attachments", v.ID, attachmentObject{ArticleID: article.ID, Metadata: v, StoredInTable: true, SHA256: contentSHA256(b)}); err != nil {
 			return err
 		}
 		contentAudit(s, u.ID, "attachment.upload", v.ID)
@@ -496,6 +508,7 @@ func (a *App) uploadAttachment(w http.ResponseWriter, r *http.Request) {
 func (a *App) downloadAttachment(w http.ResponseWriter, r *http.Request) {
 	u, _ := a.User(r)
 	var file attachmentObject
+	var body []byte
 	err := a.Store.View(func(s *State) error {
 		admin := u != nil && u.Role == "admin"
 		if !admin && !boolSetting(s, "attachments") {
@@ -512,6 +525,12 @@ func (a *App) downloadAttachment(w http.ResponseWriter, r *http.Request) {
 		if !ok || file.ArticleID != article.ID {
 			return errors.New("附件不存在")
 		}
+		// Permission, association, size and body come from one snapshot.
+		var err error
+		body, err = attachmentBytes(s, file)
+		if err != nil {
+			return errors.New("附件不存在")
+		}
 		return nil
 	})
 	if err != nil {
@@ -523,7 +542,7 @@ func (a *App) downloadAttachment(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Security-Policy", "sandbox; default-src 'none'")
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": file.Metadata.Name}))
-	w.Write(file.Bytes)
+	w.Write(body)
 }
 func (a *App) deleteAttachment(w http.ResponseWriter, r *http.Request) {
 	u, err := a.Admin(r)
@@ -548,6 +567,9 @@ func (a *App) deleteAttachment(w http.ResponseWriter, r *http.Request) {
 				}
 				found = true
 				DeleteDoc(s, "attachments", v.ID)
+				if err := s.blobs.remove(v.ID); err != nil {
+					return err
+				}
 			}
 		}
 		if !found {
@@ -797,6 +819,7 @@ func (a *App) overview(w http.ResponseWriter, r *http.Request) {
 		out["tickets"] = len(s.Docs["tickets"])
 		out["version"] = a.Config.Version
 		out["database"] = "transactional"
+		a.overviewStats(s, out, time.Now())
 		return nil
 	})
 	if err != nil {
@@ -819,15 +842,57 @@ func (a *App) auditList(w http.ResponseWriter, r *http.Request) {
 		}
 		limit = n
 	}
+	collections := map[string]string{"identity": "audit", "commerce": "commerce_audit", "content": "content_audit"}
+	source := r.URL.Query().Get("source")
+	if source == "" {
+		source = "all"
+	}
+	if _, ok := collections[source]; !ok && source != "all" {
+		Fail(w, 400, "source 须为 all、identity、commerce 或 content")
+		return
+	}
+	query := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("q")))
+	if len(query) > 200 {
+		Fail(w, 400, "搜索词过长")
+		return
+	}
 	type event struct {
-		raw       json.RawMessage
+		item      map[string]any
 		createdAt int64
 	}
 	events := []event{}
 	err := a.Store.View(func(s *State) error {
-		for _, col := range []string{"content_audit", "audit", "commerce_audit"} {
+		for name, col := range collections {
+			if source != "all" && source != name {
+				continue
+			}
 			for _, raw := range s.Docs[col] {
-				events = append(events, event{raw: raw, createdAt: auditCreatedAt(raw)})
+				var item map[string]any
+				if json.Unmarshal(raw, &item) != nil {
+					continue
+				}
+				item["source"] = name
+				// The acting account's current email, for reading; the stored
+				// record keeps only the ID.
+				actor, _ := item["actor"].(string)
+				if actor == "" {
+					actor, _ = item["userId"].(string)
+				}
+				if u := s.Users[actor]; u != nil {
+					item["actorEmail"] = u.Email
+				}
+				if query != "" {
+					text := ""
+					for _, key := range []string{"action", "actor", "userId", "target", "objectId", "actorEmail"} {
+						if v, ok := item[key].(string); ok {
+							text += strings.ToLower(v) + "\n"
+						}
+					}
+					if !strings.Contains(text, query) {
+						continue
+					}
+				}
+				events = append(events, event{item: item, createdAt: auditCreatedAt(raw)})
 			}
 		}
 		return nil
@@ -838,9 +903,9 @@ func (a *App) auditList(w http.ResponseWriter, r *http.Request) {
 	}
 	// Newest first; the bounded response stays usable as audit history grows.
 	sort.SliceStable(events, func(i, j int) bool { return events[i].createdAt > events[j].createdAt })
-	items := make([]json.RawMessage, 0, min(limit, len(events)))
+	items := make([]map[string]any, 0, min(limit, len(events)))
 	for _, e := range events[:min(limit, len(events))] {
-		items = append(items, e.raw)
+		items = append(items, e.item)
 	}
 	WriteJSON(w, 200, map[string]any{"events": items, "total": len(events)})
 }

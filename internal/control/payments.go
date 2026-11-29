@@ -295,13 +295,23 @@ func onlinePaymentAllowed(s *State, userID string) bool {
 
 // Only sanitize response copies. Existing signed orders remain valid for
 // callback settlement; revocation must not discard money already paid.
-func memberOrderView(s *State, userID string, o Order) Order {
+func memberOrderView(s *State, userID string, o Order) orderView {
+	return memberOrderViewWithUsage(s, userID, o, buildPlanSeatUsage(s, time.Now().UnixMilli()))
+}
+
+// memberOrderViewWithUsage hides the payment link of an order still waiting
+// for a seat. The stored link is kept and shows again once the order moves up
+// and every other payment condition still holds.
+func memberOrderViewWithUsage(s *State, userID string, o Order, usage *planSeatUsage) orderView {
+	waitlisted := o.State == "pending" && usage.seatWaitlisted(o.ID)
+	// Who handled a manual settlement, and how, is administrator data.
+	o.ResolvedBy, o.ResolutionNote, o.RefundReference, o.RefundLockedBy, o.RefundLockedAt = "", "", "", "", 0
 	ch, ok := LoadDoc[PaymentChannel](s, "payment_channels", o.ChannelID)
-	if !onlinePaymentAllowed(s, userID) || o.State != "pending" || o.ExpiresAt <= time.Now().UnixMilli() || !ok || !ch.Enabled ||
+	if waitlisted || !onlinePaymentAllowed(s, userID) || o.State != "pending" || o.ExpiresAt <= usage.now || !ok || !ch.Enabled ||
 		(ch.Type == "alipay" && !boolSetting(s, "payali")) || (ch.Type == "wxpay" && !boolSetting(s, "paywx")) {
 		o.PaymentURL = ""
 	}
-	return o
+	return orderView{Order: o, SeatWaitlisted: waitlisted}
 }
 func (a *App) paymentSaveChannel(w http.ResponseWriter, r *http.Request) {
 	if _, err := a.Admin(r); err != nil {
@@ -408,6 +418,35 @@ func (a *App) paymentDeleteChannel(w http.ResponseWriter, r *http.Request) {
 	}
 	WriteJSON(w, 200, map[string]bool{"ok": true})
 }
+
+// paymentReviewReason lists, in order, every business condition that sends a
+// verified payment to manual review instead of fulfilling it.
+func paymentReviewReason(s *State, o Order, u *User, usage *planSeatUsage, now int64) string {
+	switch {
+	case o.State == "cancelled":
+		return "兑换记录已取消后收到付款，请核对后人工处理"
+	case boolSetting(s, "maintenance"):
+		return "站点维护期间收到付款，请核对后人工处理"
+	case u == nil || u.Status != "active":
+		return "用户不存在或已停用"
+	case boolSetting(s, "purchaseRequireVerifiedEmail") && u.EmailVerifiedAt == 0:
+		return "当前兑换要求验证邮箱，请核对后处理"
+	case planPolicyAllowed(s, o.Plan, u, now) != nil:
+		return "用户已不满足此权益的兑换策略"
+	case planPurchaseLimit(s, o.Plan, o.UserID) != nil:
+		return "已达到该权益每位用户兑换次数上限"
+	case o.ExpiresAt <= now:
+		return "兑换通知超过兑换记录有效期"
+	case entitlementVersion(s, o.UserID) != o.EntitlementVersion:
+		return "兑换创建后用户权益已变更"
+	case !purchaseAllowed(u, now):
+		return "用户已不满足再次兑换门槛"
+	case !usage.allowed(o.Plan.ID, o.UserID, o.ID, seatReserved):
+		return "权益名额已满，本兑换记录付款时尚未获配席位"
+	}
+	return ""
+}
+
 func (a *App) paymentNotify(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
 	if err := r.ParseForm(); err != nil {
@@ -428,70 +467,114 @@ func (a *App) paymentNotify(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "fail", 400)
 		return
 	}
+	outTradeNo, tradeNo := values.Get("out_trade_no"), values.Get("trade_no")
+	reject := func(reason string) {
+		commerceLog().Warn("payment callback rejected", paymentLogAttrs(ch.ID, outTradeNo, tradeNo, reason)...)
+		http.Error(w, "fail", 400)
+	}
 	secrets, err := a.paymentSecrets(ch)
 	if err == nil {
 		err = paymentVerify(values, ch.Version, secrets)
 	}
-	amount, amountErr := paymentCents(values.Get("money"))
-	if err != nil || amountErr != nil || values.Get("pid") != ch.MerchantID || values.Get("trade_status") != "TRADE_SUCCESS" || values.Get("type") != ch.Type || values.Get("trade_no") == "" || (values.Get("currency") != "" && strings.ToUpper(values.Get("currency")) != "CNY") {
-		http.Error(w, "fail", 400)
+	if err != nil {
+		reject("verify_failed")
 		return
 	}
-	now := time.Now().UnixMilli()
+	if values.Get("pid") != ch.MerchantID || values.Get("type") != ch.Type || values.Get("trade_status") != "TRADE_SUCCESS" {
+		reject("merchant_or_status_mismatch")
+		return
+	}
+	amount, amountErr := paymentCents(values.Get("money"))
+	if amountErr != nil || tradeNo == "" {
+		reject("invalid_parameters")
+		return
+	}
+	currency := strings.ToUpper(values.Get("currency"))
+	outcome := ""
 	err = a.Store.Update(func(s *State) error {
-		o, ok := LoadDoc[Order](s, "orders", values.Get("out_trade_no"))
-		if !ok || o.ChannelID != ch.ID || o.AmountCents != amount || o.Currency != "CNY" {
-			return errors.New("order mismatch")
+		// Status, validity and seats are all judged at one time under the lock.
+		now := time.Now().UnixMilli()
+		o, ok := LoadDoc[Order](s, "orders", outTradeNo)
+		tradeKey := ch.ID + ":" + tradeNo
+		conflict := ""
+		switch {
+		case !ok:
+			conflict = "order_missing"
+		case o.ChannelID != ch.ID:
+			conflict = "channel_mismatch"
+		case o.AmountCents != amount:
+			conflict = "amount_mismatch"
+		case currency != "" && currency != "CNY" || o.Currency != "CNY":
+			conflict = "currency_mismatch"
 		}
-		tradeKey := ch.ID + ":" + values.Get("trade_no")
-		if existing, ok := LoadDoc[string](s, "payment_trades", tradeKey); ok && existing != o.ID {
-			return errors.New("trade reused")
-		}
-		if o.State == "paid" || o.State == "paid_review" {
-			if o.TradeNo != values.Get("trade_no") {
-				return errors.New("trade mismatch")
+		if conflict == "" {
+			if existing, found := LoadDoc[string](s, "payment_trades", tradeKey); found && existing != o.ID {
+				conflict = "trade_reused"
 			}
-			return nil
 		}
-		if o.State != "pending" && o.State != "expired" {
-			return errors.New("invalid order state")
+		if conflict == "" {
+			switch o.State {
+			case "paid", "paid_review", "refund_pending", "refunded":
+				if o.TradeNo == tradeNo {
+					// A replay keeps the settlement, lock, PaidAt and ledger.
+					outcome = "replay"
+					return nil
+				}
+				conflict = "trade_mismatch"
+			case "pending", "expired", "cancelled":
+			default:
+				return errors.New("invalid order state")
+			}
 		}
+		if conflict != "" {
+			// A verified payment that cannot be bound to this order is kept
+			// for an offline refund instead of failing into gateway retries.
+			outcome = conflict
+			return recordPaymentConflict(s, ch.ID, tradeNo, outTradeNo, amount, currency, conflict, now)
+		}
+		// The seat usage is computed before this order changes; the order is
+		// judged in the queue it was waiting in.
+		usage := buildPlanSeatUsage(s, now)
 		o.TradeNo = values.Get("trade_no")
 		o.PaidAt = now
 		u := s.Users[o.UserID]
-		switch {
-		case boolSetting(s, "maintenance"):
-			o.ReviewReason = "站点维护期间收到付款，请核对后人工处理"
-		case u == nil || u.Status != "active":
-			o.ReviewReason = "用户不存在或已停用"
-		case boolSetting(s, "purchaseRequireVerifiedEmail") && u.EmailVerifiedAt == 0:
-			o.ReviewReason = "当前兑换要求验证邮箱，请核对后处理"
-		case planPolicyAllowed(s, o.Plan, u, now) != nil:
-			o.ReviewReason = "用户已不满足此权益的兑换策略"
-		case planPurchaseLimit(s, o.Plan, o.UserID) != nil:
-			o.ReviewReason = "已达到该权益每位用户兑换次数上限"
-		case o.ExpiresAt <= now:
-			o.ReviewReason = "兑换通知超过兑换记录有效期"
-		case entitlementVersion(s, o.UserID) != o.EntitlementVersion:
-			o.ReviewReason = "兑换创建后用户权益已变更"
-		case !purchaseAllowed(u, now):
-			o.ReviewReason = "用户已不满足再次兑换门槛"
+		reason := paymentReviewReason(s, o, u, usage, now)
+		if reason == "" {
+			// A business rule refusing fulfillment still settles a real
+			// payment as paid_review; only storage errors fail the callback.
+			if err := fulfillOrderWithOptions(s, &o, u, now, fulfillOptions{seat: seatReserved, usage: usage}); err != nil {
+				if !isFulfillRejection(err) {
+					return err
+				}
+				reason = "履约校验未通过：" + err.Error()
+			}
 		}
-		if o.ReviewReason != "" {
+		if reason != "" {
 			o.State = "paid_review"
+			o.ReviewReason = reason
+			o.PaymentURL = ""
+			outcome = "paid_review"
 			if err := SaveDoc(s, "orders", o.ID, o); err != nil {
 				return err
 			}
 		} else {
-			if err := fulfillOrder(s, &o, u, now); err != nil {
-				return err
-			}
+			outcome = "paid"
 		}
 		return SaveDoc(s, "payment_trades", tradeKey, o.ID)
 	})
 	if err != nil {
-		http.Error(w, "fail", 400)
+		reason := "storage_failed"
+		if errors.Is(err, ErrBackupPauseActive) {
+			reason = "backup_paused"
+		}
+		reject(reason)
 		return
+	}
+	switch outcome {
+	case "paid", "replay":
+		commerceLog().Info("payment callback settled", paymentLogAttrs(ch.ID, outTradeNo, tradeNo, outcome)...)
+	default:
+		commerceLog().Warn("payment callback needs review", paymentLogAttrs(ch.ID, outTradeNo, tradeNo, outcome)...)
 	}
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")

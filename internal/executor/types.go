@@ -114,6 +114,13 @@ type Job struct {
 	Request  Request `json:"request"`
 	Script   Asset   `json:"script,omitempty"`
 	Deadline int64   `json:"deadline"`
+	// Filled by the panel per delivery and never stored on the shared Engine:
+	// the acceleration prefixes (empty: built-in defaults), whether this
+	// executor may push its cached GOST over SSH, and whether the panel
+	// accepts a gostDownload report. Older executors ignore all three.
+	GostMirrors []string `json:"gostMirrors,omitempty"`
+	RelayPush   bool     `json:"relayPush,omitempty"`
+	GostReport  bool     `json:"gostReport,omitempty"`
 }
 type Hop struct {
 	FromHost string `json:"fromHost"`
@@ -205,6 +212,11 @@ type Result struct {
 	FailedRole string `json:"failedRole,omitempty"`
 	// Verify is reported only when the request asked for it.
 	Verify *VerifyReport `json:"verify,omitempty"`
+	// GostDownload is reported only when the job carried gostReport, and
+	// MirrorProbe only for gost-mirror-probe jobs: older panels decode
+	// results strictly.
+	GostDownload *GostDownloadReport `json:"gostDownload,omitempty"`
+	MirrorProbe  []MirrorProbeResult `json:"mirrorProbe,omitempty"`
 }
 type Remote interface {
 	Run(context.Context, SSH, string) ([]byte, error)

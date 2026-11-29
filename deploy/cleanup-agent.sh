@@ -102,6 +102,42 @@ scan_state() {
 }
 scan_state || fail '状态包含未知文件、不安全链接或非私有权限，未停止或删除服务'
 [[ -z $state ]] || paths+=("$state")
+# The executor's GOST push cache (systemd CacheDirectory). Only the pinned
+# archives and their download temporaries may be inside; it is not backed up.
+cache=
+if [[ $role == executor ]]; then
+  cache_public=/var/cache/msboost-executor
+  cache_private=/var/cache/private/msboost-executor
+  safe_parent /var/cache || fail '缓存父目录不可信'
+  if [[ -L $cache_public ]]; then
+    [[ $(readlink "$cache_public") == private/msboost-executor && -d $cache_private && ! -L $cache_private ]] || fail '执行机缓存链接指向受管范围外'
+    cache=$cache_private
+  elif [[ -e $cache_public ]]; then
+    [[ -d $cache_public && ! -L $cache_public && ! -e $cache_private && ! -L $cache_private ]] || fail '执行机缓存布局不明确'
+    cache=$cache_public
+  elif [[ -e $cache_private || -L $cache_private ]]; then
+    [[ -d $cache_private && ! -L $cache_private ]] || fail '执行机缓存路径不可信'
+    cache=$cache_private
+  fi
+fi
+scan_cache() {
+  [[ -n $cache ]] || return 0
+  [[ -d $cache && ! -L $cache && $((8#$(stat -c %a "$cache") & 0077)) == 0 ]] || return 1
+  ! mountpoint -q "$cache" || return 1
+  local p name
+  while IFS= read -r -d '' p; do
+    [[ ! -L $p ]] || return 1
+    name=${p#"$cache"/}
+    case $name in
+      gost-cache) [[ -d $p ]] || return 1 ;;
+      gost-cache/*) [[ ( $name =~ ^gost-cache/gost-[a-f0-9]{64}\.tar\.gz$ || $name =~ ^gost-cache/\.gost-[0-9]+\.tmp$ ) && -f $p && $(stat -c %h "$p") == 1 ]] || return 1 ;;
+      *) return 1 ;;
+    esac
+  done < <(find "$cache" -mindepth 1 -maxdepth 2 -print0)
+  [[ -z $(find "$cache" -mindepth 3 -print -quit) ]]
+}
+scan_cache || fail '执行机缓存包含未知文件或不安全链接，未停止或删除服务'
+[[ -z $cache ]] || paths+=("$cache")
 printf '本机：%s；清理角色：%s\n' "$(hostname)" "$role"
 printf '将处理的受管路径：\n'
 if (( ${#paths[@]} )); then printf '  %s\n' "${paths[@]}"; else printf '  未发现此角色的残留组件\n'; exit 0; fi
@@ -139,8 +175,10 @@ active=$(systemctl show "$unit" -p ActiveState --value)
 [[ $(systemctl show "$unit" -p MainPID --value) == 0 && $(systemctl show "$unit" -p ControlPID --value) == 0 && -z $(systemctl show "$unit" -p ControlGroup --value) ]] || fail '仍有受管进程，没有删除文件'
 scan_state || fail '停止后发现未知内容，没有删除文件'
 unchanged_files || fail '停止后服务或环境文件发生变化，没有删除文件'
-relative=(); for p in "${paths[@]}"; do relative+=("${p#/}"); done
-tar -czf "$backup/components.tar.gz" -C / -- "${relative[@]}" && tar -tzf "$backup/components.tar.gz" >/dev/null || fail '私有备份失败，没有删除文件'
+relative=(); for p in "${paths[@]}"; do [[ -n $cache && $p == "$cache" ]] && continue; relative+=("${p#/}"); done
+if (( ${#relative[@]} )); then
+  tar -czf "$backup/components.tar.gz" -C / -- "${relative[@]}" && tar -tzf "$backup/components.tar.gz" >/dev/null || fail '私有备份失败，没有删除文件'
+fi
 if [[ -n $fragment ]]; then systemctl disable "$unit" || fail '禁用服务失败，没有删除文件'; fi
 if [[ $role == relay && -n ${original_hash[$firewall_unit]:-} ]]; then
   systemctl stop msboost-relay-firewall.service || fail '防火墙维护服务停止失败，组件和备份已保留'
@@ -155,5 +193,12 @@ if [[ -n $state ]]; then
   rmdir -- "$state"
 fi
 if [[ -L $public ]]; then [[ $(readlink "$public") == private/msboost-$role || $(readlink "$public") == /var/lib/private/msboost-$role ]] || fail '公开链接变化，已保留'; rm -- "$public"; fi
+if [[ -n $cache ]]; then
+  scan_cache || fail '缓存变化，停止清理'
+  find "$cache" -mindepth 2 -maxdepth 2 -type f -exec rm -- {} +
+  [[ ! -d $cache/gost-cache ]] || rmdir -- "$cache/gost-cache"
+  rmdir -- "$cache"
+  if [[ -L /var/cache/msboost-executor && $(readlink /var/cache/msboost-executor) == private/msboost-executor ]]; then rm -- /var/cache/msboost-executor; fi
+fi
 systemctl daemon-reload
 printf '此角色已清理；共享程序保留。可恢复私有备份：%s/components.tar.gz\n' "$backup"
