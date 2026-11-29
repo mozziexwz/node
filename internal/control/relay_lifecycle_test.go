@@ -173,7 +173,7 @@ func TestRelayLifecycleAsyncFrontFailureRecorded(t *testing.T) {
 		close(called)
 		return executor.Hop{}, errors.New("simulated partial failure")
 	})
-	f.app.startRelayFront(rule, executor.SSH{}, []byte("private-client-config"))
+	f.app.startRelayFront(rule, executor.SSH{Host: "9.9.9.9"}, []byte("private-client-config"))
 	select {
 	case <-called:
 	case <-time.After(2 * time.Second):
