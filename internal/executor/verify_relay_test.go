@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -57,9 +58,10 @@ func TestEnforcedVerificationUndoesARefusedRelay(t *testing.T) {
 	e.Verifier.Roots = roots
 	meta := &RelayMeta{Source: "code", CodeTail: "2F6H", User: "10086123@qq.com"}
 	out := e.Execute(context.Background(), Job{ID: "codejob", Request: Request{Kind: "relay-code", SSH: testSSH("1.1.1.1"), Front: &front, ClientConfig: []byte(sampleConfig), RateMbps: 5, Meta: meta, Verify: &VerifyOptions{Mode: "enforce"}}})
-	// The check goes through the entry the user would actually connect to.
-	if checked.Host != "9.9.9.9" || checked.Port != 23450 {
-		t.Fatalf("verified %s:%d instead of the front entry", checked.Host, checked.Port)
+	// The check goes to the relay server itself, not through the customer's
+	// front: a domestic front with an allowlist must not fail a working target.
+	if checked.Host != "1.1.1.1" || checked.Port != 23450 {
+		t.Fatalf("verified %s:%d instead of the relay entry", checked.Host, checked.Port)
 	}
 	if out.State != "failed" || out.ErrorCode != "verify_not_msboost" || out.Phase != "verify" || out.FailedRole != "target" || out.Config != nil || out.Hops != nil {
 		t.Fatalf("refused relay reported as %+v", out)
@@ -73,6 +75,61 @@ func TestEnforcedVerificationUndoesARefusedRelay(t *testing.T) {
 	}
 	if scriptsFor(remote, "1.1.1.1", "verify_code") != 0 {
 		t.Fatal("a removed relay was marked verified")
+	}
+}
+
+// Behind a front, the check still covers the relay's own UDP: it is checked
+// at the relay server, whatever the front forwards, while the delivered
+// configuration leads to the front and keeps UDP only if the front has it.
+func TestFrontedRelayIsCheckedAtTheRelayWithItsOwnUDP(t *testing.T) {
+	remote := &fakeRemote{run: func(s SSH, script string) ([]byte, error) {
+		switch {
+		case script == "uname -m\n":
+			return []byte("x86_64\n"), nil
+		case strings.Contains(script, "MSBOOST_RELAY_PORT") && s.Host == "9.9.9.9":
+			return []byte("MSBOOST_RELAY_PORT=24000\nMSBOOST_RELAY_UDP=0\n"), nil
+		case strings.Contains(script, "MSBOOST_RELAY_PORT"):
+			return []byte("MSBOOST_RELAY_PORT=23450\nMSBOOST_RELAY_UDP=1\n"), nil
+		}
+		return []byte("MSBOOST_READY=1\n"), nil
+	}}
+	var mu sync.Mutex
+	var opened []TunnelProfile
+	e := verifyingEngine(remote, func(_ context.Context, p TunnelProfile) (Tunnel, error) {
+		mu.Lock()
+		opened = append(opened, p)
+		mu.Unlock()
+		return &fakeTunnel{probe: &fakeProbe{}}, nil
+	})
+	var probedUDP []byte
+	e.UDPProbe = func(_ context.Context, config []byte) string {
+		probedUDP = config
+		return UDPOff
+	}
+	config, err := WithUDPBinding([]byte(sampleConfig))
+	if err != nil {
+		t.Fatal(err)
+	}
+	front := testSSH("9.9.9.9")
+	out := e.Execute(context.Background(), Job{ID: "udpjob", Request: Request{Kind: "relay-code", SSH: testSSH("1.1.1.1"), Front: &front, ClientConfig: config, RateMbps: 5, Meta: &RelayMeta{Source: "code", CodeTail: "2F6H", User: "10086123@qq.com"}, Verify: &VerifyOptions{Mode: "enforce"}}})
+	if out.State != "succeeded" || out.Verify == nil || out.Verify.Code != VerifyOK || out.Verify.UDP != "reachable" {
+		t.Fatalf("fronted relay: %+v %+v", out, out.Verify)
+	}
+	if len(opened) != 2 || opened[1].Transport != "UDP" {
+		t.Fatalf("tunnels %+v", opened)
+	}
+	for _, p := range opened {
+		if p.Host != "1.1.1.1" || p.Port != 23450 {
+			t.Fatalf("checked %s:%d instead of the relay entry", p.Host, p.Port)
+		}
+	}
+	delivered, err := ParseClientConfig(out.Config)
+	if err != nil || delivered.TargetHost != "9.9.9.9" || delivered.TargetPort != 24000 || delivered.UDP {
+		t.Fatalf("delivered configuration %+v %v", delivered, err)
+	}
+	// The public UDP status describes the delivered entry, the front.
+	if probed, _ := ParseClientConfig(probedUDP); probed.TargetHost != "9.9.9.9" || out.Health == nil || out.Health.PublicUDP != UDPOff {
+		t.Fatalf("public UDP of %+v: %+v", probed, out.Health)
 	}
 }
 

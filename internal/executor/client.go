@@ -78,6 +78,9 @@ func setCapabilityHeaders(h http.Header) {
 	h.Set(SSHKeyHeader, "1")
 	h.Set(RelayCodeHeader, "1")
 	h.Set(RelayVerifyHeader, "1")
+	if hasIPv6Route() {
+		h.Set(RelayVerifyIPv6Header, "1")
+	}
 	h.Set(NodeUpgradeHeader, "1")
 	h.Set(NodeUDPHeader, "1")
 	h.Set(GostAccelerateHeader, "1")

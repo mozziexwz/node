@@ -141,30 +141,7 @@ func (m *mihomoRunner) Open(ctx context.Context, p TunnelProfile) (Tunnel, error
 		os.RemoveAll(home)
 		return nil, err
 	}
-	transport := "TCP"
-	if p.Transport == "UDP" {
-		transport = "UDP"
-	}
-	proxy := map[string]any{
-		"name": "verify", "type": "mieru", "server": p.Host, "port": p.Port, "transport": transport,
-		"username": p.Username, "password": p.Password,
-		// With the standard handshake mihomo waits for the node's answer and
-		// closes the connection when the node refuses. Its SOCKS listener
-		// still accepts every connect at once (see Verifier.Verify).
-		"multiplexing": "MULTIPLEXING_LOW", "handshake-mode": "HANDSHAKE_STANDARD",
-	}
-	if p.TrafficPattern != "" {
-		proxy["traffic-pattern"] = p.TrafficPattern
-	}
-	// JSON is valid YAML, so the configuration needs no hand-written quoting.
-	config, err := json.Marshal(map[string]any{
-		"mode": "rule", "log-level": "silent", "ipv6": false, "allow-lan": false,
-		"find-process-mode": "off", "geo-auto-update": false,
-		"profile":   map[string]any{"store-selected": false, "store-fake-ip": false},
-		"listeners": []any{map[string]any{"name": "verify-in", "type": "socks", "listen": "127.0.0.1", "port": port, "udp": false}},
-		"proxies":   []any{proxy},
-		"rules":     []string{"MATCH,verify"},
-	})
+	config, err := mihomoVerifyConfig(p, port)
 	if err != nil {
 		os.RemoveAll(home)
 		return nil, err
@@ -201,6 +178,39 @@ func (m *mihomoRunner) Open(ctx context.Context, p TunnelProfile) (Tunnel, error
 		case <-time.After(100 * time.Millisecond):
 		}
 	}
+}
+
+// mihomoVerifyConfig is the whole configuration of one check: a SOCKS
+// listener on loopback and the one mieru proxy every connection goes through.
+// IPv6 is on so that an IPv6 relay entry can be dialled; with it off mihomo
+// refuses every IPv6 address before trying. The listener stays on loopback,
+// so this only opens the way out. Verifier.Verify passes the address it has
+// already reached as the server, so mihomo resolves no name of its own.
+func mihomoVerifyConfig(p TunnelProfile, socksPort int) ([]byte, error) {
+	transport := "TCP"
+	if p.Transport == "UDP" {
+		transport = "UDP"
+	}
+	proxy := map[string]any{
+		"name": "verify", "type": "mieru", "server": p.Host, "port": p.Port, "transport": transport,
+		"username": p.Username, "password": p.Password,
+		// With the standard handshake mihomo waits for the node's answer and
+		// closes the connection when the node refuses. Its SOCKS listener
+		// still accepts every connect at once (see Verifier.Verify).
+		"multiplexing": "MULTIPLEXING_LOW", "handshake-mode": "HANDSHAKE_STANDARD",
+	}
+	if p.TrafficPattern != "" {
+		proxy["traffic-pattern"] = p.TrafficPattern
+	}
+	// JSON is valid YAML, so the configuration needs no hand-written quoting.
+	return json.Marshal(map[string]any{
+		"mode": "rule", "log-level": "silent", "ipv6": true, "allow-lan": false,
+		"find-process-mode": "off", "geo-auto-update": false,
+		"profile":   map[string]any{"store-selected": false, "store-fake-ip": false},
+		"listeners": []any{map[string]any{"name": "verify-in", "type": "socks", "listen": "127.0.0.1", "port": socksPort, "udp": false}},
+		"proxies":   []any{proxy},
+		"rules":     []string{"MATCH,verify"},
+	})
 }
 
 func freeLoopbackPort() (int, error) {
