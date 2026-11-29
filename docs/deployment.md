@@ -77,4 +77,14 @@ msboost purge
 
 `uninstall` 移除本站反代入口、容器和专用网络，保留所有 MSBOOST 数据及扩展，用 `repair` 恢复。`purge` 需要两次确认，仅删除本站入口/扩展、`/opt/msboost` 和 `msboost_app_data`、`msboost_database_data` 两个业务卷。不会停止或卸载共享 Caddy，不删除共享证书、其他站点、其他容器、Docker 或独立 Agent。
 
+### 席位上限与付款处置版本的回退约束
+
+本次整改引入订单状态 `cancelled`、`refund_pending`、`refunded`、付款冲突记录 `payment_conflicts`、附件正文表 `attachment_blobs` 和权益字段 `maxActiveHolders`。v2.13.0 的支付回调只接受 `pending` 与 `expired`，回退到它会让已取消订单的晚到付款无法入账，旧版前端也只显示原始状态值。因此：
+
+- 应先发布只识别三种新状态的兼容版本（把 `cancelled` 的首次有效付款转 `paid_review`，对 `refund_pending`、`refunded` 的相同交易号重放返回 `success`，前端识别三种文案），升级后只允许回退到该版本。本仓库本轮按“当前站点没有持续在线收款”跳过了这一预发，没有提供兼容版本；有在线收款时请先补做。
+- 回退期间旧版会忽略 `maxActiveHolders`（即不限席位），在旧版中保存过的权益会丢失该字段；回退前告知站长，重新升级后复核各权益上限。
+- 若被迫回退到 v2.13.0：先停用全部在线支付渠道，等所有在线待付单到期后再切换；回退期间被拒的通知须对照网关后台流水人工核对，重新升级后网关重试可正常入账。
+- 附件正文已移入 `attachment_blobs` 的数据库，回退到不认识该表的版本前，先停止面板并运行 `msboost-restore attachments-inline`（见[备份与恢复](backup-recovery.md)）。
+- 执行机升级顺序为先面板、后执行机；新执行机连旧面板时快速通道与进度上报自动停用。
+
 整站备份、异地验证与恢复见[备份说明](disaster-backup.md)。恢复只支持 v2.0 新格式，并要求目标没有 MSBOOST 安装或同名资源；目标可以有其他由标准 Caddyfile 管理的网站。自定义 JSON/API Caddy、特殊插件/服务单元由管理员自行审核，不自动改写。
