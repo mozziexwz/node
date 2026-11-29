@@ -501,6 +501,9 @@ func executorCapabilitiesFromRequest(r *http.Request) []string {
 	if r.Header.Get(executor.RelayVerifyHeader) == "1" {
 		out = append(out, executor.RelayVerifyCapability)
 	}
+	if r.Header.Get(executor.RelayVerifyIPv6Header) == "1" {
+		out = append(out, executor.RelayVerifyIPv6Capability)
+	}
 	if r.Header.Get(executor.NodeUpgradeHeader) == "1" {
 		out = append(out, executor.NodeUpgradeCapability)
 	}
@@ -534,6 +537,9 @@ func requiredCapabilities(r executor.Request) []string {
 	}
 	if r.Verify != nil || r.Kind == "relay-verify" {
 		out = append(out, executor.RelayVerifyCapability)
+	}
+	if executor.VerifyNeedsIPv6(r) {
+		out = append(out, executor.RelayVerifyIPv6Capability)
 	}
 	if r.Kind == "upgrade" || r.Kind == "fetch-config" {
 		out = append(out, executor.NodeUpgradeCapability)
@@ -600,6 +606,8 @@ func (t *TaskService) executorUnavailable(s *State, request executor.Request) er
 		return errors.New("请先升级在线执行机后使用按任务清理；旧执行机不会接收此操作")
 	case slices.Contains(need, executor.RelayVerifyCapability) && !declared[executor.RelayVerifyCapability]:
 		return errors.New("在线执行机需要升级后才能校验中转目标，请联系管理员升级执行机")
+	case slices.Contains(need, executor.RelayVerifyIPv6Capability) && !declared[executor.RelayVerifyIPv6Capability]:
+		return errors.New("没有能校验 IPv6 入口的在线执行机（需升级并具备 IPv6 出口），请联系管理员")
 	case slices.Contains(need, executor.NodeUpgradeCapability) && !declared[executor.NodeUpgradeCapability]:
 		return errors.New("在线执行机需要升级后才能升级节点或取回配置文件，请联系管理员升级执行机")
 	case slices.Contains(need, executor.NodeUDPCapability) && !declared[executor.NodeUDPCapability]:

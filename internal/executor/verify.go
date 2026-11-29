@@ -188,6 +188,11 @@ func (v *Verifier) Verify(ctx context.Context, config []byte, opts VerifyOptions
 	if err != nil {
 		return done(VerifyReport{Code: VerifyEntryUnreachable})
 	}
+	// The tunnel goes to the address that just answered: mihomo then resolves
+	// no name itself, and both steps use the same address family.
+	if addr, ok := conn.RemoteAddr().(*net.TCPAddr); ok && addr.IP != nil && !addr.IP.IsUnspecified() {
+		profile.Host = addr.IP.String()
+	}
 	_ = conn.Close()
 	open := v.Open
 	if open == nil {
@@ -229,7 +234,7 @@ func (v *Verifier) Verify(ctx context.Context, config []byte, opts VerifyOptions
 	_ = probe.Close()
 	report.Filter = v.filterCheck(ctx, tunnel, opts)
 	if info.UDP {
-		report.UDP = v.ProbeUDP(ctx, config)
+		report.UDP = v.probeUDP(ctx, profile)
 	}
 	return done(report)
 }
@@ -250,13 +255,18 @@ func (v *Verifier) ProbeUDP(ctx context.Context, config []byte) string {
 	if err != nil || !info.UDP {
 		return UDPOff
 	}
+	return v.probeUDP(ctx, tunnelProfile(info))
+}
+
+// probeUDP runs the UDP check for one tunnel profile; Verify passes the
+// address its TCP check reached.
+func (v *Verifier) probeUDP(ctx context.Context, profile TunnelProfile) string {
 	now := v.Now
 	if now == nil {
 		now = time.Now
 	}
 	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
-	profile := tunnelProfile(info)
 	profile.Transport = "UDP"
 	open := v.Open
 	if open == nil {

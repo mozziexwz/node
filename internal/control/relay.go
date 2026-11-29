@@ -1329,6 +1329,9 @@ func (a *App) relayCreateRule(w http.ResponseWriter, r *http.Request) {
 					return errors.New("客户前置机不能使用本站链路节点地址")
 				}
 			}
+			if _, err := relayFrontForward(s, route, route.EntryAddress, in.Front.Host); err != nil {
+				return err
+			}
 		}
 		out = UserRule{ID: commerceID(), UserID: u.ID, RouteID: route.ID, RouteName: route.Name, TargetHash: targetHash, TargetHost: info.TargetHost, TargetPort: info.TargetPort, Version: 1, State: "pending", EntryAddress: route.EntryAddress, CreatedAt: now, RequestID: in.RequestID, TrafficEntitlementVersion: entitlementVersion(s, u.ID)}
 		out.EntitlementVersion = entitlementVersion(s, u.ID)
@@ -1714,19 +1717,76 @@ func relayDiagnosticTarget(rule UserRule) (string, error) {
 	if len(rule.Segments) == 0 || rule.TargetPort < 1 || rule.TargetPort > 65535 {
 		return "", errors.New("missing terminal segment")
 	}
-	targets := append([]string(nil), rule.Segments[len(rule.Segments)-1].Runtime.Targets...)
-	sort.Strings(targets)
-	for _, address := range targets {
+	if targets := relayVerifyTargets(rule); len(targets) > 0 {
+		return targets[0], nil
+	}
+	return "", errors.New("missing validated public target")
+}
+
+// relayFrontForward is the address a customer front forwards to: an address
+// of the route's entry in the front's own address family. The entry admits
+// only the front's registered address, and its guard accepts a connection
+// before it checks the source, so a front reaching the entry over the other
+// family (an IPv4 front sent to a dual-stack name that resolved to IPv6)
+// would be cut off silently after connecting. The rule's entry address is
+// used when it already fits, then the route's configured entry addresses,
+// then the entry Agent's registered ones.
+func relayFrontForward(s *State, route Route, entryAddress, frontHost string) (string, error) {
+	front := net.ParseIP(frontHost)
+	if front == nil {
+		return "", errors.New("前置机地址无效")
+	}
+	candidates := append([]string{entryAddress}, route.EntryAddresses...)
+	if agent, ok := LoadDoc[RelayAgent](s, "relay_agents", route.EntryAgentID); ok {
+		candidates = append(candidates, relayNodeAddresses(agent)...)
+	}
+	for _, address := range candidates {
+		ip := net.ParseIP(address)
+		if ip != nil && (ip.To4() != nil) == (front.To4() != nil) && executor.PublicIP(ip.String()) == nil {
+			return ip.String(), nil
+		}
+	}
+	if front.To4() != nil {
+		return "", errors.New("此线路入口没有 IPv4 地址，不能使用 IPv4 前置机")
+	}
+	return "", errors.New("此线路入口没有 IPv6 地址，不能使用 IPv6 前置机")
+}
+
+// relayVerifyTargets lists, sorted, every immutable provision-time resolved
+// public target of the terminal forwarding segment. A name resolves to up to
+// eight of them and the relay forwards to each in turn, so a direct check
+// picks one at random (relayVerifyTarget) instead of always the first.
+func relayVerifyTargets(rule UserRule) []string {
+	if len(rule.Segments) == 0 || rule.TargetPort < 1 || rule.TargetPort > 65535 {
+		return nil
+	}
+	var out []string
+	for _, address := range rule.Segments[len(rule.Segments)-1].Runtime.Targets {
 		host, rawPort, err := net.SplitHostPort(address)
 		if err != nil || net.ParseIP(host) == nil || executor.PublicIP(host) != nil {
 			continue
 		}
 		port, err := strconv.Atoi(rawPort)
 		if err == nil && port == rule.TargetPort {
-			return net.JoinHostPort(net.ParseIP(host).String(), rawPort), nil
+			out = append(out, net.JoinHostPort(net.ParseIP(host).String(), rawPort))
 		}
 	}
-	return "", errors.New("missing validated public target")
+	sort.Strings(out)
+	return out
+}
+
+// relayVerifyTarget is one of the rule's targets chosen at random, "" when it
+// has none.
+func relayVerifyTarget(rule UserRule) string {
+	targets := relayVerifyTargets(rule)
+	if len(targets) == 0 {
+		return ""
+	}
+	n, err := cryptorand.Int(cryptorand.Reader, big.NewInt(int64(len(targets))))
+	if err != nil {
+		return targets[0]
+	}
+	return targets[n.Int64()]
 }
 
 func (a *App) relayResetTarget(w http.ResponseWriter, r *http.Request) {

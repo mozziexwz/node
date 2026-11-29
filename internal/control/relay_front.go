@@ -61,18 +61,30 @@ func (a *App) startRelayFront(rule UserRule, ssh executor.SSH, config []byte) {
 		defer cancel()
 		key := rule.UserID + ":" + rule.RouteID
 		err := a.relayFrontReady(ctx, key)
+		forward := ""
+		if err == nil {
+			err = a.Store.View(func(s *State) error {
+				route, ok := LoadDoc[Route](s, "routes", rule.RouteID)
+				if !ok {
+					return errors.New("route missing")
+				}
+				var e error
+				forward, e = relayFrontForward(s, route, rule.EntryAddress, ssh.Host)
+				return e
+			})
+		}
 		attempted := false
 		var hop executor.Hop
 		if err == nil {
 			if value, ok := relayFrontProvisioners.Load(a); ok {
 				attempted = true
-				hop, err = value.(frontProvisioner)(ctx, rule.UserID, ssh, rule.EntryAddress, rule.EntryPort, rule.UDP == "pending")
+				hop, err = value.(frontProvisioner)(ctx, rule.UserID, ssh, forward, rule.EntryPort, rule.UDP == "pending")
 			} else {
 				err = errors.New("front executor unavailable")
 			}
 		}
 		ssh = ssh.WithoutSecrets()
-		if err == nil && (hop.FromHost != ssh.Host || hop.FromPort < 1 || hop.FromPort > 65535 || hop.ToHost != rule.EntryAddress || hop.ToPort != rule.EntryPort) {
+		if err == nil && (hop.FromHost != ssh.Host || hop.FromPort < 1 || hop.FromPort > 65535 || hop.ToHost != forward || hop.ToPort != rule.EntryPort) {
 			err = errors.New("front result mismatch")
 		}
 		if err == nil {

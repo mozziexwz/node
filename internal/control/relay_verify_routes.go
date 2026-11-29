@@ -7,6 +7,7 @@ import (
 	"math/big"
 	"net"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -80,6 +81,8 @@ type relayVerifyWork struct {
 	recent   map[string]verifyOutcome
 	alerted  int64
 	kick     chan struct{}
+	// exitProbe, when set (tests), replaces the exit's TCP check of a target.
+	exitProbe func(ctx context.Context, key, target string) string
 }
 
 func (w *relayVerifyWork) wake() {
@@ -211,7 +214,8 @@ func relayVerifyMaintain(s *State, rule *UserRule, v RelayVerifySettings, now in
 }
 
 // relayVerifyDue says whether the scheduler should check a rule now. Paused
-// rules are checked directly at the node, since their relay is stopped.
+// rules are checked directly at the node, since their relay is stopped (see
+// verifyRule, which does the same for rules with a customer front).
 func relayVerifyDue(s *State, rule UserRule, v RelayVerifySettings, now int64) bool {
 	check := rule.Verify
 	if v.Donation == "off" || check == nil || check.State == "exempt" || check.NextAt > now || rule.SealedConfig == "" || relayRecoveryRequired(s, rule) {
@@ -390,11 +394,31 @@ type verifyNotice struct {
 	at           int64
 }
 
+// verifyRule runs one check of a rule and applies its result.
+//
+// Through the route's real entry the node sees the route's exit as the
+// source, the same as for real traffic, so it cannot treat a check apart. Two
+// kinds of rule are checked at the node itself, with the same account: a
+// paused rule, whose relay is stopped, and a rule with a customer front,
+// whose entry admits only the front and whose front, being the customer's own
+// server, already sees the executor anyway. A front far from the executor
+// (a domestic server with an allowlist, a congested border) would otherwise
+// fail checks of a working node.
+//
+// At the node, an unreachable "entry" is the node: the route's exit then
+// tells a stopped node apart from one that took no connection from the
+// executor. For the latter a front rule is checked through its front as
+// before, so a direct check never does worse than the old way; a paused rule
+// has no other way and gets no result this round. The executor's addresses
+// are never published for customers to allow: a node that admits only the
+// route's exit passes through its front, and anything else is a matter for
+// an administrator (exemption).
 func (a *App) verifyRule(ctx context.Context, key string, verify routeVerifier) {
 	var rule UserRule
-	var config []byte
+	var config, fallback []byte
 	var options *executor.VerifyOptions
 	var settings RelayVerifySettings
+	target := ""
 	direct := false
 	err := a.Store.View(func(s *State) error {
 		var ok bool
@@ -408,28 +432,36 @@ func (a *App) verifyRule(ctx context.Context, key string, verify routeVerifier) 
 		if err != nil {
 			return err
 		}
-		config = raw
-		if rule.Verify.State == "paused" {
-			// The relay is stopped: check the node itself with the same account.
-			target, err := relayDiagnosticTarget(rule)
-			if err != nil {
-				return err
-			}
-			host, portText, _ := net.SplitHostPort(target)
-			port, _ := strconv.Atoi(portText)
-			config, err = executor.RewriteClientConfig(raw, host, port)
-			clear(raw)
-			if err != nil {
-				return err
-			}
-			direct = true
+		paused := rule.Verify.State == "paused"
+		target = relayVerifyTarget(rule)
+		if !paused && (!rule.HasFront || target == "") {
+			config = raw
+			return nil
 		}
+		if target == "" {
+			clear(raw)
+			return errors.New("missing validated public target")
+		}
+		host, portText, _ := net.SplitHostPort(target)
+		port, _ := strconv.Atoi(portText)
+		config, err = executor.RewriteClientConfig(raw, host, port)
+		if err != nil || paused {
+			clear(raw)
+		} else {
+			fallback = raw
+		}
+		if err != nil {
+			return err
+		}
+		direct = true
 		return nil
 	})
 	if err != nil || options == nil {
 		clear(config)
+		clear(fallback)
 		return
 	}
+	defer clear(fallback)
 	checkCtx, cancel := context.WithTimeout(ctx, 4*time.Minute)
 	defer cancel()
 	// Scheduled rechecks never crowd out interactive work; a requested check
@@ -440,12 +472,29 @@ func (a *App) verifyRule(ctx context.Context, key string, verify routeVerifier) 
 		priority = taskPriorityInteractive
 	}
 	checkCtx = withTaskPriority(checkCtx, priority)
-	report, err := verify(checkCtx, rule.UserID, config, *options)
-	clear(config)
-	if err != nil {
-		report = executor.VerifyReport{Code: executor.VerifyUnavailable}
+	run := func(config []byte) executor.VerifyReport {
+		report, err := verify(checkCtx, rule.UserID, config, *options)
+		clear(config)
+		if err != nil {
+			return executor.VerifyReport{Code: executor.VerifyUnavailable}
+		}
+		return report
 	}
-	if report.Code == executor.VerifyTunnelFailed && !direct && a.relayExitReachesTarget(checkCtx, key) == "unreachable" {
+	report := run(config)
+	viaFront := false
+	switch {
+	case direct && report.Code == executor.VerifyEntryUnreachable:
+		switch {
+		case a.verifyExitReaches(checkCtx, key, target) == "unreachable":
+			report = executor.VerifyReport{Code: executor.VerifyTargetDown, ElapsedMS: report.ElapsedMS}
+		case fallback != nil:
+			// The node is up, or the exit cannot tell, but took no connection
+			// from the executor: check through the customer's front.
+			report, viaFront = run(fallback), true
+		default:
+			report = executor.VerifyReport{Code: executor.VerifyUnavailable, ElapsedMS: report.ElapsedMS}
+		}
+	case report.Code == executor.VerifyTunnelFailed && !direct && a.verifyExitReaches(checkCtx, key, target) == "unreachable":
 		report.Code = executor.VerifyTargetDown
 	}
 	now := time.Now().UnixMilli()
@@ -461,10 +510,23 @@ func (a *App) verifyRule(ctx context.Context, key string, verify routeVerifier) 
 			return nil
 		}
 		policy := relayVerifySettings(s)
+		applied := report
 		if current.Verify != nil {
 			current.Verify.Manual = false
+			if direct && !viaFront {
+				// A direct check has no relay UDP to try: keep the last result.
+				applied.UDP = current.Verify.UDP
+			}
 		}
-		events := applyRuleVerify(s, &current, report, policy, now)
+		events := applyRuleVerify(s, &current, applied, policy, now)
+		if viaFront {
+			// Unreachable through the front is the customer's front, not the route.
+			for i, event := range events {
+				if event == "relay.verify.route_problem" {
+					events[i] = "relay.verify.front_unreachable"
+				}
+			}
+		}
 		if report.Code == executor.VerifyOK {
 			// The target is an MSBOOST node: a rule waiting for UDP opens it.
 			_ = a.relayEnableUDP(s, &current)
@@ -531,9 +593,19 @@ func (a *App) notifyRuleVerify(notice verifyNotice) {
 	})
 }
 
+// verifyExitReaches is relayExitReachesTarget, or the stand-in a test set.
+func (a *App) verifyExitReaches(ctx context.Context, key, target string) string {
+	if probe := a.relayVerify.exitProbe; probe != nil {
+		return probe(ctx, key, target)
+	}
+	return a.relayExitReachesTarget(ctx, key, target)
+}
+
 // relayExitReachesTarget asks the route's first exit to open a TCP connection
 // to the user's node, telling a stopped node apart from a refused handshake.
-func (a *App) relayExitReachesTarget(ctx context.Context, key string) string {
+// target is the address the check used, one of the rule's own targets; empty
+// means the first of them. Results: reachable, unreachable or unknown.
+func (a *App) relayExitReachesTarget(ctx context.Context, key, target string) string {
 	var rule UserRule
 	exitAgentID := ""
 	capable := false
@@ -563,8 +635,11 @@ func (a *App) relayExitReachesTarget(ctx context.Context, key string) string {
 	if !capable {
 		return "unknown"
 	}
-	target, err := relayDiagnosticTarget(rule)
-	if err != nil {
+	targets := relayVerifyTargets(rule)
+	if target == "" && len(targets) > 0 {
+		target = targets[0]
+	}
+	if !slices.Contains(targets, target) {
 		return "unknown"
 	}
 	job, err := a.relayDiagnostics.begin("verify:"+rule.ID, rule.ID, exitAgentID, target)

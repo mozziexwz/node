@@ -80,23 +80,27 @@ Task 字段：`id,userId,kind,host,sshPort,sshFingerprint,mode?,remark?,state,ph
 
 校验证明一条中转确实通往 MSBOOST 节点。执行机从中转入口出发，用使用者自己的节点配置建立一次短时 mieru 隧道，经隧道连接节点只监听回环地址的探测服务 `127.0.0.1:20424` 并完成一次 hello：回复必须恰好是 `version,operation,nonce,success,node_id` 五个字段，`nonce` 与本次随机值相同，`node_id` 为 32 位十六进制。只有 MSBOOST 节点运行这个服务，且只能经隧道访问，所以只通过 mieru 认证不算通过。mihomo 的本地 SOCKS 入口会先答应连接、再去建隧道，隧道失败时只是断开，所以探测服务一个字节都没回时，执行机再经隧道与对照站点做一次 TLS 握手，用来区分「隧道没通」和「隧道通了但没有探测服务」。随后经同一服务请节点向游戏检测目标发起一次 TCP 连接，再经隧道分别与对照站点和本应被节点拒绝的站点做 TLS 握手，检查节点的过滤规则；这两项只记录，不影响结论。整次校验最长 90 秒，产生几 KB 流量，按普通流量计入该线路。
 
-结果为 `verify:{code,game?,filter?,udp?,elapsedMs}`，不含节点地址、账号或配置的任何部分。配置带 UDP 绑定、校验又通过时，执行机再经入口用 UDP 打开同一隧道完成一次 hello，`udp` 的取值同 `publicUDP`；自备中转的 `publicUDP` 直接用这个结果：
+执行机先用 TCP 连一次入口，隧道随后直接连这次连上的那个 IP（UDP 检测也用它），mihomo 不再自行解析域名，两步一定是同一地址族。
+
+结果为 `verify:{code,game?,filter?,udp?,elapsedMs}`，不含节点地址、账号或配置的任何部分。配置带 UDP 绑定、校验又通过时，执行机再经入口用 UDP 打开同一隧道完成一次 hello，`udp` 的取值同 `publicUDP`；没有前置机的自备中转，`publicUDP` 直接用这个结果：
 
 | `code` | 含义 | 算作目标问题 |
 |---|---|---|
 | `ok` | 目标是 MSBOOST 节点。`game`：`ok,refused,timeout,unreachable,failed,skipped`；`filter`：`ok`、`missing`（本应拒绝的站点可以访问）、`inconclusive`（对照站点也失败，无法判断）、`skipped` | — |
 | `tunnel_failed` | 隧道没有建立：探测服务没有任何回复，经隧道也连不上对照站点。配置与节点不匹配、节点已重新部署，或目标不是 mieru | 是 |
 | `not_msboost` | 隧道是通的，但对端没有 MSBOOST 探测服务：探测服务的回复不符，或没有回复、对照站点却能连上。不是 MSBOOST 节点，或节点版本较低 | 是 |
-| `entry_unreachable` | 7 秒内连不上中转入口 | 否，属于中转自身的问题 |
+| `entry_unreachable` | 7 秒内连不上中转入口（面板直连节点校验时，指连不上节点；见商务契约的调度说明） | 否，属于中转自身的问题 |
 | `target_down` | 节点没有运行；只由面板判定，执行机不会回报 | 否 |
 | `unavailable` | 执行机本次未能完成校验（下载、沙箱、时钟等） | 否 |
 
 - 校验由网站安排。浏览器在 `POST /api/tasks` 中提交 `verify` 或 `reportVerified` 返回 HTTP 400。
 - `relay`（免费自备中转）：管理员设置 `free:"selftest"` 时附带只记录的校验，任务详情显示「中转自测」，从不因此拒绝或撤销。没有声明校验能力的在线执行机时跳过校验，照常配置。
 - `relay-code`：按 `code` 设置。`log` 只把结果记入使用记录（`verify,verifiedAt`）。`enforce` 时 `tunnel_failed`、`not_msboost` 和 `entry_unreachable` 会让执行机删除刚建立的中转和前置机上的配置，任务失败（`phase:"verify"`，`errorCode` 为 `verify_tunnel_failed`、`verify_not_msboost` 或 `verify_entry_unreachable`，`failedRole:"target"`），本次不计次；`unavailable` 不阻止建立。强制校验只派给声明了校验能力的执行机，没有时拒绝使用并提示升级执行机。
+- 带前置机的 `relay` / `relay-code`：校验连中转服务器自己的入口（`SSH.Host` 与中转端口，端口不限来源），不经使用者的前置机，避免国内前置机的入站白名单或跨境链路把正常目标判成失败；校验配置按中转服务器自己是否转发 UDP 带上 UDP 绑定。交付给使用者的配置仍指向前置机，`publicUDP` 另外对前置机单独探测。
 - 中转服务器 `meta.json` 写入 `verified`。网站读取服务器列表时给 `relay-inventory` 附带 `reportVerified:true`，执行机返回每条中转的 `verified`，拥有者的列表据此显示。
-- `relay-verify`：面板为捐赠权益线路发起的内部任务，只有 `clientConfig`（入口改写为该规则的线路入口；规则被校验暂停时为客户节点本身）和 `verify`，不带 SSH，也不占用服务器。期限 10 分钟，不进入用户任务列表，管理员审计可见，结束 7 天后删除记录，结果保留在规则上。调度和处理见 [商务契约](contracts-commerce.md) 的「用户配置」。
-- 隧道客户端是 mihomo v1.19.33，两架构 `.gz` 的 SHA-256 与节点安装器相同并固定在代码中。执行机第一次校验时从 GitHub Release 下载到服务私有的临时目录并核对摘要，之后每次启动前再次核对；它作为单独程序运行，只监听回环地址，关闭进程查找和 IPv6，校验结束即停止并删除工作目录。执行机不链接 mieru 代码。`MSBOOST_MIHOMO_BINARY` 可改用管理员自备的本机文件，按原样使用。
+- `relay-verify`：面板为捐赠权益线路发起的内部任务，只有 `clientConfig`（入口改写为该规则的线路入口；规则被校验暂停或带客户前置机时为客户节点本身，前置规则直连不通时回退为前置机入口）和 `verify`，不带 SSH，也不占用服务器。期限 10 分钟，不进入用户任务列表，管理员审计可见，结束 7 天后删除记录，结果保留在规则上。调度和处理见 [商务契约](contracts-commerce.md) 的「用户配置」。
+- 隧道客户端是 mihomo v1.19.33，两架构 `.gz` 的 SHA-256 与节点安装器相同并固定在代码中。执行机第一次校验时从 GitHub Release 下载到服务私有的临时目录并核对摘要，之后每次启动前再次核对；它作为单独程序运行，只监听回环地址，关闭进程查找，开启 IPv6（只放开出站，用于连接 IPv6 入口；关闭时 mihomo 会在本地拒绝所有 IPv6 地址），校验结束即停止并删除工作目录。执行机不链接 mieru 代码。`MSBOOST_MIHOMO_BINARY` 可改用管理员自备的本机文件，按原样使用。
+- IPv6 入口：校验要连接的地址是 IPv6 字面量时（`relay-verify` 的配置入口；带校验的 `relay` / `relay-code` 的中转服务器或前置机），任务只派给声明 `relay_verify_ipv6_v1`（头 `X-MSBOOST-Relay-Verify-IPv6: 1`）的执行机。执行机只在本机有通往公网 IPv6 的路由、且源地址为公网地址时声明（每分钟复查一次，检查时不发包）。没有这样的在线执行机时，`relay-verify` 记为 `unavailable`，`relay-code` 的 `log` 跳过校验、`enforce` 提示升级执行机。入口是域名时不做此判断。
 - 校验用的配置与 SSH 凭据一样只在执行任务的内存信封中，不写入任务记录、数据库或日志。
 - 实机检查：在 Linux 上用 `go test -c -o verify-field.test ./internal/executor` 编译，再以 `MSBOOST_VERIFY_FIELD=<放客户端配置的目录> ./verify-field.test -test.run TestVerifyField -test.v` 运行，会用真实的 mihomo 逐个校验目录里的配置并打印结果；不设这个变量时该测试跳过。
 

@@ -305,13 +305,23 @@ func (e *Engine) dd(ctx context.Context, job Job, r Result) Result {
 	return r
 }
 func resolvePublicTarget(ctx context.Context, host string) (string, error) {
+	return resolvePublicTargetLike(ctx, host, "")
+}
+
+// lookupNetIP resolves names for resolvePublicTargetLike; tests replace it.
+var lookupNetIP = net.DefaultResolver.LookupNetIP
+
+// resolvePublicTargetLike is resolvePublicTarget preferring an address in the
+// family of like, an IP. A paid-route entry admits a front only from its
+// registered address, so a front must reach it in that address's family.
+func resolvePublicTargetLike(ctx context.Context, host, like string) (string, error) {
 	if ip, err := netip.ParseAddr(host); err == nil {
 		if err := PublicIP(ip.String()); err != nil {
 			return "", err
 		}
 		return ip.String(), nil
 	}
-	ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+	ips, err := lookupNetIP(ctx, "ip", host)
 	if err != nil || len(ips) == 0 {
 		return "", errors.New("目标域名解析失败")
 	}
@@ -321,6 +331,13 @@ func resolvePublicTarget(ctx context.Context, host string) (string, error) {
 		}
 	}
 	// Freeze resolution into runtime config to prevent later DNS rebinding.
+	if want, err := netip.ParseAddr(like); err == nil {
+		for _, ip := range ips {
+			if ip.Unmap().Is4() == want.Unmap().Is4() {
+				return ip.Unmap().String(), nil
+			}
+		}
+	}
 	return ips[0].String(), nil
 }
 
@@ -364,6 +381,7 @@ func (e *Engine) relay(ctx context.Context, job Job, r Result) Result {
 	}
 	r.Hops = []Hop{{FromHost: job.Request.SSH.Host, FromPort: port, ToHost: info.TargetHost, ToPort: info.TargetPort, UDP: udp}}
 	entryHost, entryPort := job.Request.SSH.Host, port
+	relayUDP := udp
 	if job.Request.Front != nil {
 		// The front belongs to the user. A relay code's private owner note is
 		// recorded only on the owner's server; the front keeps the user's remark.
@@ -409,8 +427,27 @@ func (e *Engine) relay(ctx context.Context, job Job, r Result) Result {
 	publicUDP := ""
 	if opts := job.Request.Verify; opts != nil {
 		reportPhase(ctx, "verify")
-		report := e.verifier().Verify(ctx, r.Config, *opts)
-		publicUDP = report.UDP
+		// The check proves where the relay leads, so it goes to the relay
+		// server itself: a customer front, often a domestic server with an
+		// allowlist or behind a congested border, would fail a working target.
+		// The relay port admits any source; the user's configuration still
+		// leads to the front. UDP is checked as far as the relay serves it.
+		checked := r.Config
+		if job.Request.Front != nil {
+			checked, err = RewriteClientConfig(job.Request.ClientConfig, job.Request.SSH.Host, port)
+			if err == nil && relayUDP {
+				checked, err = WithUDPBinding(checked)
+			}
+			if err != nil {
+				return failed(r, "config", "入口配置生成失败")
+			}
+		}
+		report := e.verifier().Verify(ctx, checked, *opts)
+		if job.Request.Front == nil {
+			// Through a front the delivered entry is the front; UDP there is
+			// probed below on its own.
+			publicUDP = report.UDP
+		}
 		r.Verify = &report
 		if opts.Mode == "enforce" && (VerifyBlocks(report.Code) || report.Code == VerifyEntryUnreachable) {
 			// Nothing of a refused relay is left behind on either server.
@@ -488,7 +525,9 @@ func (e *Engine) front(ctx context.Context, job Job, r Result) Result {
 	if target == nil || target.Port < 1 || target.Port > 65535 {
 		return failed(r, "validate", "内部前置任务目标无效")
 	}
-	host, err := resolvePublicTarget(ctx, target.Host)
+	// Current panels send an address in the front's family; an older one may
+	// still send the entry's name.
+	host, err := resolvePublicTargetLike(ctx, target.Host, job.Request.SSH.Host)
 	if err != nil {
 		return failed(r, "target", err.Error())
 	}
