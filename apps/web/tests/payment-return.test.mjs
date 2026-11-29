@@ -599,9 +599,15 @@ test(
         await page.goto(base);
         await page.addScriptTag({ content: script });
         await expect(page.getByLabel("兑换返回结果")).toContainText(item.text);
-        await page.clock.runFor(16000);
-        if (item.polls) await expect.poll(() => details).toBeGreaterThan(1);
-        else assert.equal(details, 1, item.text + " kept polling");
+        if (item.polls) {
+          // Only just past the 5 s poll: a longer jump would also fire that
+          // request's 10 s abort timer before its response could arrive.
+          await page.clock.runFor(5500);
+          await expect.poll(() => details).toBeGreaterThan(1);
+        } else {
+          await page.clock.runFor(16000);
+          assert.equal(details, 1, item.text + " kept polling");
+        }
         if (item.order.state !== "pending")
           await expect(page.getByLabel("兑换返回结果")).not.toContainText(
             "若已扣款，请勿重复付款",
