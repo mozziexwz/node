@@ -15,6 +15,8 @@ const emailChallengeGrace = time.Hour
 
 func (a *App) StartHousekeeping(ctx context.Context) {
 	go func() {
+		// Move older inline attachment bodies out of the state row.
+		a.migrateAllAttachments(ctx)
 		ticker := time.NewTicker(time.Hour)
 		defer ticker.Stop()
 		for {
@@ -25,6 +27,7 @@ func (a *App) StartHousekeeping(ctx context.Context) {
 				if err := a.cleanupEmailChallenges(now); err != nil {
 					log.Printf("email challenge cleanup deferred: %v", err)
 				}
+				a.migrateAllAttachments(ctx)
 			}
 		}
 	}()

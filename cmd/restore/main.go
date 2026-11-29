@@ -50,6 +50,17 @@ func main() {
 		}
 		return
 	}
+	if len(os.Args) == 2 && os.Args[1] == "attachments-inline" {
+		// Before switching to a version without the attachment table: copy
+		// every table body back into the state and verify it.
+		moved, err := control.InlineAttachmentsForDowngrade(connectionURL(false), os.Getenv("DATA_DIR"))
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "附件回填："+err.Error())
+			os.Exit(1)
+		}
+		fmt.Printf("附件回填完成：%d 个附件已写回内嵌正文并核对一致。\n", moved)
+		return
+	}
 	if len(os.Args) > 1 && os.Args[1] == "admin-password" {
 		if len(os.Args) != 2 {
 			fmt.Fprintln(os.Stderr, "admin-password 不接受参数；请从本机安装器的无回显终端交互执行。")

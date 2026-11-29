@@ -24,6 +24,9 @@ type State struct {
 	Sessions map[string]*Session                   `json:"sessions"`
 	Settings map[string]any                        `json:"settings"`
 	Docs     map[string]map[string]json.RawMessage `json:"docs"`
+	// blobs reaches attachment bodies on this transaction's connection; it is
+	// never serialized and is nil outside a Store transaction.
+	blobs *blobAccess
 }
 
 type Store struct {
@@ -72,6 +75,14 @@ func openStore(c Config) (*Store, error) {
 		}
 	}
 	if _, err = db.ExecContext(ctx, "CREATE TABLE IF NOT EXISTS control_state (id INTEGER PRIMARY KEY, payload TEXT NOT NULL, revision BIGINT NOT NULL DEFAULT 0)"); err != nil {
+		db.Close()
+		return nil, err
+	}
+	blobType := "BLOB"
+	if dialect == "postgres" {
+		blobType = "BYTEA"
+	}
+	if _, err = db.ExecContext(ctx, "CREATE TABLE IF NOT EXISTS attachment_blobs (id TEXT PRIMARY KEY, article_id TEXT NOT NULL, data "+blobType+" NOT NULL, created_at BIGINT NOT NULL)"); err != nil {
 		db.Close()
 		return nil, err
 	}
@@ -151,6 +162,11 @@ func (s *Store) transactionWithBackupPause(write, gateOperation bool, fn func(*S
 	if write && s.dialect == "sqlite" {
 		begin = "BEGIN IMMEDIATE"
 	}
+	// Reads on PostgreSQL see one snapshot for the payload and the
+	// attachment bodies read after it.
+	if !write && s.dialect == "postgres" {
+		begin = "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY"
+	}
 	if _, err = conn.ExecContext(ctx, begin); err != nil {
 		return err
 	}
@@ -179,6 +195,7 @@ func (s *Store) transactionWithBackupPause(write, gateOperation bool, fn func(*S
 	if write && !gateOperation && backupPauseGatePresent(state) {
 		return ErrBackupPauseActive
 	}
+	state.blobs = &blobAccess{ctx: ctx, conn: conn, dialect: s.dialect}
 	if err = fn(state); err != nil {
 		return err
 	}
@@ -192,7 +209,8 @@ func (s *Store) transactionWithBackupPause(write, gateOperation bool, fn func(*S
 		// deterministic, so identical bytes mean there is nothing to persist.
 		changed = string(encoded) != raw
 		if changed {
-			if backupPackedBudget(len(encoded)) > backupMaxBytes && len(encoded) >= len(raw) {
+			// Table-stored attachment bodies count as they will be packed.
+			if backupPackedBudget(len(encoded)+attachmentTableBytes(state)) > backupMaxBytes && len(encoded) >= len(raw) {
 				return errBackupStateCapacity
 			}
 			query = "UPDATE control_state SET payload=?,revision=revision+1 WHERE id=1"

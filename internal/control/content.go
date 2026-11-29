@@ -43,6 +43,10 @@ type attachmentObject struct {
 	ArticleID string     `json:"articleId"`
 	Metadata  Attachment `json:"metadata"`
 	Bytes     []byte     `json:"bytes"`
+	// StoredInTable: the body is in attachment_blobs (see attachment_blobs.go);
+	// SHA256 then identifies its content for restore preflight digests.
+	StoredInTable bool   `json:"storedInTable,omitempty"`
+	SHA256        string `json:"sha256,omitempty"`
 }
 type TicketReply struct {
 	ID        string `json:"id"`
@@ -407,6 +411,9 @@ func (a *App) deleteArticle(w http.ResponseWriter, r *http.Request) {
 			// A restored/stale association must not delete another article's file.
 			if object, ok := LoadDoc[attachmentObject](s, "attachments", f.ID); ok && object.ArticleID == v.ID {
 				DeleteDoc(s, "attachments", f.ID)
+				if err := s.blobs.remove(f.ID); err != nil {
+					return err
+				}
 			}
 		}
 		DeleteDoc(s, "articles", v.ID)
@@ -477,7 +484,12 @@ func (a *App) uploadAttachment(w http.ResponseWriter, r *http.Request) {
 			return errors.New("每篇文章最多20个附件")
 		}
 		article.Attachments = append(article.Attachments, v)
-		if err := SaveDoc(s, "attachments", v.ID, attachmentObject{ArticleID: article.ID, Metadata: v, Bytes: b}); err != nil {
+		// The body goes to the table on this transaction's connection, so it
+		// commits or rolls back with the metadata below.
+		if err := s.blobs.put(v.ID, article.ID, b); err != nil {
+			return err
+		}
+		if err := SaveDoc(s, "attachments", v.ID, attachmentObject{ArticleID: article.ID, Metadata: v, StoredInTable: true, SHA256: contentSHA256(b)}); err != nil {
 			return err
 		}
 		contentAudit(s, u.ID, "attachment.upload", v.ID)
@@ -496,6 +508,7 @@ func (a *App) uploadAttachment(w http.ResponseWriter, r *http.Request) {
 func (a *App) downloadAttachment(w http.ResponseWriter, r *http.Request) {
 	u, _ := a.User(r)
 	var file attachmentObject
+	var body []byte
 	err := a.Store.View(func(s *State) error {
 		admin := u != nil && u.Role == "admin"
 		if !admin && !boolSetting(s, "attachments") {
@@ -512,6 +525,12 @@ func (a *App) downloadAttachment(w http.ResponseWriter, r *http.Request) {
 		if !ok || file.ArticleID != article.ID {
 			return errors.New("附件不存在")
 		}
+		// Permission, association, size and body come from one snapshot.
+		var err error
+		body, err = attachmentBytes(s, file)
+		if err != nil {
+			return errors.New("附件不存在")
+		}
 		return nil
 	})
 	if err != nil {
@@ -523,7 +542,7 @@ func (a *App) downloadAttachment(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Security-Policy", "sandbox; default-src 'none'")
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": file.Metadata.Name}))
-	w.Write(file.Bytes)
+	w.Write(body)
 }
 func (a *App) deleteAttachment(w http.ResponseWriter, r *http.Request) {
 	u, err := a.Admin(r)
@@ -548,6 +567,9 @@ func (a *App) deleteAttachment(w http.ResponseWriter, r *http.Request) {
 				}
 				found = true
 				DeleteDoc(s, "attachments", v.ID)
+				if err := s.blobs.remove(v.ID); err != nil {
+					return err
+				}
 			}
 		}
 		if !found {
