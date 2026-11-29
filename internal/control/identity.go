@@ -21,6 +21,8 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/mozziexwz/node/internal/executor"
+
 	"golang.org/x/crypto/bcrypt"
 )
 
@@ -713,6 +715,8 @@ func filteredSettings(s *State, admin bool) map[string]any {
 		out["relayCodes"] = relayCodeSettings(s)
 		out["relayVerify"] = relayVerifySettings(s)
 		out["relayProbe"] = relayProbeSettings(s)
+		out["gostMirrors"] = gostMirrorSettings(s)
+		out["gostMirrorDefaults"] = executor.DefaultGostMirrors
 		out["disasterBackupEmailEnabled"] = boolSetting(s, "disasterBackupEmailEnabled")
 		c, _ := getSMTP(s)
 		c.CredentialConfigured = c.Secret != ""
@@ -859,6 +863,18 @@ func (a *App) adminSettings(w http.ResponseWriter, r *http.Request) {
 						return err
 					}
 					s.Settings[key] = value
+				case "gostMirrors":
+					// Ordered acceleration prefixes for relay GOST downloads;
+					// administrators only, never in the public settings.
+					var value []string
+					if json.Unmarshal(raw, &value) != nil {
+						return errors.New("加速前缀列表须为字符串数组")
+					}
+					normalized, err := executor.NormalizeGostMirrors(value)
+					if err != nil {
+						return err
+					}
+					s.Settings[key] = normalized
 				case "relayProbe":
 					value := relayProbeSettings(s)
 					if json.Unmarshal(raw, &value) != nil {

@@ -13,6 +13,7 @@ import { RelayCodeSettings } from "./relay-code";
 import { LauncherSettings, settingsTabKey } from "./launcher";
 import { NodeUpgradeSettings } from "./node-upgrade";
 import { RelayProbeSettings } from "./probe";
+import { GostDownloadPanel, GostMirrorSettings } from "./gost-mirrors";
 import {
   AdminRuleVerify,
   RelayVerifySettings,
@@ -214,12 +215,29 @@ const schemas: Record<string, Resource> = {
           ["draining", "等待现有任务完成（不接新任务）"],
         ],
       },
+      {
+        key: "relayPushEnabled",
+        label: "直连失败时经 SSH 推送 GOST（国内线路优质执行机按需开启）",
+        type: "checkbox",
+        default: false,
+      },
+      {
+        key: "relayPriority",
+        label: "自备中转任务优先级",
+        default: "normal",
+        options: [
+          ["normal", "普通"],
+          ["preferred", "优先（空闲时先领取中转任务）"],
+        ],
+      },
     ],
     columns: [
       ["name", "名称"],
       ["ip", "连接 IP"],
       ["status", "启用状态"],
       ["online", "在线状态"],
+      ["relayPushEnabled", "SSH 推送"],
+      ["relayPriority", "中转优先级"],
       ["slotUsage", "任务槽位（占用 / 总数）"],
       ["version", "程序版本"],
       ["lastSeenAt", "最后心跳"],
@@ -291,6 +309,7 @@ export function planLimitWarning(row: RecordData, next: number): string {
 
 function show(value: any, key: string, row: RecordData = {}) {
   if (key === "seatUsage") return planSeatUsage(row);
+  if (key === "relayPriority") return value === "preferred" ? "优先" : "普通";
   if (key === "slotUsage")
     return `${Number(row.activeTasks || 0)} / ${Number(row.slots || 1)}`;
   if (key === "status")
@@ -378,6 +397,8 @@ export function ResourcePage({ kind }: { kind: string }) {
         f.key === "platformPublicKey"
       )
         v = "";
+      if (kind === "executors" && f.key === "relayPriority" && !v)
+        v = "normal";
       if (kind === "plans" && row.id) {
         if (f.key === "priceCents") v = Math.trunc(row.priceCents / 100);
         if (f.key === "trafficBytes") v = row.trafficBytes / 1e9;
@@ -598,6 +619,7 @@ export function ResourcePage({ kind }: { kind: string }) {
           ])}
         />
       </div>
+      {kind === "executors" && <GostDownloadPanel executors={rows} />}
       {cleanupHelp && (
         <Modal
           title={
@@ -682,7 +704,12 @@ export function ResourcePage({ kind }: { kind: string }) {
                     : f.key === "merchantKey")
                 )
                   continue;
-                if (kind === "executors" && !editing.id && f.key === "status")
+                // Creating an executor takes only its name.
+                if (
+                  kind === "executors" &&
+                  !editing.id &&
+                  ["status", "relayPushEnabled", "relayPriority"].includes(f.key)
+                )
                   continue;
                 const val = values[f.key];
                 if (f.optional && !val) continue;
@@ -724,7 +751,9 @@ export function ResourcePage({ kind }: { kind: string }) {
                     !(
                       kind === "executors" &&
                       !editing.id &&
-                      f.key === "status"
+                      ["status", "relayPushEnabled", "relayPriority"].includes(
+                        f.key,
+                      )
                     ),
                 )
                 .map((f) =>
@@ -1423,6 +1452,7 @@ export function Settings({ onRefresh }: { onRefresh: () => void }) {
           ["relayCodes", "中转码"],
           ["relayVerify", "中转校验"],
           ["relayProbe", "探针"],
+          ["gostMirrors", "中转加速站"],
           ["launcher", "MSBOOST 启动器"],
           ["localApp", "MSBOOST 本地版"],
           ["nodeUpgrade", "升级节点"],
@@ -1454,6 +1484,8 @@ export function Settings({ onRefresh }: { onRefresh: () => void }) {
           <RelayVerifySettings onSaved={onRefresh} />
         ) : tab === "relayProbe" ? (
           <RelayProbeSettings onSaved={onRefresh} />
+        ) : tab === "gostMirrors" ? (
+          <GostMirrorSettings onSaved={onRefresh} />
         ) : tab === "captcha" ? (
           <AsyncForm
             onSubmit={async (f) => {

@@ -481,6 +481,8 @@ GOST_AMD64_URL=https://github.com/go-gost/gost/releases/download/v3.3.0/gost_3.3
 GOST_AMD64_SHA256=676fb7f78d267b6ae73df719c0c7f2b565dde7147da935cfafbc1e1da558b6d5
 GOST_ARM64_URL=https://github.com/go-gost/gost/releases/download/v3.3.0/gost_3.3.0_linux_arm64.tar.gz
 GOST_ARM64_SHA256=d03699e3f385d4ff5dad68046712adfcc7515325a064d2ab046e0bece30f8f8f
+GOST_AMD64_BIN_SHA256=1d8f971e9447cf4114fb1376b85c8c14e840db50ae8dbe895398a34e97c13e08
+GOST_ARM64_BIN_SHA256=b08b837c300267b820ac324796ca2cf2ee40f432abb7b8da8d6a877b5b115ea4
 PINS
 else
   if (( ! upgrade_in_place )); then
@@ -517,6 +519,11 @@ RestrictSUIDSGID=true
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 UMask=0077
 EOF
+if [[ "$capability" == executor ]]; then
+  # ProtectSystem=strict leaves no writable path for the GOST push cache;
+  # systemd creates this private directory and passes CACHE_DIRECTORY.
+  printf '%s\n' 'CacheDirectory=msboost-executor' 'CacheDirectoryMode=0700' >> "$stage/unit"
+fi
 if [[ "$capability" == relay ]]; then
   cat > "$stage/firewall-unit" <<'FIREWALL'
 # MSBOOST_RELAY_FIREWALL_MANAGED_V1

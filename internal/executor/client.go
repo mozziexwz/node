@@ -80,6 +80,7 @@ func setCapabilityHeaders(h http.Header) {
 	h.Set(RelayVerifyHeader, "1")
 	h.Set(NodeUpgradeHeader, "1")
 	h.Set(NodeUDPHeader, "1")
+	h.Set(GostAccelerateHeader, "1")
 	h.Set("X-MSBOOST-Agent-Version", buildinfo.Version)
 }
 

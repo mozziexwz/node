@@ -40,7 +40,7 @@ func taskPriorityFrom(ctx context.Context) int {
 }
 
 // quickLaneKind lists the short read-only jobs a quick lane may claim.
-func quickLaneKind(kind string) bool { return kind == "fingerprint" }
+func quickLaneKind(kind string) bool { return kind == "fingerprint" || kind == "gost-mirror-probe" }
 
 // taskResponse adds read-only queue facts computed from memory. They are
 // never persisted and never accepted in a request body.

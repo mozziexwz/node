@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"crypto/subtle"
+	"encoding/base64"
 	"errors"
+	"io"
 	"net"
 	"strconv"
 	"strings"
@@ -89,6 +91,18 @@ func (b *limitedOutput) Bytes() []byte {
 	return append([]byte(nil), b.buffer.Bytes()...)
 }
 func (remote SSHRemote) Run(ctx context.Context, s SSH, script string) ([]byte, error) {
+	return remote.session(ctx, s, "bash -s", bytes.NewBufferString(script))
+}
+
+// RunWithStdin runs a fixed script whose standard input is the given reader,
+// for streaming a file without encoding it into the script. The script text
+// reaches bash base64-encoded inside the command line, never as shell input.
+func (remote SSHRemote) RunWithStdin(ctx context.Context, s SSH, script string, stdin io.Reader) ([]byte, error) {
+	command := `bash -c "$(printf '%s' '` + base64.StdEncoding.EncodeToString([]byte(script)) + `' | base64 -d)"`
+	return remote.session(ctx, s, command, stdin)
+}
+
+func (remote SSHRemote) session(ctx context.Context, s SSH, command string, stdin io.Reader) ([]byte, error) {
 	if err := validateSSHFields(s); err != nil {
 		return nil, err
 	}
@@ -145,9 +159,9 @@ func (remote SSHRemote) Run(ctx context.Context, s SSH, script string) ([]byte, 
 	var output limitedOutput
 	session.Stdout = &output
 	session.Stderr = &output
-	session.Stdin = bytes.NewBufferString(script)
+	session.Stdin = stdin
 	done := make(chan error, 1)
-	go func() { done <- session.Run("bash -s") }()
+	go func() { done <- session.Run(command) }()
 	select {
 	case err = <-done:
 		if ctx.Err() != nil {

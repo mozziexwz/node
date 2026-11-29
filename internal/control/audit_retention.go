@@ -15,8 +15,14 @@ const (
 // Pruning only runs after the slack is exceeded, so the sort is amortised over
 // hundreds of writes instead of paid on each one.
 func pruneAudit(s *State, collection string) {
+	pruneBounded(s, collection, auditRetain, auditPruneSlack)
+}
+
+// pruneBounded keeps the newest retain documents (by createdAt) once the
+// collection exceeds retain+slack.
+func pruneBounded(s *State, collection string, retain, slack int) {
 	docs := s.Docs[collection]
-	if len(docs) <= auditRetain+auditPruneSlack {
+	if len(docs) <= retain+slack {
 		return
 	}
 	type entry struct {
@@ -33,7 +39,7 @@ func pruneAudit(s *State, collection string) {
 		}
 		return entries[i].id < entries[j].id
 	})
-	for _, e := range entries[:len(entries)-auditRetain] {
+	for _, e := range entries[:len(entries)-retain] {
 		delete(docs, e.id)
 	}
 }

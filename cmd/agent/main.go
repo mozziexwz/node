@@ -49,6 +49,11 @@ func main() {
 		e.GostAMD64SHA256 = os.Getenv("GOST_AMD64_SHA256")
 		e.GostARM64URL = os.Getenv("GOST_ARM64_URL")
 		e.GostARM64SHA256 = os.Getenv("GOST_ARM64_SHA256")
+		// Extracted-binary digests let a relay reuse its cached GOST; empty
+		// keeps the download-then-check flow.
+		e.GostAMD64BinSHA256 = os.Getenv("GOST_AMD64_BIN_SHA256")
+		e.GostARM64BinSHA256 = os.Getenv("GOST_ARM64_BIN_SHA256")
+		e.GostCache = executor.NewGostCache(executor.GostCacheDir())
 		// An explicit but invalid slot count stops the service at start.
 		slots, slotErr := executor.ParseExecutorSlots(os.Getenv("MSBOOST_EXECUTOR_SLOTS"))
 		if slotErr != nil {

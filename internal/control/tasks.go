@@ -54,6 +54,8 @@ type Task struct {
 	CodeTail        string                  `json:"codeTail,omitempty"`
 	// Verify is the relay target check reported with this task, if any.
 	Verify *executor.VerifyReport `json:"verify,omitempty"`
+	// GostDownload tells how the relay obtained GOST, when reported.
+	GostDownload *executor.GostDownloadReport `json:"gostDownload,omitempty"`
 }
 
 // Internal idempotency metadata stays separate because Task is also a public response.
@@ -74,6 +76,10 @@ type ExecutorRecord struct {
 	Version      string   `json:"version,omitempty"`
 	// Slots is the parallel job count the executor declared (absent: 1).
 	Slots int `json:"slots,omitempty"`
+	// RelayPushEnabled lets this executor push its cached GOST over SSH;
+	// RelayPriority "preferred" gets relay installs first ("" = normal).
+	RelayPushEnabled bool   `json:"relayPushEnabled"`
+	RelayPriority    string `json:"relayPriority,omitempty"`
 	// ActiveTasks is computed for the admin list only.
 	ActiveTasks int `json:"activeTasks,omitempty"`
 }
@@ -88,6 +94,8 @@ type taskEnvelope struct {
 	// accepted phase updates.
 	Priority int
 	Progress int
+	// TargetAgent restricts the claim to one executor (mirror probes).
+	TargetAgent string
 }
 type taskConfig struct {
 	Data    []byte
@@ -188,6 +196,8 @@ func (t *TaskService) Register(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/executor/heartbeat", t.heartbeat)
 	mux.HandleFunc("POST /api/executor/result", t.result)
 	mux.HandleFunc("POST /api/executor/progress", t.progress)
+	mux.HandleFunc("GET /api/admin/gost-download-stats", t.gostStats)
+	mux.HandleFunc("POST /api/admin/executors/{id}/probe-gost-mirrors", t.probeGostMirrors)
 	t.registerRelayCodes(mux)
 }
 func (t *TaskService) Start(ctx context.Context) {
@@ -497,6 +507,9 @@ func executorCapabilitiesFromRequest(r *http.Request) []string {
 	if r.Header.Get(executor.NodeUDPHeader) == "1" {
 		out = append(out, executor.NodeUDPCapability)
 	}
+	if r.Header.Get(executor.GostAccelerateHeader) == "1" {
+		out = append(out, executor.GostAccelerateCapability)
+	}
 	return out
 }
 
@@ -529,6 +542,9 @@ func requiredCapabilities(r executor.Request) []string {
 	// open to them: without MSBOOST_UDP=1 the installer writes TCP only.
 	if configHasUDP(r.ClientConfig) {
 		out = append(out, executor.NodeUDPCapability)
+	}
+	if r.Kind == "gost-mirror-probe" {
+		out = append(out, executor.GostAccelerateCapability)
 	}
 	return out
 }
@@ -902,7 +918,7 @@ func (t *TaskService) list(w http.ResponseWriter, r *http.Request) {
 		executors = ListDocs[ExecutorRecord](s, "executors")
 		for _, v := range ListDocs[Task](s, "tasks") {
 			// Relay server reads and actions are audited separately, not listed.
-			if v.UserID == u.ID && v.Kind != "fingerprint" && v.Kind != "relay-inventory" && v.Kind != "relay-manage" && v.Kind != "relay-verify" {
+			if v.UserID == u.ID && v.Kind != "fingerprint" && v.Kind != "relay-inventory" && v.Kind != "relay-manage" && v.Kind != "relay-verify" && v.Kind != "gost-mirror-probe" {
 				rows = append(rows, publicTask(v))
 			}
 		}
@@ -1213,6 +1229,8 @@ func (t *TaskService) next(w http.ResponseWriter, r *http.Request) {
 	defer timer.Stop()
 	ticker := time.NewTicker(300 * time.Millisecond)
 	defer ticker.Stop()
+	executors := t.executorRecords()
+	preferredCaller := a.RelayPriority == "preferred"
 	for {
 		t.mu.Lock()
 		// A full executor gets nothing: it cannot hoard queued work.
@@ -1224,7 +1242,12 @@ func (t *TaskService) next(w http.ResponseWriter, r *http.Request) {
 		now := time.Now()
 		var next *taskEnvelope
 		for _, e := range t.envelopes {
-			if !envelopeWaiting(e, now) || quick && !quickLaneKind(e.Job.Request.Kind) || !capabilitiesSatisfy(declared, requiredCapabilities(e.Job.Request)) {
+			if !envelopeWaiting(e, now) || quick && !quickLaneKind(e.Job.Request.Kind) || !capabilitiesSatisfy(declared, requiredCapabilities(e.Job.Request)) || e.TargetAgent != "" && e.TargetAgent != a.ID {
+				continue
+			}
+			// Pull-mode preference without starvation: a normal executor leaves
+			// a fresh relay install to a free preferred one for two seconds.
+			if !preferredCaller && relayInstallKind(e.Job.Request.Kind) && now.Sub(e.QueuedAt) < relayPreferredGrace && t.preferredFreeLocked(executors, a.ID, e, now) {
 				continue
 			}
 			if next == nil || envelopeBefore(e, next) {
@@ -1241,6 +1264,11 @@ func (t *TaskService) next(w http.ResponseWriter, r *http.Request) {
 				current, enabled := LoadDoc[ExecutorRecord](s, "executors", a.ID)
 				if !enabled || current.Status != "active" || current.TokenHash != a.TokenHash {
 					return errors.New("执行机令牌已撤销")
+				}
+				// Per-delivery options come from current state, never from the
+				// shared executor engine.
+				if relayInstallKind(job.Request.Kind) {
+					job.GostMirrors, job.RelayPush, job.GostReport = gostMirrorSettings(s), current.RelayPushEnabled, true
 				}
 				v, ok := LoadDoc[Task](s, "tasks", job.ID)
 				if !ok || v.State != "queued" {
@@ -1399,6 +1427,14 @@ func (t *TaskService) result(w http.ResponseWriter, r *http.Request) {
 		Fail(w, 400, err.Error())
 		return
 	}
+	if err := validGostDownload(envelope.Job.Request.Kind, out.GostDownload); err != nil {
+		Fail(w, 400, err.Error())
+		return
+	}
+	if err := validMirrorProbe(envelope.Job.Request.Kind, out.MirrorProbe); err != nil {
+		Fail(w, 400, err.Error())
+		return
+	}
 	// A probe is remembered only once its result has been committed.
 	var probe *taskProbe
 	if envelope.Job.Request.Kind == "fingerprint" && out.State == "succeeded" {
@@ -1508,6 +1544,13 @@ func (t *TaskService) result(w http.ResponseWriter, r *http.Request) {
 		if out.Verify != nil {
 			report := *out.Verify
 			job.Verify = &report
+		}
+		if out.GostDownload != nil {
+			report := *out.GostDownload
+			job.GostDownload = &report
+			if err := recordGostStat(s, job, a.ID, &report, time.Now().UnixMilli()); err != nil {
+				return err
+			}
 		}
 		if len(out.Config) > 0 {
 			info, _ := executor.ParseClientConfig(out.Config)
@@ -1715,17 +1758,39 @@ func (t *TaskService) editExecutor(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var in struct {
-		Name   string `json:"name"`
-		Status string `json:"status"`
+		Name             string  `json:"name"`
+		Status           string  `json:"status"`
+		RelayPushEnabled *bool   `json:"relayPushEnabled"`
+		RelayPriority    *string `json:"relayPriority"`
 	}
 	if Decode(r, &in) != nil {
 		Fail(w, 400, "参数无效")
 		return
 	}
+	if in.RelayPriority != nil && *in.RelayPriority != "" && *in.RelayPriority != "normal" && *in.RelayPriority != "preferred" {
+		Fail(w, 400, "中转优先级须为 normal 或 preferred")
+		return
+	}
+	actor, _ := t.app.User(r)
 	err := t.app.Store.Update(func(s *State) error {
 		a, ok := LoadDoc[ExecutorRecord](s, "executors", r.PathValue("id"))
 		if !ok {
 			return errors.New("执行机不存在")
+		}
+		before := a
+		if in.RelayPushEnabled != nil {
+			a.RelayPushEnabled = *in.RelayPushEnabled
+		}
+		if in.RelayPriority != nil {
+			a.RelayPriority = *in.RelayPriority
+			if a.RelayPriority == "normal" {
+				a.RelayPriority = ""
+			}
+		}
+		if a.RelayPushEnabled != before.RelayPushEnabled || a.RelayPriority != before.RelayPriority {
+			if err := identityAudit(s, actor.ID, "executor.relay_options", a.ID, fmt.Sprintf("push %t -> %t; priority %q -> %q", before.RelayPushEnabled, a.RelayPushEnabled, before.RelayPriority, a.RelayPriority)); err != nil {
+				return err
+			}
 		}
 		if in.Name != "" && len(in.Name) <= 120 {
 			a.Name = in.Name

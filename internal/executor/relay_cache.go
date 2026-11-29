@@ -27,6 +27,88 @@ install -d -m 0755 -- "$managed"
 work=$(mktemp -d "$managed/.stage.XXXXXXXX")
 `
 
+// relayGostScript selects the source of the GOST archive. The remote cache
+// is reused when the configured binary digest matches; a cached file that
+// fails any check stops the task (never overwritten). Each download is
+// checked against the pinned archive digest inside an if, so a failing
+// source never trips the ERR trap and the next source is tried.
+const relayGostScript = `
+gost_source=''
+gost_attempts=''
+gost_started=$(date +%s%3N)
+gost_attempt() { gost_attempts="${gost_attempts:+$gost_attempts,}$1:$2"; }
+binary="$managed/gost-$gost_sha"
+if [ -n "$gost_bin_sha" ] && { [ -e "$binary" ] || [ -L "$binary" ]; }; then
+  [ -f "$binary" ] && [ ! -L "$binary" ] || relay_fail ownership_failed
+  [ "$(stat -c %u -- "$binary")" = 0 ] || relay_fail ownership_failed
+  mode=$(stat -c %a -- "$binary")
+  (( (8#$mode & 022) == 0 )) || relay_fail ownership_failed
+  [ "$(od -An -tx1 -N4 "$binary" | tr -d ' \n')" = 7f454c46 ] || relay_fail ownership_failed
+  case "$(uname -m)" in x86_64) cached_machine=62 ;; aarch64|arm64) cached_machine=183 ;; *) relay_fail unsupported_system ;; esac
+  [ "$(od -An -tu2 -j18 -N2 "$binary" | tr -d ' \n')" = "$cached_machine" ] || relay_fail ownership_failed
+  [ "$(sha256sum "$binary" | cut -d' ' -f1)" = "$gost_bin_sha" ] || relay_fail ownership_failed
+  gost_source=cache
+fi
+gost_fetch() {
+  local url=$1 connect=$2 limit=$3 slow=$4 total=$5 name=$6 rc=0
+  rm -f -- "$work/gost.tar.gz" "$work/download.log"
+  if curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --tlsv1.2 --connect-timeout "$connect" --speed-limit "$limit" --speed-time "$slow" --max-time "$total" "$url" -o "$work/gost.tar.gz" 2>"$work/download.log"; then
+    if printf '%s  %s\n' "$gost_sha" "$work/gost.tar.gz" | sha256sum -c - >/dev/null 2>&1; then
+      gost_attempt "$name" ok
+      return 0
+    fi
+    rm -f -- "$work/gost.tar.gz"
+    gost_attempt "$name" sha
+    return 1
+  else
+    rc=$?
+  fi
+  rm -f -- "$work/gost.tar.gz"
+  if [ "$rc" = 22 ]; then gost_attempt "$name" http
+  elif grep -q 'too slow' "$work/download.log" 2>/dev/null; then gost_attempt "$name" slow
+  elif [ "$rc" = 28 ]; then gost_attempt "$name" timeout
+  else gost_attempt "$name" err
+  fi
+  return 1
+}
+if [ -z "$gost_source" ] && [ "$use_staged" = 1 ]; then
+  staged_archive="$managed/.push-${task_id}.tar.gz"
+  [ -f "$staged_archive" ] && [ ! -L "$staged_archive" ] && [ "$(stat -c %u -- "$staged_archive")" = 0 ] || relay_fail ownership_failed
+  if printf '%s  %s\n' "$gost_sha" "$staged_archive" | sha256sum -c - >/dev/null 2>&1; then
+    mv -T -- "$staged_archive" "$work/gost.tar.gz"
+    gost_source=push
+  else
+    rm -f -- "$staged_archive"
+    gost_attempt push sha
+  fi
+fi
+if [ -z "$gost_source" ] && [ "$skip_direct" != 1 ]; then
+  if gost_fetch "$gost_url" 8 153600 8 40 direct; then gost_source=direct; fi
+fi
+if [ -z "$gost_source" ] && [ "$allow_fallback" = 1 ]; then
+  # Dependencies and BBR are already in place; the executor pushes its own
+  # verified archive over SSH and runs a second, idempotent pass.
+  printf 'MSBOOST_GOST_ATTEMPTS=%s\nMSBOOST_GOST_MS=%s\nMSBOOST_NEED_FALLBACK=1\n' "$gost_attempts" "$(( $(date +%s%3N) - gost_started ))"
+  exit 0
+fi
+if [ -z "$gost_source" ]; then
+  mirror_total=$(printf '%s\n' "$gost_mirrors" | grep -c . || true)
+  mirror_index=0
+  while IFS= read -r mirror; do
+    [ -n "$mirror" ] || continue
+    mirror_index=$((mirror_index + 1))
+    if [ "$mirror_index" -lt "$mirror_total" ]; then
+      if gost_fetch "${mirror}${gost_url}" 8 102400 8 60 "m$mirror_index"; then gost_source="mirror:$mirror_index"; break; fi
+    else
+      if gost_fetch "${mirror}${gost_url}" 10 32768 15 150 "m$mirror_index"; then gost_source="mirror:$mirror_index"; break; fi
+    fi
+  done <<< "$gost_mirrors"
+fi
+printf 'MSBOOST_GOST_ATTEMPTS=%s\nMSBOOST_GOST_MS=%s\n' "$gost_attempts" "$(( $(date +%s%3N) - gost_started ))"
+[ -n "$gost_source" ] || relay_fail download_failed
+printf 'MSBOOST_GOST_SOURCE=%s\n' "$gost_source"
+`
+
 const relayBinaryScript = `
 msboost_phase=integrity
 printf '%s  %s\n' "$gost_sha" "$work/gost.tar.gz" | sha256sum -c - >/dev/null
