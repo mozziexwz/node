@@ -1,18 +1,18 @@
 # MSBOOST v2.0 部署与运维
 
-控制面支持 Debian 12/13（amd64/arm64）。v2.13.0 支持从 v2.0.1 的 systemd Caddy 安装备份后升级，**不支持从旧 Docker Caddy 安装升级或迁移。** 使用旧 Docker Caddy 时先另行保存重要数据，使用对应旧版本管理器清理本站，再全新安装；全新安装会生成新的管理员密码与主密钥。客户 VPS 工具和独立 Agent 不随控制面安装被清理。
+控制面支持 Debian 12/13（amd64/arm64）。v2.14.0 支持从 v2.0.1 的 systemd Caddy 安装备份后升级，**不支持从旧 Docker Caddy 安装升级或迁移。** 使用旧 Docker Caddy 时先另行保存重要数据，使用对应旧版本管理器清理本站，再全新安装；全新安装会生成新的管理员密码与主密钥。客户 VPS 工具和独立 Agent 不随控制面安装被清理。
 
 ## 安装
 
 域名解析到 VPS，开放 TCP 80/443。使用 Cloudflare 时设置 Full (strict)，确保源站可以签发证书。安装器从 Docker 官方源安装 Docker；首次安装 Caddy 使用[官方 v2.11.4 Release](https://github.com/caddyserver/caddy/releases/tag/v2.11.4) 的 amd64/arm64 Debian 软件包，并核对仓库固定的 SHA512 和软件包身份，不添加 Cloudsmith 软件源。Docker Engine 需要 28 或更新版本，防止旧版回环端口发布的网络隔离问题。已有 Docker 不会被静默升级；已有自定义 Caddy/API 服务不会被自动接管。
 
 ```sh
-curl -fsSL --proto '=https' --tlsv1.2 https://raw.githubusercontent.com/mozziexwz/node/v2.13.0/install.sh -o /root/msboost-install.sh
+curl -fsSL --proto '=https' --tlsv1.2 https://raw.githubusercontent.com/mozziexwz/node/v2.14.0/install.sh -o /root/msboost-install.sh
 # 审核脚本与正式 Release 资产后执行。
 bash /root/msboost-install.sh install --domain panel.example.com --email 12345678@qq.com
 ```
 
-安装优先拉取 GHCR 预构建镜像；失败时下载并校验同版本 Release 预构建归档，不静默本机编译。两种来源都失败则保留现场并停止。应用镜像与 PostgreSQL 记录不可变身份；正式资产以 [Release](https://github.com/mozziexwz/node/releases/tag/v2.13.0) 为准。
+安装优先拉取 GHCR 预构建镜像；失败时下载并校验同版本 Release 预构建归档，不静默本机编译。两种来源都失败则保留现场并停止。应用镜像与 PostgreSQL 记录不可变身份；正式资产以 [Release](https://github.com/mozziexwz/node/releases/tag/v2.14.0) 为准。
 
 首次管理员密码保存在 root-only `/opt/msboost/.env`。不要分享该文件或完整 `docker compose config` 输出。应用和数据库仍由 Compose 管理，只有 Caddy 改成官方系统服务。
 
@@ -61,7 +61,7 @@ MSBOOST 本站扩展放在 `/etc/caddy/msboost-custom/自定义英文名.caddy`�
 ```sh
 msboost status
 msboost logs
-msboost upgrade --version v2.13.0
+msboost upgrade --version v2.14.0
 msboost repair
 msboost disaster-backup
 msboost disaster-status
@@ -79,7 +79,7 @@ msboost purge
 
 ### 席位上限与付款处置版本的回退约束
 
-本次整改引入订单状态 `cancelled`、`refund_pending`、`refunded`、付款冲突记录 `payment_conflicts`、附件正文表 `attachment_blobs` 和权益字段 `maxActiveHolders`。v2.13.0 的支付回调只接受 `pending` 与 `expired`，回退到它会让已取消订单的晚到付款无法入账，旧版前端也只显示原始状态值。因此：
+v2.14.0 引入订单状态 `cancelled`、`refund_pending`、`refunded`、付款冲突记录 `payment_conflicts`、附件正文表 `attachment_blobs` 和权益字段 `maxActiveHolders`。v2.13.0 的支付回调只接受 `pending` 与 `expired`，回退到它会让已取消订单的晚到付款无法入账，旧版前端也只显示原始状态值。因此：
 
 - 应先发布只识别三种新状态的兼容版本（把 `cancelled` 的首次有效付款转 `paid_review`，对 `refund_pending`、`refunded` 的相同交易号重放返回 `success`，前端识别三种文案），升级后只允许回退到该版本。本仓库本轮按“当前站点没有持续在线收款”跳过了这一预发，没有提供兼容版本；有在线收款时请先补做。
 - 回退期间旧版会忽略 `maxActiveHolders`（即不限席位），在旧版中保存过的权益会丢失该字段；回退前告知站长，重新升级后复核各权益上限。
