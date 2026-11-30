@@ -83,6 +83,7 @@ type Route struct {
 	AddressPreference         string       `json:"addressPreference"`
 	EntryAddresses            []string     `json:"entryAddresses,omitempty"`
 	AllowAnyFrontSource       bool         `json:"allowAnyFrontSource,omitempty"` // fronted entries admit any source (IX/NAT gateways rewrite it)
+	AllowAnyHopSource         bool         `json:"allowAnyHopSource,omitempty"`   // tunnel hops after the entry admit any source (multi-egress / dynamic NAT)
 	EntryAuto                 bool         `json:"entryAuto"`
 	Level                     int          `json:"level"`
 	Order                     int          `json:"order"`
@@ -699,6 +700,7 @@ func (a *App) relayRoutes(w http.ResponseWriter, r *http.Request) {
 					route.EntryAddress = ""
 					route.EntryAddresses = nil
 					route.AllowAnyFrontSource = false
+					route.AllowAnyHopSource = false
 				}
 				out = append(out, route)
 			}
@@ -937,9 +939,10 @@ func (a *App) relaySaveRoute(w http.ResponseWriter, r *http.Request) {
 	}
 	var in struct {
 		Route
-		// The shallower field wins in encoding/json. A nil pointer means an
+		// The shallower fields win in encoding/json. A nil pointer means an
 		// older editor omitted the switch, which leaves it as saved.
 		AllowAnyFrontSource *bool `json:"allowAnyFrontSource"`
+		AllowAnyHopSource   *bool `json:"allowAnyHopSource"`
 	}
 	if err := Decode(r, &in); err != nil {
 		commerceError(w, 400, err)
@@ -949,6 +952,9 @@ func (a *App) relaySaveRoute(w http.ResponseWriter, r *http.Request) {
 	route.ID = r.PathValue("id")
 	if in.AllowAnyFrontSource != nil {
 		route.AllowAnyFrontSource = *in.AllowAnyFrontSource
+	}
+	if in.AllowAnyHopSource != nil {
+		route.AllowAnyHopSource = *in.AllowAnyHopSource
 	}
 	err = a.Store.Update(func(s *State) error {
 		if route.Level < 0 || route.Level > 3 {
@@ -961,7 +967,7 @@ func (a *App) relaySaveRoute(w http.ResponseWriter, r *http.Request) {
 		if err := relayValidateRoute(s, route); err != nil {
 			return err
 		}
-		sourcesChanged := route.AllowAnyFrontSource
+		frontChanged, hopChanged := route.AllowAnyFrontSource, route.AllowAnyHopSource
 		if route.ID != "" {
 			old, ok := LoadDoc[Route](s, "routes", route.ID)
 			if !ok {
@@ -973,23 +979,29 @@ func (a *App) relaySaveRoute(w http.ResponseWriter, r *http.Request) {
 			if in.AllowAnyFrontSource == nil {
 				route.AllowAnyFrontSource = old.AllowAnyFrontSource
 			}
-			sourcesChanged = old.AllowAnyFrontSource != route.AllowAnyFrontSource
+			if in.AllowAnyHopSource == nil {
+				route.AllowAnyHopSource = old.AllowAnyHopSource
+			}
+			// A kept value cannot reopen hops on a route now forwarding a port.
+			route.AllowAnyHopSource = route.AllowAnyHopSource && route.Type != "port_forward"
+			frontChanged = old.AllowAnyFrontSource != route.AllowAnyFrontSource
+			hopChanged = old.AllowAnyHopSource != route.AllowAnyHopSource
 			// Display/admission controls do not change a listener. Rate and
 			// enable changes are applied by the existing confirmed-command path;
-			// the front source switch re-issues the entry of fronted rules below.
+			// the source switches re-issue the hops they govern below.
 			comparable := func(r Route) Route {
 				r.Name, r.Enabled, r.AdmissionsClosed, r.RateMbps = "", false, false, 0
 				r.Version, r.Order, r.Online, r.Availability = 0, 0, false, ""
-				r.AllowAnyFrontSource = false
+				r.AllowAnyFrontSource, r.AllowAnyHopSource = false, false
 				return r
 			}
 			for _, rule := range ListDocs[UserRule](s, "user_rules") {
 				if rule.RouteID == route.ID {
 					if !reflect.DeepEqual(comparable(old), comparable(route)) {
-						return errors.New("此变更涉及拓扑、入口或计费规则，请先处理关联用户配置；名称、接纳开关、运行开关、限速和前置入口源 IP 开关可单独修改：" + relayRuleAssociation(s, rule))
+						return errors.New("此变更涉及拓扑、入口或计费规则，请先处理关联用户配置；名称、接纳开关、运行开关、限速、前置入口源 IP 开关和跳间源 IP 开关可单独修改：" + relayRuleAssociation(s, rule))
 					}
-					if sourcesChanged {
-						if err := updateRelayFrontSources(s, &rule, route); err != nil {
+					if frontChanged || hopChanged {
+						if err := updateRelayRuleSources(s, &rule, route, frontChanged, hopChanged); err != nil {
 							return err
 						}
 					}
@@ -1010,8 +1022,13 @@ func (a *App) relaySaveRoute(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		route.Online = false
-		if sourcesChanged {
+		if frontChanged {
 			if err := commerceAudit(s, admin.ID, "relay_route.front_sources", route.ID); err != nil {
+				return err
+			}
+		}
+		if hopChanged {
+			if err := commerceAudit(s, admin.ID, "relay_route.hop_sources", route.ID); err != nil {
 				return err
 			}
 		}
@@ -1380,11 +1397,7 @@ func (a *App) relayCreateRule(w http.ResponseWriter, r *http.Request) {
 			out.UDP = "pending"
 		}
 		created = true
-		stages := []RouteStage{{AgentIDs: []string{route.EntryAgentID}, Protocol: "tcp", Strategy: "round"}}
-		if route.Type != "port_forward" && (len(route.Hops) > 0 || len(route.Exit.AgentIDs) != 1 || route.Exit.AgentIDs[0] != route.EntryAgentID) {
-			stages = append(stages, route.Hops...)
-			stages = append(stages, route.Exit)
-		}
+		stages := relayRouteStages(route)
 		portMap := map[string]int{}
 		for _, stage := range stages {
 			for _, id := range stage.AgentIDs {
@@ -1416,14 +1429,14 @@ func (a *App) relayCreateRule(w http.ResponseWriter, r *http.Request) {
 				}
 				sources := []string{}
 				if i > 0 {
-					for _, previousID := range stages[i-1].AgentIDs {
-						previous, _ := LoadDoc[RelayAgent](s, "relay_agents", previousID)
-						sources = append(sources, relayNodeAddresses(previous)...)
-					}
+					sources = relayStageAllowedSources(s, stages, i, route.AllowAnyHopSource)
 				} else if in.Front != nil {
 					sources = relayFrontAllowedSources(in.Front.Host, route.AllowAnyFrontSource)
 				}
-				out.Segments = append(out.Segments, RelaySegment{AgentID: id, Runtime: relayruntime.Rule{ID: out.ID, Version: out.Version, ListenPort: portMap[id], Targets: targets, AllowedSources: sources, Strategy: strategy, Protocol: stage.Protocol, RateMbps: rate, Billing: i == 0, EntitlementVersion: out.EntitlementVersion}, AckState: "pending"})
+				// Every path to the target crosses the exit layer, so a rule is
+				// billed there once, whichever hop admits the client. The point
+				// is fixed for the rule's life: see relayRuleBilledAtExit.
+				out.Segments = append(out.Segments, RelaySegment{AgentID: id, Runtime: relayruntime.Rule{ID: out.ID, Version: out.Version, ListenPort: portMap[id], Targets: targets, AllowedSources: sources, Strategy: strategy, Protocol: stage.Protocol, RateMbps: rate, Billing: i == len(stages)-1, EntitlementVersion: out.EntitlementVersion}, AckState: "pending"})
 			}
 		}
 		if err := a.configureRelayTLS(&out, stages, user.ExpiresAt); err != nil {

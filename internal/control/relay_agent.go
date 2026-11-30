@@ -243,8 +243,10 @@ func (a *App) relayAgentIdentity(s *State, r *http.Request) (RelayAgent, error) 
 	return RelayAgent{}, errors.New("relay令牌不存在")
 }
 
-// applyRelayTraffic accounts only the designated ingress segment. Cumulative
-// counters are de-duplicated across request retries and process epochs.
+// applyRelayTraffic accounts only segments issued with Runtime.Billing: the
+// exit layer for current rules, the entry for rules created before the billing
+// point moved. Cumulative counters are de-duplicated across request retries
+// and process epochs.
 func applyRelayTraffic(s *State, agent RelayAgent, report relayruntime.Traffic, now int64) error {
 	if report.Sequence < 1 || report.InputBytes < 0 || report.OutputBytes < 0 || len(report.Epoch) < 16 || len(report.Epoch) > 100 {
 		return errors.New("流量样本无效")

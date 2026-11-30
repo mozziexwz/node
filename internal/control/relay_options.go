@@ -88,6 +88,7 @@ func normalizeRelayRoute(s *State, route *Route) error {
 			return errors.New("端口中转不包含中间跳")
 		}
 		route.Exit = RouteStage{}
+		route.AllowAnyHopSource = false // a port forward has no hop after its entry
 	}
 	if route.TrafficMode == "" {
 		route.TrafficMode = "both"

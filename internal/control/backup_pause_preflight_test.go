@@ -179,6 +179,27 @@ func TestBackupPausePreflightRejectsUnsafeChains(t *testing.T) {
 	}
 }
 
+// A downstream TLS hop cannot be re-hashed here (its key is sealed), so only
+// the pending flag shows its source ACL changed after the last ready ACK.
+func TestBackupPausePreflightWaitsForUnissuedDownstreamSources(t *testing.T) {
+	base, now, ruleKey := backupPauseFixture(t)
+	for _, pending := range []bool{false, true} {
+		s, err := cloneState(base)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rule, _ := LoadDoc[UserRule](s, "user_rules", ruleKey)
+		seg := &rule.Segments[1]
+		seg.Runtime.Protocol, seg.Runtime.TLSCertificate, seg.SealedTLSKey = "tls", "certificate", "sealed-key"
+		seg.FrontSourcesPending = pending
+		backupPauseSave(t, s, "user_rules", ruleKey, rule)
+		report := backupPausePreflight(s, now)
+		if report.CanPauseControl == pending || backupPauseHasCode(report, "policy_unconfirmed") != pending {
+			t.Fatalf("pending=%v: %+v", pending, report)
+		}
+	}
+}
+
 func TestBackupPausePreflightExplicitStopsAndOrphans(t *testing.T) {
 	s, now, ruleKey := backupPauseFixture(t)
 	rule, _ := LoadDoc[UserRule](s, "user_rules", ruleKey)

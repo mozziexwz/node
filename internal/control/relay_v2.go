@@ -530,10 +530,13 @@ func (a *App) relaySyncAgentV2(w http.ResponseWriter, r *http.Request) {
 					if action == "upsert" && agent.AccountingDegraded {
 						continue
 					}
-					if action == "upsert" && seg.Runtime.Billing && !seg.EverReady {
+					// A new entry opens only once every downstream segment is
+					// ready. This is the entry by position, not by billing: rules
+					// since the billing point moved bill at the exit.
+					if action == "upsert" && i == 0 && !seg.EverReady {
 						ready := true
-						for _, downstream := range rule.Segments {
-							if !downstream.Runtime.Billing && !relaySegmentReady(s, downstream, now) {
+						for j, downstream := range rule.Segments {
+							if j > 0 && !relaySegmentReady(s, downstream, now) {
 								ready = false
 							}
 						}
