@@ -69,6 +69,10 @@ test(
       name: "美国线路",
       order: 2,
       level: 3,
+      type: "tunnel",
+      exit: { agentIds: ["agent-exit"], protocol: "tcp", strategy: "round" },
+      allowAnyFrontSource: false,
+      allowAnyHopSource: true,
     };
     await page.route("**/*", async (requestRoute) => {
       const request = requestRoute.request(),
@@ -94,6 +98,12 @@ test(
                 id: "agent-entry",
                 name: "入口节点",
                 address: "198.51.100.10",
+                online: true,
+              },
+              {
+                id: "agent-exit",
+                name: "出口节点",
+                address: "198.51.100.20",
                 online: true,
               },
             ],
@@ -168,10 +178,25 @@ test(
       await row.getByRole("button", { name: "编辑", exact: true }).click();
       const dialog = page.getByRole("dialog");
       await expect(dialog.getByLabel("权益等级")).toHaveValue("2");
-      await dialog.getByText("速率与访问设置", { exact: true }).click();
+      // The rate and access settings are open from the start, nothing to expand.
+      await expect(
+        dialog.getByRole("heading", { name: "速率与访问设置", exact: true }),
+      ).toBeVisible();
+      await expect(dialog.getByLabel("每端口速率上限（Mbps）")).toBeVisible();
       const anySource = dialog.getByLabel(/前置模式不限制入口源 IP/);
+      await expect(anySource).toBeVisible();
       await expect(anySource).toBeChecked();
       await anySource.uncheck();
+      // A port forward has no hop after its entry, so no hop switch, and a
+      // value ticked while the editor showed a tunnel is not sent.
+      const hopSource = dialog.getByLabel(/跳间不限制下游源 IP/);
+      await expect(hopSource).toHaveCount(0);
+      await dialog.getByLabel("隧道类型").selectOption("tunnel");
+      await expect(hopSource).toBeVisible();
+      await expect(hopSource).not.toBeChecked();
+      await hopSource.check();
+      await dialog.getByLabel("隧道类型").selectOption("port_forward");
+      await expect(hopSource).toHaveCount(0);
       const admission = dialog.getByLabel(
         "停止接纳新配置（已有中转与续权益不受影响）",
       );
@@ -189,6 +214,31 @@ test(
       assert.equal(update.body.level, 3);
       assert.equal(update.body.admissionsClosed, true);
       assert.equal(update.body.allowAnyFrontSource, false);
+      assert.equal(update.body.allowAnyHopSource, false);
+
+      // A tunnel reads, shows and sends its hop switch.
+      await expect(dialog).toHaveCount(0);
+      await secondRow
+        .getByRole("button", { name: "编辑", exact: true })
+        .click();
+      const tunnelHops = dialog.getByLabel(/跳间不限制下游源 IP/);
+      await expect(tunnelHops).toBeVisible();
+      await expect(tunnelHops).toBeChecked();
+      await expect(
+        dialog.getByLabel(/前置模式不限制入口源 IP/),
+      ).not.toBeChecked();
+      await tunnelHops.uncheck();
+      await dialog
+        .getByRole("button", { name: "保存隧道", exact: true })
+        .click();
+      await expect
+        .poll(() => writes.filter((item) => item.method === "PUT").length)
+        .toBe(2);
+      const tunnelUpdate = writes.filter((item) => item.method === "PUT")[1];
+      assert.equal(tunnelUpdate.path, "/api/admin/routes/route-us");
+      assert.equal(tunnelUpdate.body.type, "tunnel");
+      assert.equal(tunnelUpdate.body.allowAnyHopSource, false);
+      assert.equal(tunnelUpdate.body.allowAnyFrontSource, false);
       assert.deepEqual(errors, []);
     } finally {
       await browser.close();

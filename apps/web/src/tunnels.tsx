@@ -179,6 +179,7 @@ export function RouteBuilder() {
                   (route.entryAddress ? [route.entryAddress] : [])
                 ).join("\n"),
             allowAnyFrontSource: !!route.allowAnyFrontSource,
+            allowAnyHopSource: !!route.allowAnyHopSource,
             multiplierText: String(
               (route.trafficMultiplierPermille || 1000) / 1000,
             ),
@@ -190,6 +191,7 @@ export function RouteBuilder() {
             multiplierText: "1",
             entryAddressesText: "",
             allowAnyFrontSource: false,
+            allowAnyHopSource: false,
             addressPreference: "auto",
             entryAgentId: "",
             hops: [],
@@ -377,6 +379,8 @@ export function RouteBuilder() {
                   editing.type === "tunnel" ? editing.exit : { agentIds: [] },
                 requireFront: editing.requireFront,
                 allowAnyFrontSource: !!editing.allowAnyFrontSource,
+                allowAnyHopSource:
+                  editing.type === "tunnel" ? !!editing.allowAnyHopSource : false,
                 enabled: editing.enabled,
                 admissionsClosed: !!editing.admissionsClosed,
                 rateMbps: Number(editing.rateMbps),
@@ -560,8 +564,8 @@ export function RouteBuilder() {
                 </section>
               </>
             )}
-            <details className="mt24">
-              <summary>速率与访问设置</summary>
+            <section className="card mt24">
+              <h3>速率与访问设置</h3>
               <div className="mt16">
                 <Field
                   label="每端口速率上限（Mbps）"
@@ -588,13 +592,32 @@ export function RouteBuilder() {
                 />
                 <div className="mt8">
                   <small className="muted">
-                    开启后，使用自备前置的规则在本线路入口放行任意来源 IP（中间跳和出口仍只放行上一跳
-                    IP）；关闭后恢复仅放行各前置机登记的
+                    开启后，使用自备前置的规则在本线路入口放行任意来源
+                    IP（中间跳和出口由下方跳间开关决定）；关闭后恢复仅放行各前置机登记的
                     IP。更改会同步到本线路已有的前置规则，应用时入口连接可能短暂中断。
                   </small>
                 </div>
+                {editing.type === "tunnel" && (
+                  <>
+                    <Check
+                      className="mt16"
+                      checked={!!editing.allowAnyHopSource}
+                      onChange={(e) =>
+                        change({ allowAnyHopSource: e.target.checked })
+                      }
+                      label="跳间不限制下游源 IP（适用于多出口 IP 轮询/动态 NAT 专线，由出口统一计费）"
+                    />
+                    <div className="mt8">
+                      <small className="muted">
+                        开启后，中间跳和出口不再校验上一跳源
+                        IP，以兼容多 IP 轮询或动态 NAT
+                        出口池；新规则由出口统一计费，不会绕过流量计量。更改会同步到本隧道已有规则，应用时下游连接可能短暂中断；升级前按入口计费的历史多跳规则需先清理重建。
+                      </small>
+                    </div>
+                  </>
+                )}
               </div>
-            </details>
+            </section>
             <Check
               className="mt16"
               checked={editing.enabled}
