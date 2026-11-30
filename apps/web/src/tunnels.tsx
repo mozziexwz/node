@@ -178,6 +178,7 @@ export function RouteBuilder() {
                   route.entryAddresses ||
                   (route.entryAddress ? [route.entryAddress] : [])
                 ).join("\n"),
+            allowAnyFrontSource: !!route.allowAnyFrontSource,
             multiplierText: String(
               (route.trafficMultiplierPermille || 1000) / 1000,
             ),
@@ -188,6 +189,7 @@ export function RouteBuilder() {
             trafficMode: "both",
             multiplierText: "1",
             entryAddressesText: "",
+            allowAnyFrontSource: false,
             addressPreference: "auto",
             entryAgentId: "",
             hops: [],
@@ -374,6 +376,7 @@ export function RouteBuilder() {
                 exit:
                   editing.type === "tunnel" ? editing.exit : { agentIds: [] },
                 requireFront: editing.requireFront,
+                allowAnyFrontSource: !!editing.allowAnyFrontSource,
                 enabled: editing.enabled,
                 admissionsClosed: !!editing.admissionsClosed,
                 rateMbps: Number(editing.rateMbps),
@@ -575,6 +578,21 @@ export function RouteBuilder() {
                   onChange={(e) => change({ requireFront: e.target.checked })}
                   label="此隧道要求客户使用自备前置机（仅隧道级）"
                 />
+                <Check
+                  className="mt16"
+                  checked={!!editing.allowAnyFrontSource}
+                  onChange={(e) =>
+                    change({ allowAnyFrontSource: e.target.checked })
+                  }
+                  label="前置模式不限制入口源 IP（适用于 IX/NAT 网关改写来源 IP 的线路）"
+                />
+                <div className="mt8">
+                  <small className="muted">
+                    开启后，使用自备前置的规则在本线路入口放行任意来源 IP（中间跳和出口仍只放行上一跳
+                    IP）；关闭后恢复仅放行各前置机登记的
+                    IP。更改会同步到本线路已有的前置规则，应用时入口连接可能短暂中断。
+                  </small>
+                </div>
               </div>
             </details>
             <Check

@@ -58,6 +58,7 @@ test(
       hops: [],
       exit: { agentIds: [] },
       requireFront: false,
+      allowAnyFrontSource: true,
       enabled: true,
       online: true,
       rateMbps: 10,
@@ -167,6 +168,10 @@ test(
       await row.getByRole("button", { name: "编辑", exact: true }).click();
       const dialog = page.getByRole("dialog");
       await expect(dialog.getByLabel("权益等级")).toHaveValue("2");
+      await dialog.getByText("速率与访问设置", { exact: true }).click();
+      const anySource = dialog.getByLabel(/前置模式不限制入口源 IP/);
+      await expect(anySource).toBeChecked();
+      await anySource.uncheck();
       const admission = dialog.getByLabel(
         "停止接纳新配置（已有中转与续权益不受影响）",
       );
@@ -183,6 +188,7 @@ test(
       assert.equal(update.path, "/api/admin/routes/route-jp");
       assert.equal(update.body.level, 3);
       assert.equal(update.body.admissionsClosed, true);
+      assert.equal(update.body.allowAnyFrontSource, false);
       assert.deepEqual(errors, []);
     } finally {
       await browser.close();
