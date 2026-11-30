@@ -119,6 +119,9 @@ func TestBackupPausePreflightRejectsUnsafeChains(t *testing.T) {
 		{"pending renewal", "policy_unconfirmed", func(s *State, r *UserRule, a *RelayAgent, c *RelayV2Catalog, cmd *RelayV2Command) {
 			backupPauseSave(t, s, "entitlement_versions", r.UserID, 5)
 		}},
+		{"pending front sources", "policy_unconfirmed", func(s *State, r *UserRule, a *RelayAgent, c *RelayV2Catalog, cmd *RelayV2Command) {
+			r.Segments[0].FrontSourcesPending = true
+		}},
 		{"changed target same stale hash", "config_unconfirmed", func(s *State, r *UserRule, a *RelayAgent, c *RelayV2Catalog, cmd *RelayV2Command) {
 			r.Segments[0].Runtime.Targets = []string{"9.9.9.9:443"}
 		}},

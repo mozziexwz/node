@@ -291,6 +291,10 @@ func (a *App) relayV2Issue(s *State, catalog *RelayV2Catalog, agent RelayAgent, 
 		command.BillingPeriodID = period
 	}
 	if exists && previous.Action == action && previous.RuntimeHash == command.RuntimeHash && previous.BillingPeriodID == command.BillingPeriodID {
+		if action == "upsert" {
+			// A second edit may have restored the already-issued policy.
+			seg.FrontSourcesPending = false
+		}
 		return nil
 	}
 	if catalog.Revision == math.MaxInt64 || previous.Generation == math.MaxInt64 {
@@ -323,6 +327,7 @@ func (a *App) relayV2Issue(s *State, catalog *RelayV2Catalog, agent RelayAgent, 
 	seg.LastCommandID, seg.LastCommandAction, seg.RuntimeHash = command.CommandID, command.Action, command.RuntimeHash
 	if action == "upsert" {
 		seg.IssuedRateMbps, seg.IssuedEntitlementVersion, seg.IssuedUDP = wireRule.RateMbps, wireRule.EntitlementVersion, wireRule.UDP
+		seg.FrontSourcesPending = false
 	}
 	seg.StopConfirmed, seg.AckState = false, "pending"
 	return nil

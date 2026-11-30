@@ -82,6 +82,7 @@ type Route struct {
 	TrafficMultiplierPermille int64        `json:"trafficMultiplierPermille"`
 	AddressPreference         string       `json:"addressPreference"`
 	EntryAddresses            []string     `json:"entryAddresses,omitempty"`
+	AllowAnyFrontSource       bool         `json:"allowAnyFrontSource,omitempty"` // fronted entries admit any source (IX/NAT gateways rewrite it)
 	EntryAuto                 bool         `json:"entryAuto"`
 	Level                     int          `json:"level"`
 	Order                     int          `json:"order"`
@@ -108,8 +109,10 @@ type RelaySegment struct {
 	IssuedEntitlementVersion int64             `json:"issuedEntitlementVersion,omitempty"`
 	// IssuedUDP is Runtime.UDP as last issued, so a hop opening UDP is not
 	// ready until the Agent has applied it.
-	IssuedUDP   bool `json:"issuedUdp,omitempty"`
-	ConfigError bool `json:"configError,omitempty"`
+	IssuedUDP bool `json:"issuedUdp,omitempty"`
+	// A ready ACK for the previous source policy cannot confirm an unissued edit.
+	FrontSourcesPending bool `json:"frontSourcesPending,omitempty"`
+	ConfigError         bool `json:"configError,omitempty"`
 }
 type UserRule struct {
 	ID                        string         `json:"id"`
@@ -128,6 +131,7 @@ type UserRule struct {
 	CreatedAt                 int64          `json:"createdAt"`
 	DeleteAfter               int64          `json:"deleteAfter,omitempty"`
 	HasFront                  bool           `json:"hasFront"`
+	FrontHost                 string         `json:"frontHost,omitempty"` // registered front IP; restores the entry ACL
 	FrontTaskID               string         `json:"frontTaskId,omitempty"`
 	FrontStatus               string         `json:"frontStatus,omitempty"`
 	RequestID                 string         `json:"requestId"`
@@ -194,7 +198,7 @@ type RelayRuleView struct {
 func relaySegmentReady(s *State, seg RelaySegment, now int64) bool {
 	agent, ok := LoadDoc[RelayAgent](s, "relay_agents", seg.AgentID)
 	if seg.ProtocolVersion == relayruntime.ProtocolV2 {
-		return ok && seg.AckState == "ready" && seg.LastCommandAction == "upsert" && seg.ConfigGeneration > 0 && seg.AppliedGeneration == seg.ConfigGeneration && seg.IssuedRateMbps == seg.Runtime.RateMbps && seg.IssuedEntitlementVersion == seg.Runtime.EntitlementVersion && seg.IssuedUDP == seg.Runtime.UDP && !seg.StopConfirmed && agent.Enabled && agent.LastSeen > now-relayLeaseMS && !relayAgentRecoveryRequired(s, agent)
+		return ok && seg.AckState == "ready" && seg.LastCommandAction == "upsert" && seg.ConfigGeneration > 0 && seg.AppliedGeneration == seg.ConfigGeneration && seg.IssuedRateMbps == seg.Runtime.RateMbps && seg.IssuedEntitlementVersion == seg.Runtime.EntitlementVersion && seg.IssuedUDP == seg.Runtime.UDP && !seg.FrontSourcesPending && !seg.StopConfirmed && agent.Enabled && agent.LastSeen > now-relayLeaseMS && !relayAgentRecoveryRequired(s, agent)
 	}
 	return false
 }
@@ -263,7 +267,8 @@ func relayRuleView(s *State, rule UserRule, admin bool, now int64) RelayRuleView
 			if seg.ProtocolVersion != relayruntime.ProtocolV2 {
 				out.OfflinePolicy = "mixed"
 			}
-			out.KeepLastConfirmed = out.KeepLastConfirmed && seg.ProtocolVersion == relayruntime.ProtocolV2 && seg.ConfigGeneration > 0 && seg.AppliedGeneration == seg.ConfigGeneration && (seg.AckState == "ready" || seg.AckState == "stopped") && agent.KeepLastConfirmed
+			currentAck := seg.AckState == "stopped" || seg.AckState == "ready" && !seg.FrontSourcesPending
+			out.KeepLastConfirmed = out.KeepLastConfirmed && seg.ProtocolVersion == relayruntime.ProtocolV2 && seg.ConfigGeneration > 0 && seg.AppliedGeneration == seg.ConfigGeneration && currentAck && agent.KeepLastConfirmed
 		}
 		if allReportedRunning {
 			out.RuntimeStatus = "last_reported_running"
@@ -463,7 +468,7 @@ func relayAddress(address string) error {
 }
 func relayPublicRule(rule UserRule) UserRule {
 	rule = relaySanitizedRule(rule)
-	rule.EntryAddress, rule.EntryPort, rule.TargetHash = "", 0, ""
+	rule.EntryAddress, rule.EntryPort, rule.TargetHash, rule.FrontHost = "", 0, "", ""
 	rule.Segments = nil
 	return rule
 }
@@ -693,6 +698,7 @@ func (a *App) relayRoutes(w http.ResponseWriter, r *http.Request) {
 					route.EntryAgentID = ""
 					route.EntryAddress = ""
 					route.EntryAddresses = nil
+					route.AllowAnyFrontSource = false
 				}
 				out = append(out, route)
 			}
@@ -924,17 +930,27 @@ func (a *App) relayDeleteAgent(w http.ResponseWriter, r *http.Request) {
 	WriteJSON(w, 200, map[string]bool{"ok": true})
 }
 func (a *App) relaySaveRoute(w http.ResponseWriter, r *http.Request) {
-	if _, err := a.Admin(r); err != nil {
+	admin, err := a.Admin(r)
+	if err != nil {
 		commerceError(w, 403, err)
 		return
 	}
-	var route Route
-	if err := Decode(r, &route); err != nil {
+	var in struct {
+		Route
+		// The shallower field wins in encoding/json. A nil pointer means an
+		// older editor omitted the switch, which leaves it as saved.
+		AllowAnyFrontSource *bool `json:"allowAnyFrontSource"`
+	}
+	if err := Decode(r, &in); err != nil {
 		commerceError(w, 400, err)
 		return
 	}
+	route := in.Route
 	route.ID = r.PathValue("id")
-	err := a.Store.Update(func(s *State) error {
+	if in.AllowAnyFrontSource != nil {
+		route.AllowAnyFrontSource = *in.AllowAnyFrontSource
+	}
+	err = a.Store.Update(func(s *State) error {
 		if route.Level < 0 || route.Level > 3 {
 			return errors.New("线路等级须为 L1、L2 或 L3")
 		}
@@ -945,6 +961,7 @@ func (a *App) relaySaveRoute(w http.ResponseWriter, r *http.Request) {
 		if err := relayValidateRoute(s, route); err != nil {
 			return err
 		}
+		sourcesChanged := route.AllowAnyFrontSource
 		if route.ID != "" {
 			old, ok := LoadDoc[Route](s, "routes", route.ID)
 			if !ok {
@@ -953,17 +970,28 @@ func (a *App) relaySaveRoute(w http.ResponseWriter, r *http.Request) {
 			if err := normalizeRelayRoute(s, &old); err != nil {
 				return err
 			}
+			if in.AllowAnyFrontSource == nil {
+				route.AllowAnyFrontSource = old.AllowAnyFrontSource
+			}
+			sourcesChanged = old.AllowAnyFrontSource != route.AllowAnyFrontSource
 			// Display/admission controls do not change a listener. Rate and
-			// enable changes are applied by the existing confirmed-command path.
+			// enable changes are applied by the existing confirmed-command path;
+			// the front source switch re-issues the entry of fronted rules below.
 			comparable := func(r Route) Route {
 				r.Name, r.Enabled, r.AdmissionsClosed, r.RateMbps = "", false, false, 0
 				r.Version, r.Order, r.Online, r.Availability = 0, 0, false, ""
+				r.AllowAnyFrontSource = false
 				return r
 			}
 			for _, rule := range ListDocs[UserRule](s, "user_rules") {
 				if rule.RouteID == route.ID {
 					if !reflect.DeepEqual(comparable(old), comparable(route)) {
-						return errors.New("此变更涉及拓扑、入口或计费规则，请先处理关联用户配置；名称、接纳开关、运行开关和限速可单独修改：" + relayRuleAssociation(s, rule))
+						return errors.New("此变更涉及拓扑、入口或计费规则，请先处理关联用户配置；名称、接纳开关、运行开关、限速和前置入口源 IP 开关可单独修改：" + relayRuleAssociation(s, rule))
+					}
+					if sourcesChanged {
+						if err := updateRelayFrontSources(s, &rule, route); err != nil {
+							return err
+						}
 					}
 					rule.RouteName = route.Name
 					if err := SaveDoc(s, "user_rules", rule.UserID+":"+rule.RouteID, rule); err != nil {
@@ -982,6 +1010,11 @@ func (a *App) relaySaveRoute(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		route.Online = false
+		if sourcesChanged {
+			if err := commerceAudit(s, admin.ID, "relay_route.front_sources", route.ID); err != nil {
+				return err
+			}
+		}
 		return SaveDoc(s, "routes", route.ID, route)
 	})
 	if err != nil {
@@ -1337,7 +1370,7 @@ func (a *App) relayCreateRule(w http.ResponseWriter, r *http.Request) {
 		out.EntitlementVersion = entitlementVersion(s, u.ID)
 		out.TrafficMode, out.TrafficMultiplierPermille = route.TrafficMode, route.TrafficMultiplierPermille
 		if in.Front != nil {
-			out.State = "awaiting_front"
+			out.State, out.FrontHost = "awaiting_front", in.Front.Host
 		}
 		if relayVerifySettings(s).Donation != "off" {
 			// Checked as soon as every segment is running.
@@ -1388,7 +1421,7 @@ func (a *App) relayCreateRule(w http.ResponseWriter, r *http.Request) {
 						sources = append(sources, relayNodeAddresses(previous)...)
 					}
 				} else if in.Front != nil {
-					sources = append(sources, in.Front.Host)
+					sources = relayFrontAllowedSources(in.Front.Host, route.AllowAnyFrontSource)
 				}
 				out.Segments = append(out.Segments, RelaySegment{AgentID: id, Runtime: relayruntime.Rule{ID: out.ID, Version: out.Version, ListenPort: portMap[id], Targets: targets, AllowedSources: sources, Strategy: strategy, Protocol: stage.Protocol, RateMbps: rate, Billing: i == 0, EntitlementVersion: out.EntitlementVersion}, AckState: "pending"})
 			}

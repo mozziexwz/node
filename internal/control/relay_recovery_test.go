@@ -145,6 +145,30 @@ func TestRelayRecoveryReportPrepareAndExplicitFinalize(t *testing.T) {
 	}
 }
 
+func TestRelayRecoveryFinalizeWaitsForUnissuedFrontSources(t *testing.T) {
+	f, snapshots := recoveryFixture(t)
+	confirmation := ""
+	for i, snapshot := range snapshots {
+		plan, err := f.app.prepareRelayRecovery(recoveryInput(snapshot, "adopt"), time.Now().UnixMilli())
+		if err != nil {
+			t.Fatal(err)
+		}
+		recoveryObserve(t, f, i, plan)
+		confirmation = "OLD_CONTROL_ISOLATED_AND_FINANCES_REVIEWED " + plan.ControlEpoch
+	}
+	// The node confirmed the entry ACL it ran before a front source change.
+	if err := f.app.Store.Update(func(s *State) error {
+		rule, _ := LoadDoc[UserRule](s, "user_rules", f.user.ID+":route")
+		rule.Segments[0].FrontSourcesPending = true
+		return SaveDoc(s, "user_rules", f.user.ID+":route", rule)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.app.finalizeRelayRecovery(confirmation, time.Now().UnixMilli()); err == nil {
+		t.Fatal("recovery finalized over an unissued entry policy")
+	}
+}
+
 func TestRelayRecoveryRejectsUnsafeAndChangedInputsAtomically(t *testing.T) {
 	cases := []string{"fingerprint", "confirmation", "duplicate", "missing_decision", "bad_action", "wrong_hash", "new_generation", "revoked", "unknown_rule", "missing_node", "wrong_agent", "tls_secret", "accounting_degraded", "maintenance_off", "backup_active", "pause_gate"}
 	for _, name := range cases {
