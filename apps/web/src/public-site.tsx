@@ -35,6 +35,7 @@ import {
   Loading,
   Maple,
   Markdown,
+  Notice,
   useData,
 } from "./ui";
 import {
@@ -1130,6 +1131,24 @@ function NewsMissing({ go }: { go: Go }) {
   );
 }
 
+function NewsUnavailable({ go, onRetry }: { go: Go; onRetry: () => void }) {
+  useTitle("文章暂时无法加载 · MSBOOST");
+  return (
+    <section className="news-article">
+      <div className="card">
+        <Notice tone="orange">文章暂时无法加载，请稍后重试。</Notice>
+        <div className="actions mt16">
+          <Button onClick={onRetry}>重新加载</Button>
+          <PublicLink href="/news" go={go} className="btn">
+            <ArrowLeft size={15} aria-hidden="true" />
+            返回文章列表
+          </PublicLink>
+        </div>
+      </div>
+    </section>
+  );
+}
+
 function NewsArticle({
   id,
   site,
@@ -1139,13 +1158,24 @@ function NewsArticle({
   site: RecordData;
   go: Go;
 }) {
-  const { data, loading } = useData(`/api/public/articles/${id}`),
+  const {
+      data,
+      loading,
+      error,
+      errorStatus,
+      reload,
+    } = useData(`/api/public/articles/${id}`),
     [message, setMessage] = useState("");
   const article = data?.article;
   useTitle(
     article ? `${article.title} · ${site.siteName || "MSBOOST"}` : undefined,
   );
-  if (!article) return loading ? <Loading /> : <NewsMissing go={go} />;
+  if (!article && loading) return <Loading />;
+  // Only a missing or hidden article is "not found"; a server or network
+  // failure says so and offers a retry instead.
+  if (!article && error && ![403, 404].includes(errorStatus))
+    return <NewsUnavailable go={go} onRetry={reload} />;
+  if (!article) return <NewsMissing go={go} />;
   const attachments: RecordData[] = article.attachments || [];
   return (
     <article className="news-article">

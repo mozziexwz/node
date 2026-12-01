@@ -2,7 +2,7 @@ import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { X, Info, LoaderCircle } from "lucide-react";
 import DOMPurify from "dompurify";
 import { renderMarkdown } from "./markdown";
-import { api, RecordData } from "./api";
+import { api, APIError, RecordData } from "./api";
 export const money = (n: number = 0) => (n / 100).toFixed(2);
 export const leaves = (cents: number = 0) =>
   String(Math.trunc((Number(cents) || 0) / 100));
@@ -338,6 +338,9 @@ export function useVisibleInterval(callback: () => void, ms: number | null) {
 export function useData<T = RecordData>(url: string | null) {
   const [data, setData] = useState<T | null>(null),
     [error, setError] = useState(""),
+    // HTTP status of the failed read (0 for a network error), so a page
+    // can tell "not found" from "the server failed".
+    [errorStatus, setErrorStatus] = useState(0),
     [loading, setLoading] = useState(true),
     [revision, setRevision] = useState(0);
   useEffect(() => {
@@ -352,10 +355,13 @@ export function useData<T = RecordData>(url: string | null) {
         if (current) {
           setData(d);
           setError("");
+          setErrorStatus(0);
         }
       })
       .catch((e) => {
-        if (current) setError(e.message);
+        if (!current) return;
+        setError(e.message);
+        setErrorStatus(e instanceof APIError ? e.status : 0);
       })
       .finally(() => {
         if (current) setLoading(false);
@@ -367,6 +373,7 @@ export function useData<T = RecordData>(url: string | null) {
   return {
     data,
     error,
+    errorStatus,
     loading,
     reload: () => setRevision((x) => x + 1),
     setData,

@@ -262,7 +262,9 @@ export function SSHFields({
           type="number"
           min={1}
           max={65535}
-          value={value.port}
+          // An emptied field stays empty while typing instead of showing 0;
+          // the required check stops an empty port from being sent.
+          value={value.port || ""}
           disabled={checking}
           onChange={(e) => change("port", Number(e.target.value))}
           required
@@ -757,21 +759,25 @@ export function TaskDetail({
     return () => clearInterval(timer);
   }, [current.state]);
   useEffect(() => {
+    // A finished task is not polled at all. One awaiting review changes only
+    // when someone confirms it, so it is checked less often.
+    const active = ["queued", "running"].includes(current.state);
+    if (!active && !current.needsReview) return;
     let live = true;
-    const timer = setInterval(() => {
-      if (
-        !["queued", "running"].includes(current.state) &&
-        !current.needsReview
-      )
-        return;
-      api("/api/tasks/" + task.id)
-        .then((r) => {
-          if (live) setCurrent(r.task || r);
-        })
-        .catch((e) => {
-          if (live) setError(e.message);
-        });
-    }, 2000);
+    const timer = setInterval(
+      () => {
+        api("/api/tasks/" + task.id)
+          .then((r) => {
+            if (!live) return;
+            setCurrent(r.task || r);
+            setError(""); // a passing hiccup is not left on screen
+          })
+          .catch((e) => {
+            if (live) setError(e.message);
+          });
+      },
+      active ? 2000 : 15000,
+    );
     return () => {
       live = false;
       clearInterval(timer);

@@ -290,6 +290,8 @@ test(
           "relay-inventory",
           "relay-manage",
           "relay-verify",
+          // The audit filters mirror probes too (v2.18.0).
+          "gost-mirror-probe",
         ],
       );
       for (const width of [1440, 375]) {

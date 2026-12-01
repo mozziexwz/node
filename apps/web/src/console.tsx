@@ -29,7 +29,7 @@ import {
   Mail,
   Radar,
 } from "lucide-react";
-import { api, post, RecordData } from "./api";
+import { api, APIError, post, RecordData } from "./api";
 import {
   Brand,
   Header,
@@ -639,23 +639,37 @@ export default function App() {
   );
 }
 function TicketBell({ navigate }: { navigate: (view: string) => void }) {
-  const { data, reload } = useData("/api/tickets");
-  const unread = Math.max(0, Number(data?.unreadCount) || 0);
+  const [unread, setUnread] = useState(0);
   useEffect(() => {
+    let stopped = false;
+    const load = () => {
+      api("/api/tickets")
+        .then((d) => {
+          if (!stopped) setUnread(Math.max(0, Number(d?.unreadCount) || 0));
+        })
+        .catch((e) => {
+          // A signed-out session stays signed out: stop asking every 15
+          // seconds; signing in again mounts a new bell.
+          if (e instanceof APIError && e.status === 401) stop();
+        });
+    };
     // Hidden tabs stop polling and refresh once when they become visible again.
     const timer = window.setInterval(() => {
-      if (!document.hidden) reload();
+      if (!document.hidden) load();
     }, 15000);
     const visible = () => {
-      if (!document.hidden) reload();
+      if (!document.hidden) load();
     };
-    window.addEventListener("msboost:tickets-changed", reload);
-    document.addEventListener("visibilitychange", visible);
-    return () => {
+    function stop() {
+      stopped = true;
       window.clearInterval(timer);
-      window.removeEventListener("msboost:tickets-changed", reload);
+      window.removeEventListener("msboost:tickets-changed", load);
       document.removeEventListener("visibilitychange", visible);
-    };
+    }
+    window.addEventListener("msboost:tickets-changed", load);
+    document.addEventListener("visibilitychange", visible);
+    load();
+    return stop;
   }, []);
   return (
     <button

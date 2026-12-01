@@ -167,12 +167,42 @@ const actionNames: Record<string, string> = {
 function taskFailure(task: RecordData) {
   return [task.message, task.nextStep].filter(Boolean).join(" ");
 }
-async function waitForTask(id: string): Promise<RecordData> {
+// Polls a task until it ends. The signal stops it when the page that waits
+// is closed, instead of polling on in the background.
+async function waitForTask(
+  id: string,
+  signal?: AbortSignal,
+): Promise<RecordData> {
+  const aborted = () => new DOMException("页面已关闭", "AbortError");
   for (;;) {
-    const task = await api(`/api/tasks/${id}`);
+    if (signal?.aborted) throw aborted();
+    const task = await api(`/api/tasks/${id}`, { signal });
     if (!["queued", "running"].includes(task.state)) return task;
-    await new Promise((resolve) => setTimeout(resolve, 2000));
+    await new Promise((resolve, reject) => {
+      const timer = setTimeout(resolve, 2000);
+      signal?.addEventListener(
+        "abort",
+        () => {
+          clearTimeout(timer);
+          reject(aborted());
+        },
+        { once: true },
+      );
+    });
   }
+}
+// An abort signal for the lifetime of the component. StrictMode's trial
+// unmount aborts the first one, so the effect starts a fresh one.
+function useUnmountSignal(): () => AbortSignal {
+  const controller = useRef<AbortController | null>(null);
+  if (!controller.current) controller.current = new AbortController();
+  useEffect(() => {
+    if (controller.current?.signal.aborted)
+      controller.current = new AbortController();
+    const current = controller.current;
+    return () => current?.abort();
+  }, []);
+  return () => controller.current!.signal;
 }
 // Inputs never hold a value outside the allowed range.
 function clampInput(raw: string, max: number): number | "" {
@@ -670,6 +700,7 @@ function MakeCodeForm({
     [created, setCreated] = useState<RecordData | null>(null);
   const { data: quotas, reload: reloadQuotas } = useData("/api/tasks");
   const { data: codes, reload } = useData("/api/relay-codes");
+  const unmounted = useUnmountSignal();
   const stats = codes?.stats;
   async function submit(e: React.FormEvent) {
     e.preventDefault();
@@ -697,7 +728,7 @@ function MakeCodeForm({
       );
       setSSH(withoutSecrets(ssh));
       setChecking(true);
-      const task = await waitForTask(r.task.id);
+      const task = await waitForTask(r.task.id, unmounted());
       if (task.state !== "succeeded")
         throw new Error(
           `${taskFailure(task)} 未生成中转码，也没有保存任何 SSH 信息。`,
@@ -1623,6 +1654,7 @@ function RevokeCode({
     [busy, setBusy] = useState(false),
     [error, setError] = useState(""),
     [result, setResult] = useState("");
+  const unmounted = useUnmountSignal();
   const relays = Number(code.relays) || 0;
   async function submit() {
     if (busy || !confirmed) return;
@@ -1641,7 +1673,7 @@ function RevokeCode({
         return;
       }
       setResult("中转码已作废，暂存的 SSH 已删除，正在删除已建立的中转…");
-      const task = await waitForTask(r.task.id);
+      const task = await waitForTask(r.task.id, unmounted());
       if (task.state !== "succeeded") {
         setResult(
           `中转码已作废，暂存的 SSH 已删除；但删除中转没有完成：${taskFailure(task)} 需要时请在「中转服务器管理」手动输入 SSH 处理。`,
@@ -1806,6 +1838,7 @@ function ServerManager({
   // ref, not state: connect() clears it and reads it in the same call, and a
   // stale state value would have reused the previous server's SSH.
   const prepared = useRef<{ ssh: SSH; at: number } | null>(null);
+  const unmounted = useUnmountSignal();
   const setPrepared = (value: { ssh: SSH; at: number } | null) => {
     prepared.current = value;
   };
@@ -1849,7 +1882,7 @@ function ServerManager({
         : { source, ssh, host: ssh.host, label: "手动输入的 SSH" });
     const payload = await target(plan);
     const task = await post("/api/relay-servers/inventory", payload);
-    const done = await waitForTask(task.id);
+    const done = await waitForTask(task.id, unmounted());
     if (done.state !== "succeeded") throw new Error(taskFailure(done));
     const result = await api(`/api/relay-servers/results/${task.id}`);
     setRows(array(result, "relays"));
@@ -1884,7 +1917,7 @@ function ServerManager({
         items: items.map((item) => item.id),
         ...(action === "rate" ? { rateMbps: rate } : {}),
       });
-      const done = await waitForTask(task.id);
+      const done = await waitForTask(task.id, unmounted());
       if (done.state !== "succeeded") throw new Error(taskFailure(done));
       const report = array(
         await api(`/api/relay-servers/results/${task.id}`),

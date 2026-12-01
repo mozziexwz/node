@@ -97,7 +97,8 @@ const schemas: Record<string, Resource> = {
         step: 1,
         convert: (v) => leafCents(v),
       },
-      { key: "days", label: "天数（1–31）", type: "number", default: 30 },
+      // Whole days only: the server stores plan days as an integer.
+      { key: "days", label: "天数（1–31）", type: "number", default: 30, min: 1, step: 1 },
       {
         key: "trafficBytes",
         label: "流量（GB）",
@@ -1077,6 +1078,16 @@ export function CodesPage({ invitations = false }: { invitations?: boolean }) {
           JSON.stringify(x).toLowerCase().includes(query.toLowerCase())) &&
         (status ? x.status === status : x.status !== "archived"),
     );
+  // A bulk action applies only to rows the current filter shows: narrowing
+  // the search or status drops hidden rows from the selection.
+  const visibleIds = rows.map((x) => x.id).join(",");
+  useEffect(() => {
+    const visible = new Set(visibleIds.split(","));
+    setSelected((current) => {
+      const kept = current.filter((id) => visible.has(id));
+      return kept.length === current.length ? current : kept;
+    });
+  }, [visibleIds]);
   async function batch(action: string) {
     if (!selected.length) return;
     if (
@@ -1257,7 +1268,8 @@ export function CodesPage({ invitations = false }: { invitations?: boolean }) {
               name="count"
               type="number"
               min={1}
-              max={1000}
+              // Server limits: 100 invitation codes, 1000 card codes per batch.
+              max={invitations ? 100 : 1000}
               defaultValue={5}
               required
             />
@@ -1267,6 +1279,8 @@ export function CodesPage({ invitations = false }: { invitations?: boolean }) {
                 name="maxUses"
                 type="number"
                 min={1}
+                max={10000}
+                step="1"
                 defaultValue={1}
                 required
               />

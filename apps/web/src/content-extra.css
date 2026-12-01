@@ -339,3 +339,14 @@
     gap: 7px;
   }
 }
+/* The expanded editor covers the whole dialog and has its own 保存 button,
+   but a save error from the form below it was hidden. Float that notice
+   above the editor. */
+.production-modal:has(.markdown-workspace.is-expanded) form > .mt16:has(> .notice) {
+  position: fixed;
+  left: 18px;
+  right: 18px;
+  bottom: 18px;
+  z-index: 5;
+  margin: 0;
+}

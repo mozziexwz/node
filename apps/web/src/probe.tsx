@@ -735,9 +735,16 @@ export function RelayProbeSettings({ onSaved }: { onSaved: () => void }) {
           type="number"
           min={1}
           max={30}
-          value={values.intervalMinutes}
+          value={values.intervalMinutes ?? ""}
           hint="1–30 分钟，对所有线路生效"
+          required
           onChange={(e) => {
+            // Clearing the field to type a new value keeps it empty; a
+            // value is limited to 1–30 as it is typed.
+            if (e.target.value === "") {
+              setValues({ ...values, intervalMinutes: "" });
+              return;
+            }
             const n = Math.trunc(Number(e.target.value));
             setValues({
               ...values,

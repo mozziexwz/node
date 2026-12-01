@@ -65,3 +65,8 @@
     margin-top: 12px;
   }
 }
+/* The generic table rule (.table-wrap td .actions, nowrap) is more specific
+   than .user-actions; the user list's many buttons must wrap, not overflow. */
+.table-wrap td .actions.user-actions {
+  flex-wrap: wrap;
+}

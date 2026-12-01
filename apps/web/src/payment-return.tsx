@@ -33,6 +33,11 @@ export function orderStateLabel(order: RecordData): string {
   );
 }
 
+// Both "paid" and "fulfilled" mean the entitlement was granted.
+function orderSucceeded(order: RecordData): boolean {
+  return order.state === "paid" || order.state === "fulfilled";
+}
+
 export function PaymentReturn({
   orderID,
   onPaid,
@@ -76,7 +81,7 @@ export function PaymentReturn({
         setOrder(result);
         orderHandler.current?.(result);
         setError("");
-        if (result.state === "paid" && notifiedOrderID.current !== orderID) {
+        if (orderSucceeded(result) && notifiedOrderID.current !== orderID) {
           notifiedOrderID.current = orderID;
           paidHandler.current?.();
         }
@@ -89,7 +94,8 @@ export function PaymentReturn({
         }
       } catch (e) {
         if (active) {
-          setOrder(null);
+          // A passing network hiccup keeps the order already shown; the
+          // error says the latest check failed.
           setError(
             requestController.signal.aborted
               ? "兑换记录查询超时，请手动刷新"
@@ -127,7 +133,7 @@ export function PaymentReturn({
           <p className="mt16">
             {order.plan?.name} · {leaves(order.amountCents)}枫叶
           </p>
-          <Notice tone={order.state === "paid" ? "green" : "orange"}>
+          <Notice tone={orderSucceeded(order) ? "green" : "orange"}>
             {orderStateLabel(order)}
             {order.reviewReason && <p>{order.reviewReason}</p>}
             {order.state === "pending" && order.seatWaitlisted && (
