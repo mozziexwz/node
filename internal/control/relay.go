@@ -441,12 +441,65 @@ func relayValidateRoute(s *State, route Route) error {
 			if stage.ConnectIP != "" && !relayNodeHasAddress(ag, stage.ConnectIP) {
 				return errors.New("显式连接IP必须是所有候选节点共同拥有的已配置地址")
 			}
-			if _, err := relayConnectionAddress(ag, route.AddressPreference, stage.ConnectIP); err != nil {
+			connect, err := relayConnectionAddress(ag, route.AddressPreference, stage.ConnectIP)
+			if err != nil {
+				return err
+			}
+			if err := relayHopFamilyCheck(s, route, stages, index, ag, connect); err != nil {
 				return err
 			}
 		}
 	}
 	return nil
+}
+
+// relayHopFamilyCheck refuses a hop whose previous layer cannot be admitted
+// by it. A hop admits only the registered addresses of the previous layer
+// (relayStageAllowedSources), so a previous node with registered addresses
+// but none in the family of this hop's connection address would connect from
+// an address the hop refuses. A route that admits any source at its hops
+// does not depend on registered addresses and is not checked.
+func relayHopFamilyCheck(s *State, route Route, stages []RouteStage, index int, next RelayAgent, connect string) error {
+	ip := net.ParseIP(connect)
+	if route.AllowAnyHopSource || ip == nil {
+		return nil
+	}
+	v4 := ip.To4() != nil
+	family := "IPv6"
+	if v4 {
+		family = "IPv4"
+	}
+	upstream := []string{route.EntryAgentID}
+	if index > 0 {
+		upstream = stages[index-1].AgentIDs
+	}
+	for _, id := range upstream {
+		if id == next.ID {
+			continue
+		}
+		previous, ok := LoadDoc[RelayAgent](s, "relay_agents", id)
+		if !ok {
+			continue
+		}
+		registered, matching := false, false
+		for _, address := range relayNodeAddresses(previous) {
+			if a := net.ParseIP(address); a != nil {
+				registered = true
+				matching = matching || (a.To4() != nil) == v4
+			}
+		}
+		if registered && !matching {
+			return fmt.Errorf("节点「%s」没有登记 %s 地址，下一跳「%s」按 %s 地址连接时会拒绝它的来源：请为上一跳登记同协议族的公网地址、调整连接地址偏好或显式连接 IP，或开启「跳间不限制下游源 IP」", relayAgentLabel(previous), family, relayAgentLabel(next), family)
+		}
+	}
+	return nil
+}
+
+func relayAgentLabel(agent RelayAgent) string {
+	if agent.Name != "" {
+		return agent.Name
+	}
+	return agent.ID
 }
 func relayAddress(address string) error {
 	if ip := net.ParseIP(address); ip != nil {
@@ -1783,7 +1836,15 @@ func relayFrontForward(s *State, route Route, entryAddress, frontHost string) (s
 		return "", errors.New("前置机地址无效")
 	}
 	candidates := append([]string{entryAddress}, route.EntryAddresses...)
-	if agent, ok := LoadDoc[RelayAgent](s, "relay_agents", route.EntryAgentID); ok {
+	// Explicit entry IPs are the only addresses customers may be sent to.
+	// The entry Agent's other registered addresses are used only when the
+	// entries were filled in automatically or include a domain name, which
+	// stands for the node's addresses.
+	fallback := route.EntryAuto || len(route.EntryAddresses) == 0
+	for _, address := range route.EntryAddresses {
+		fallback = fallback || net.ParseIP(address) == nil
+	}
+	if agent, ok := LoadDoc[RelayAgent](s, "relay_agents", route.EntryAgentID); ok && fallback {
 		candidates = append(candidates, relayNodeAddresses(agent)...)
 	}
 	for _, address := range candidates {

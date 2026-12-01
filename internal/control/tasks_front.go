@@ -51,7 +51,7 @@ func (t *TaskService) ProvisionFront(ctx context.Context, userID string, ssh exe
 			return err
 		}
 		for _, rule := range ListDocs[UserRule](s, "user_rules") {
-			if rule.UserID == userID && rule.State == "awaiting_front" && rule.EntryAddress == targetHost && rule.EntryPort == targetPort {
+			if frontTaskRule(s, rule, userID, ssh.Host, targetHost, targetPort) {
 				rule.FrontTaskID, rule.FrontStatus = job.ID, "deploying"
 				if err := SaveDoc(s, "user_rules", userID+":"+rule.RouteID, rule); err != nil {
 					return err
@@ -81,6 +81,29 @@ func (t *TaskService) ProvisionFront(ctx context.Context, userID string, ssh exe
 		}
 		return h, nil
 	case <-ctx.Done():
+		// The rule is revoked after this; an executor must not still pick
+		// up the unclaimed job and deploy a front for it.
+		t.withdrawUnclaimed(job.ID)
 		return zero, errors.New("前置机任务超时，站内规则应撤销；请核实自备服务器状态后重试")
 	}
+}
+
+// frontTaskRule says whether a rule awaits the front being provisioned. The
+// front is sent to the entry address in its own family (relayFrontForward),
+// which differs from the rule's entry for a domain or other-family entry; it
+// matches on that too, so the rule records its front task and a failure
+// points the member at their VPS.
+func frontTaskRule(s *State, rule UserRule, userID, frontHost, targetHost string, targetPort int) bool {
+	if rule.UserID != userID || rule.State != "awaiting_front" || rule.EntryPort != targetPort {
+		return false
+	}
+	if rule.EntryAddress == targetHost {
+		return true
+	}
+	route, ok := LoadDoc[Route](s, "routes", rule.RouteID)
+	if !ok {
+		return false
+	}
+	forward, err := relayFrontForward(s, route, rule.EntryAddress, frontHost)
+	return err == nil && forward == targetHost
 }

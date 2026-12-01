@@ -156,3 +156,32 @@ func TestRelayTLSSecretsOnlySentToOwningAgentAndRotation(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// A hop admits only the previous layer's registered addresses. An entry with
+// only IPv4 registered cannot reach an exit over IPv6, so such a tunnel is
+// refused with a clear reason, unless the route admits any source at its hops.
+func TestRelayRouteRefusesHopFamilyMismatch(t *testing.T) {
+	a, mux, _ := commerceTestApp(t)
+	admin := &User{ID: "admin", Role: "admin", Status: "active"}
+	now := time.Now().UnixMilli()
+	if err := a.Store.Update(func(s *State) error {
+		for _, node := range []RelayAgent{{ID: "entry4", Name: "仅IPv4入口", Address: "8.8.8.8", Capability: "relay", Enabled: true, LastSeen: now, PortRanges: []PortRange{{22000, 22010}}}, {ID: "exit6", Name: "IPv6出口", Address: "2001:4860:4860::8844", Capability: "relay", Enabled: true, LastSeen: now, PortRanges: []PortRange{{23000, 23010}}}} {
+			node.Capabilities = []string{relayruntime.SocksGuardCapability}
+			if err := SaveDoc(s, "relay_agents", node.ID, node); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	route := Route{Name: "mixed", Type: "tunnel", EntryAgentID: "entry4", EntryAddress: "8.8.8.8", Enabled: true, RateMbps: 5, Exit: RouteStage{AgentIDs: []string{"exit6"}, Protocol: "tcp", Strategy: "round"}}
+	w := commerceTestRequest(mux, admin, "POST", "/api/admin/routes", route)
+	if w.Code == 200 || !strings.Contains(w.Body.String(), "仅IPv4入口") || !strings.Contains(w.Body.String(), "IPv6") {
+		t.Fatalf("family mismatch accepted or unexplained: %d %s", w.Code, w.Body.String())
+	}
+	route.AllowAnyHopSource = true
+	if w := commerceTestRequest(mux, admin, "POST", "/api/admin/routes", route); w.Code != 200 {
+		t.Fatalf("open hop refused: %d %s", w.Code, w.Body.String())
+	}
+}

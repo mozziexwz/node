@@ -60,6 +60,11 @@ func (t *TaskService) VerifyRoute(ctx context.Context, userID string, config []b
 
 // withdrawUnclaimed removes an envelope no executor has claimed yet and
 // settles its task as a queue timeout. A claimed envelope is left alone.
+//
+// The envelope is first expired in place, so no executor can claim it. It
+// leaves the queue only once the task record is settled: if that write
+// fails, the queue sweeper settles the expired envelope on its next pass
+// instead of the task staying queued (and its host busy) for good.
 func (t *TaskService) withdrawUnclaimed(id string) {
 	t.mu.Lock()
 	e := t.envelopes[id]
@@ -67,9 +72,11 @@ func (t *TaskService) withdrawUnclaimed(id string) {
 		t.mu.Unlock()
 		return
 	}
-	delete(t.envelopes, id)
+	if now := time.Now().UnixMilli(); e.Job.Deadline > now {
+		e.Job.Deadline = now
+	}
 	t.mu.Unlock()
-	_ = t.app.Store.Update(func(s *State) error {
+	err := t.app.Store.Update(func(s *State) error {
 		task, ok := LoadDoc[Task](s, "tasks", id)
 		if !ok || task.State != "queued" {
 			return nil
@@ -84,4 +91,12 @@ func (t *TaskService) withdrawUnclaimed(id string) {
 		}
 		return SaveDoc(s, "tasks", id, task)
 	})
+	if err != nil {
+		return // expired in place; the queue sweeper settles it
+	}
+	t.mu.Lock()
+	if t.envelopes[id] == e {
+		delete(t.envelopes, id)
+	}
+	t.mu.Unlock()
 }

@@ -40,6 +40,16 @@ func TestFrontForwardsInItsOwnAddressFamily(t *testing.T) {
 			return nil
 		})
 	}
+	// Explicitly configured entry IPs are the only addresses a front may be
+	// sent to: the Agent's other registered addresses are not authorized.
+	_ = f.app.Store.View(func(s *State) error {
+		route, _ := LoadDoc[Route](s, "routes", "route")
+		route.EntryAuto, route.EntryAddresses = false, []string{"2001:4860:4860::8888"}
+		if got, err := relayFrontForward(s, route, "2001:4860:4860::8888", "9.9.9.9"); err == nil || !strings.Contains(err.Error(), "IPv4") {
+			t.Errorf("IPv4 front sent past the configured IPv6-only entries: %q %v", got, err)
+		}
+		return nil
+	})
 	_ = f.app.Store.Update(func(s *State) error {
 		agent, _ := LoadDoc[RelayAgent](s, "relay_agents", f.agents[0].ID)
 		agent.Address, agent.Addresses = "8.8.8.8", nil
@@ -89,4 +99,26 @@ func TestFrontIsProvisionedToTheFittingEntryAddress(t *testing.T) {
 	if current.State != "pending" || !current.HasFront || current.EntryAddress != "2606:4700::1111" || current.EntryPort != 30000 {
 		t.Fatalf("rule after its front: state=%s front=%v entry=%s:%d", current.State, current.HasFront, current.EntryAddress, current.EntryPort)
 	}
+}
+
+// The front task is bound to its rule even when the front is sent to an
+// entry address other than the rule's own (a domain or other-family entry).
+func TestFrontTaskBindsRuleByForwardAddress(t *testing.T) {
+	f := newRelayV2Fixture(t)
+	_ = f.app.Store.Update(func(s *State) error {
+		agent, _ := LoadDoc[RelayAgent](s, "relay_agents", f.agents[0].ID)
+		agent.Addresses = []string{"8.8.8.8", "2001:4860:4860::8888"}
+		return SaveDoc(s, "relay_agents", agent.ID, agent)
+	})
+	_ = f.app.Store.View(func(s *State) error {
+		rule, _ := LoadDoc[UserRule](s, "user_rules", f.user.ID+":route")
+		rule.State, rule.EntryAddress, rule.EntryPort = "awaiting_front", "entry.example.com", 24000
+		if !frontTaskRule(s, rule, f.user.ID, "2606:4700::1111", "2001:4860:4860::8888", 24000) {
+			t.Error("front task not bound through its forward address")
+		}
+		if frontTaskRule(s, rule, f.user.ID, "2606:4700::1111", "1.0.0.1", 24000) || frontTaskRule(s, rule, f.user.ID, "2606:4700::1111", "2001:4860:4860::8888", 24001) || frontTaskRule(s, rule, "someone-else", "2606:4700::1111", "2001:4860:4860::8888", 24000) {
+			t.Error("front task bound to the wrong rule")
+		}
+		return nil
+	})
 }
