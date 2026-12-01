@@ -48,17 +48,32 @@ type process struct {
 }
 
 // observed records one service's cumulative totals and returns the totals of
-// the whole process. Each service only grows, so the sum only grows; a reset
-// shows up as a smaller sum and is caught by the traffic checks.
-func (p *process) observed(udp bool, input, output, connections int64) (int64, int64, int64) {
+// the whole process; fresh is false for a snapshot to skip. Each service only
+// grows within a process, so the sum only grows.
+//
+// Observer posts can arrive out of order. A snapshot of the same service that
+// is behind the recorded one in both directions, but by less than half, is a
+// late copy: it is skipped instead of being taken for a counter reset that
+// would degrade the node's accounting for good. A larger drop, or one counter
+// up while the other goes down, is a real reset and still reaches the traffic
+// checks as a smaller sum. A negative counter is never stored: it yields -1.
+func (p *process) observed(udp bool, input, output, connections int64) (in, out, conns int64, fresh bool) {
 	i := 0
 	if udp {
 		i = 1
-	} else {
+	}
+	if input < 0 || output < 0 {
+		return -1, -1, p.connections, true
+	}
+	last := p.serviceBytes[i]
+	if (input < last[0] || output < last[1]) && input <= last[0] && output <= last[1] && input >= last[0]-last[0]/2 && output >= last[1]-last[1]/2 {
+		return 0, 0, 0, false
+	}
+	if !udp {
 		p.connections = connections
 	}
 	p.serviceBytes[i] = [2]int64{input, output}
-	return saturatingTraffic(p.serviceBytes[0][0], p.serviceBytes[1][0]), saturatingTraffic(p.serviceBytes[0][1], p.serviceBytes[1][1]), p.connections
+	return saturatingTraffic(p.serviceBytes[0][0], p.serviceBytes[1][0]), saturatingTraffic(p.serviceBytes[0][1], p.serviceBytes[1][1]), p.connections, true
 }
 
 type runtimeState struct {
@@ -275,7 +290,10 @@ func (s *runtimeState) observer(w http.ResponseWriter, r *http.Request) {
 				p.ack.State = "failed"
 			}
 		case "stats":
-			input, output, connections := p.observed(udp, event.Stats.InputBytes, event.Stats.OutputBytes, event.Stats.CurrentConns)
+			input, output, connections, fresh := p.observed(udp, event.Stats.InputBytes, event.Stats.OutputBytes, event.Stats.CurrentConns)
+			if !fresh {
+				continue
+			}
 			if s.cfg.OfflinePolicy == KeepLast {
 				s.recordV2TrafficLocked(p, input, output, connections, time.Now().UnixMilli())
 				if input >= p.traffic.InputBytes && output >= p.traffic.OutputBytes && connections >= 0 {
@@ -471,6 +489,16 @@ func (s *runtimeState) startPreparedLocked(ctx context.Context, rule Rule, prepa
 	if udp != nil {
 		udp.serve(child)
 	}
+	go func() {
+		// The guard owns the public port. If it ever stops while GOST still
+		// runs, end the process: it then reports failed and reconciliation
+		// starts the rule again, instead of a "ready" rule nobody can reach.
+		select {
+		case <-guard.done:
+			cancel()
+		case <-p.done:
+		}
+	}()
 	go func() {
 		err := cmd.Wait()
 		guard.close()

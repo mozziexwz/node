@@ -24,6 +24,16 @@ type socksGuard struct {
 	closed   chan struct{}
 	done     chan struct{}
 	once     sync.Once
+	rejects  *rejectLog
+}
+
+// acceptBackoff is the pause after a failed Accept: it doubles from 5ms up
+// to one second, like net/http.Server, and resets on the next success.
+func acceptBackoff(delay time.Duration) time.Duration {
+	if delay == 0 {
+		return 5 * time.Millisecond
+	}
+	return min(2*delay, time.Second)
 }
 
 func reserveGuardBackend(publicPort int) (net.Listener, error) {
@@ -75,7 +85,7 @@ func newSocksGuard(rule Rule, backend string) (*socksGuard, error) {
 	if tlsConfig != nil {
 		listener = tls.NewListener(listener, tlsConfig)
 	}
-	return &socksGuard{listener: listener, backend: backend, allowed: allowed, permits: make(chan struct{}, 4096), active: make(map[net.Conn]struct{}), closed: make(chan struct{}), done: make(chan struct{})}, nil
+	return &socksGuard{listener: listener, backend: backend, allowed: allowed, permits: make(chan struct{}, 4096), active: make(map[net.Conn]struct{}), closed: make(chan struct{}), done: make(chan struct{}), rejects: newRejectLog(rule.ID, "TCP")}, nil
 }
 
 func (g *socksGuard) close() {
@@ -139,12 +149,29 @@ func (g *socksGuard) serve(ctx context.Context) {
 	go func() {
 		defer close(g.done)
 		var workers sync.WaitGroup
+		var delay time.Duration
+	accept:
 		for {
 			client, err := g.listener.Accept()
 			if err != nil {
-				break
+				if errors.Is(err, net.ErrClosed) {
+					break
+				}
+				// EMFILE, ENFILE, ENOBUFS, ENOMEM or a connection aborted
+				// before it was accepted are transient: back off and keep
+				// the public port, instead of leaving the rule unreachable
+				// while GOST and its ACK still look healthy.
+				delay = acceptBackoff(delay)
+				select {
+				case <-g.closed:
+					break accept
+				case <-time.After(delay):
+				}
+				continue
 			}
+			delay = 0
 			if !g.admitted(client) {
+				g.rejects.note(client.RemoteAddr().String())
 				_ = client.Close()
 				continue
 			}

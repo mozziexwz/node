@@ -181,7 +181,11 @@ func (s *runtimeState) applyV2Response(ctx context.Context, request V2SyncReques
 			}
 		}
 		if v2RunningAction(command.Action) && s.v2AccountingDegradedLocked() {
-			return errors.New("new configuration frozen while accounting is degraded")
+			// New running configuration stays frozen while accounting is
+			// degraded, but only that command is held back: rejecting the
+			// whole response also dropped every pause and revoke in it, so
+			// expired or removed rules on this node could never be stopped.
+			continue
 		}
 		next.Records[command.RuleID] = v2Record{Command: command, State: "persisted", LastApplied: previous.LastApplied}
 	}

@@ -199,6 +199,21 @@ func lockUFW(ctx context.Context, path string) (*os.File, error) {
 	}
 }
 
+// ipv6ProcPath exists only while the kernel's IPv6 stack is loaded; it is
+// absent after booting with ipv6.disable=1.
+var ipv6ProcPath = "/proc/net/if_inet6"
+
+func kernelIPv6Enabled(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
+}
+
+// ufwIPv6Active reports whether UFW currently filters IPv6, from the output
+// of "ip6tables -S": its user chains exist only with IPV6=yes and UFW on.
+func ufwIPv6Active(rules string) bool {
+	return strings.Contains("\n"+rules+"\n", "\n-N ufw6-user-input\n")
+}
+
 func syncHost(ctx context.Context, tcp, udp []int, cleanup bool) (string, error) {
 	// Do not bypass another firewall manager using a top-level INPUT accept.
 	if _, err := os.Stat("/usr/bin/firewall-cmd"); err == nil && !cleanup {
@@ -237,16 +252,22 @@ func syncHost(ctx context.Context, tcp, udp []int, cleanup bool) (string, error)
 			}
 			continue
 		}
+		if family == "ip6tables" && !kernelIPv6Enabled(ipv6ProcPath) {
+			// Booted with ipv6.disable=1: ip6tables cannot initialize any
+			// table, and there is no IPv6 traffic to admit nor any rule of
+			// ours to remove. Failing here left every rule pending for good.
+			continue
+		}
 		enabled := active && !cleanup
-		// UFW can intentionally disable IPv6; do not override its blanket deny.
+		// UFW can intentionally disable IPv6; do not override its blanket
+		// deny. Like the IPv4 check above, follow UFW's runtime chains, not
+		// only its startup configuration.
 		if family == "ip6tables" && enabled {
-			config, err := os.ReadFile("/etc/default/ufw")
+			out, err := runCommand(ctx, "ip6tables", "-w", "5", "-S")
 			if err != nil {
-				return backend, err
+				return backend, annotate(err, "read UFW IPv6 runtime")
 			}
-			if !strings.Contains("\n"+string(config), "\nIPV6=yes") {
-				enabled = false
-			}
+			enabled = ufwIPv6Active(out)
 		}
 		if err := ReconcileFamily(ctx, runCommand, family, tcp, udp, enabled); err != nil {
 			return backend, annotate(err, family)

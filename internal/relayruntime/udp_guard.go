@@ -36,6 +36,7 @@ type udpGuard struct {
 	closed   chan struct{}
 	done     chan struct{}
 	once     sync.Once
+	rejects  *rejectLog
 }
 
 type udpSession struct {
@@ -69,7 +70,7 @@ func newUDPGuard(rule Rule, backend string) (*udpGuard, error) {
 	if err != nil || addr.IP == nil || !addr.IP.IsLoopback() {
 		return nil, errors.New("invalid private relay UDP port")
 	}
-	return &udpGuard{port: rule.ListenPort, backend: addr, allowed: allowed, sessions: map[netip.AddrPort]*udpSession{}, closed: make(chan struct{}), done: make(chan struct{})}, nil
+	return &udpGuard{port: rule.ListenPort, backend: addr, allowed: allowed, sessions: map[netip.AddrPort]*udpSession{}, closed: make(chan struct{}), done: make(chan struct{}), rejects: newRejectLog(rule.ID, "UDP")}, nil
 }
 
 func (g *udpGuard) close() {
@@ -131,6 +132,7 @@ func (g *udpGuard) serve(ctx context.Context) {
 				continue
 			}
 			if !g.admitted(client.Addr()) {
+				g.rejects.note(client.String())
 				continue
 			}
 			if session := g.session(conn, client, &workers); session != nil {

@@ -55,7 +55,13 @@ func (s *runtimeState) persistV2TrafficLocked(state *v2TrafficState) error {
 	return writeV2PrivateJSON(filepath.Join(s.cfg.StateDir, "traffic-v2-journal.json"), state)
 }
 
+// saturatingTraffic adds two byte counters without wrapping. A negative
+// counter is never valid; it yields -1, which the traffic checks treat as
+// invalid instead of letting MaxInt64-a overflow into a huge total.
 func saturatingTraffic(a, b int64) int64 {
+	if a < 0 || b < 0 {
+		return -1
+	}
 	if b > math.MaxInt64-a {
 		return math.MaxInt64
 	}
@@ -77,9 +83,20 @@ func (s *runtimeState) recordV2TrafficLocked(p *process, input, output, connecti
 		return
 	}
 	v := s.v2Traffic
+	wasDegraded := v.Degraded
+	// The journal holds only pending samples, the gap and the degraded flag.
+	// An idle observer tick changes none of them and writes nothing; every
+	// change is still made durable before the next sync reports it.
+	persist := func() {
+		if err := s.persistV2TrafficLocked(v); err != nil {
+			v.Degraded = true
+		}
+	}
 	if input < 0 || output < 0 || now < 1 {
 		v.Degraded = true
-		_ = s.persistV2TrafficLocked(v)
+		if !wasDegraded {
+			persist()
+		}
 		return
 	}
 	if connections < 0 {
@@ -96,13 +113,18 @@ func (s *runtimeState) recordV2TrafficLocked(p *process, input, output, connecti
 	}
 	if input < m.input || output < m.output {
 		v.Degraded = true // unexpected reset cannot be silently treated as zero use
-		_ = s.persistV2TrafficLocked(v)
+		if !wasDegraded {
+			persist()
+		}
 		return
 	}
 	di, do := input-m.input, output-m.output
 	month := time.UnixMilli(now).UTC().Format("2006-01")
-	boundary := m.period != p.v2BillingPeriod || m.month != month || now < m.at
+	// A changed entitlement version starts a new sample like a new grant.
+	boundary := m.period != p.v2BillingPeriod || m.month != month || now < m.at || m.entitlement != p.rule.EntitlementVersion
+	changed := false
 	if di != 0 || do != 0 {
+		changed = true
 		if m.epoch == "" || boundary {
 			m.epoch = randomID()
 		}
@@ -129,8 +151,8 @@ func (s *runtimeState) recordV2TrafficLocked(p *process, input, output, connecti
 		m.period, m.month, m.epoch = p.v2BillingPeriod, month, ""
 		m.version, m.entitlement = p.rule.Version, p.rule.EntitlementVersion
 	}
-	if err := s.persistV2TrafficLocked(v); err != nil {
-		v.Degraded = true
+	if changed || v.Degraded != wasDegraded {
+		persist()
 	}
 }
 
@@ -179,12 +201,18 @@ func (s *runtimeState) acknowledgeV2TrafficLocked(sent []V2Traffic, acks []V2Tra
 	for _, sample := range sent {
 		sentByEpoch[sample.Epoch] = sample
 	}
+	removed := false
 	for _, ack := range acks {
 		sample, ok := sentByEpoch[ack.Epoch]
 		current, pending := copyState.Pending[ack.Epoch]
 		if ok && pending && ack.RuleID == sample.ID && ack.Sequence == sample.Sequence && current.ID == sample.ID && current.Sequence == sample.Sequence {
 			delete(copyState.Pending, ack.Epoch)
+			removed = true
 		}
+	}
+	if !removed {
+		// Nothing acknowledged: the durable journal is already current.
+		return nil
 	}
 	// Never clear in-memory state before the durable ACK checkpoint succeeds.
 	if err := s.persistV2TrafficLocked(&copyState); err != nil {

@@ -409,3 +409,24 @@ func TestRealUFWTCPReachability(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// A host booted with ipv6.disable=1 has no /proc/net/if_inet6 and no usable
+// ip6tables; the firewall must skip IPv6 instead of failing every rule.
+func TestKernelIPv6DetectionAndUFWIPv6Runtime(t *testing.T) {
+	dir := t.TempDir()
+	present := filepath.Join(dir, "if_inet6")
+	if err := os.WriteFile(present, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if !kernelIPv6Enabled(present) || kernelIPv6Enabled(filepath.Join(dir, "missing")) {
+		t.Fatal("kernel IPv6 detection wrong")
+	}
+	if !ufwIPv6Active("-P INPUT DROP\n-N ufw6-user-input\n-A ufw6-user-input -j RETURN") {
+		t.Fatal("active UFW IPv6 chains not recognized")
+	}
+	for _, rules := range []string{"", "-P INPUT ACCEPT", "-N ufw6-user-input-extra", "-N ufw-user-input"} {
+		if ufwIPv6Active(rules) {
+			t.Fatalf("UFW IPv6 wrongly active for %q", rules)
+		}
+	}
+}

@@ -374,6 +374,39 @@ func TestV2ExplicitStopWaitsForExitAndTombstoneCannotRevive(t *testing.T) {
 	}
 }
 
+// With accounting degraded, new running configuration stays frozen, but a
+// stop in the same response must still apply: rejecting the whole response
+// left expired or removed rules running on the node indefinitely.
+func TestV2DegradedAccountingStillAppliesStops(t *testing.T) {
+	s, ctx, target := v2TestFixture(t)
+	first := v2TestCommand(t, "test-v2-degraded-first", target)
+	request, response := v2TestResponse(s, []V2Command{first})
+	if err := s.applyV2Response(ctx, request, response); err != nil {
+		t.Fatal(err)
+	}
+	v2WaitState(t, s, ctx, first.RuleID, "ready")
+	s.mu.Lock()
+	s.v2Traffic.Degraded = true
+	s.mu.Unlock()
+	fresh := v2TestCommand(t, "test-v2-degraded-new", target)
+	stop := V2Command{CommandID: first.RuleID + "-revoke", RuleID: first.RuleID, Generation: 2, Action: "revoke"}
+	request, response = v2TestResponse(s, []V2Command{fresh, stop})
+	if err := s.applyV2Response(ctx, request, response); err != nil {
+		t.Fatalf("a held-back upsert blocked the stop in the same response: %v", err)
+	}
+	v2WaitState(t, s, ctx, first.RuleID, "stopped")
+	s.mu.Lock()
+	_, started := s.v2.disk.Records[fresh.RuleID]
+	s.mu.Unlock()
+	if started {
+		t.Fatal("new configuration accepted while accounting is degraded")
+	}
+	disk, err := loadV2State(s.cfg, s.v2.disk.AgentID)
+	if err != nil || disk.Records[first.RuleID].Command.Action != "revoke" {
+		t.Fatalf("stop not durable: %v", err)
+	}
+}
+
 func TestV2ControlEpochRollbackFreezesWithoutClosingTCP(t *testing.T) {
 	for _, kind := range []string{"epoch", "revision", "recovery"} {
 		t.Run(kind, func(t *testing.T) {
