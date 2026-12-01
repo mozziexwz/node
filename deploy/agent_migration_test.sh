@@ -53,6 +53,7 @@ for binary in v1 unsupported-failure unsupported-prose unsupported-prefix; do re
 
 public_state="$TEST_WORK/state-public" private_state="$TEST_WORK/state-private" evidence_unit="$TEST_WORK/evidence-unit"
 relay_v2_evidence() { relay_v2_evidence_at "$public_state" "$private_state" "$evidence_unit"; }
+relay_v2_state_exists() { relay_v2_evidence_at "$public_state" "$private_state" ''; }
 reject relay_v2_evidence
 for state in "$public_state" "$private_state"; do
   printf '{damaged-but-v2-evidence' > "$state"
@@ -219,8 +220,12 @@ done
 
 # Run the real EXIT cleanup with only fixture destinations and mocked systemctl.
 # Negative paths must preserve new files and must not daemon-reload/start v1.
-for scenario in relay-old-binary relay-lease-unit relay-comment-unit executor-old-binary relay-safe-v2 relay-private-safe-v2 relay-fresh-reset-failed executor-safe-v2 legacy-no-v2; do
+for scenario in relay-old-binary relay-lease-unit relay-comment-unit executor-old-binary relay-safe-v2 relay-private-safe-v2 relay-fresh-reset-failed executor-safe-v2 legacy-no-v2 fresh-install-own-unit; do
   case_dir="$TEST_WORK/rollback-$scenario"; mkdir -p "$case_dir/prior"
+  # Nothing was sampled as v2 before these installs; the state on disk
+  # decides. A first install that wrote its own keep_last unit and failed
+  # before any v2 state existed (fresh-install-own-unit) may roll back.
+  prior_v2_evidence=0
   backup="$case_dir/prior" binary="$case_dir/current-binary" envfile="$case_dir/current-env" unitfile="$case_dir/current-unit"
   stage="$case_dir/stage" capability=relay unit=msboost-relay.service
   mutation=1 committed=0 was_active=1 previous_enable_state=enabled
@@ -230,7 +235,7 @@ for scenario in relay-old-binary relay-lease-unit relay-comment-unit executor-ol
   cp "$TEST_WORK/v2" "$backup/binary"; cp "$good_unit" "$backup/unit"
   printf '{}' > "$private_state"; : > "$TRACE"
   case $scenario in
-    relay-old-binary|executor-old-binary|legacy-no-v2) cp "$TEST_WORK/v1" "$backup/binary" ;;
+    relay-old-binary|executor-old-binary|legacy-no-v2|fresh-install-own-unit) cp "$TEST_WORK/v1" "$backup/binary" ;;
     relay-lease-unit) cp "$TEST_WORK/unit-lease" "$backup/unit" ;;
     relay-comment-unit) cp "$TEST_WORK/unit-comment" "$backup/unit" ;;
     relay-private-safe-v2) cp "$good_private_unit" "$backup/unit" ;;
@@ -241,9 +246,10 @@ for scenario in relay-old-binary relay-lease-unit relay-comment-unit executor-ol
       printf new-identity > "$relay_reset_state/relay-token.json" ;;
   esac
   [[ $scenario != executor-* ]] || { capability=executor; unit=msboost-executor.service; cp "$TEST_WORK/unit-lease" "$backup/unit"; }
-  [[ $scenario != legacy-no-v2 ]] || command rm -- "$private_state"
+  [[ $scenario != legacy-no-v2 && $scenario != fresh-install-own-unit ]] || command rm -- "$private_state"
+  [[ $scenario != fresh-install-own-unit ]] || printf '[Service]\nExecStart=/usr/local/bin/msboost-agent --offline-policy keep_last\n' > "$evidence_unit"
   if (set +e; (exit 53); install_agent_cleanup) > "$case_dir/log" 2>&1; then test_fail 'failed install cleanup returned success'; else [[ $? == 53 ]] || test_fail 'cleanup lost original status'; fi
-  if [[ $scenario == *safe-v2 || $scenario == legacy-no-v2 || $scenario == relay-fresh-reset-failed ]]; then
+  if [[ $scenario == *safe-v2 || $scenario == legacy-no-v2 || $scenario == relay-fresh-reset-failed || $scenario == fresh-install-own-unit ]]; then
     cmp "$binary" "$backup/binary" && cmp "$unitfile" "$backup/unit" || test_fail 'compatible rollback files not restored'
     grep -Fxq "start $unit" "$TRACE" || test_fail 'compatible rollback did not restore prior active state'
     if [[ $scenario == relay-fresh-reset-failed ]]; then

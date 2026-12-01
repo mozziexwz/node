@@ -69,6 +69,8 @@ relay_v2_evidence_at() {
   [[ -f $3 ]] && grep -Eq -- '--offline-policy([= ]+)keep_last' "$3"
 }
 relay_v2_evidence() { relay_v2_evidence_at /var/lib/msboost-relay/relay-v2-state.json /var/lib/private/msboost-relay/relay-v2-state.json /etc/systemd/system/msboost-relay.service; }
+# v2 state on disk, without looking at the unit file.
+relay_v2_state_exists() { relay_v2_evidence_at /var/lib/msboost-relay/relay-v2-state.json /var/lib/private/msboost-relay/relay-v2-state.json ''; }
 relay_binary_supports_v2() {
   local help
   help=$("$1" --help 2>&1) || return
@@ -276,7 +278,10 @@ relay_migration_preflight() {
 
 relay_rollback_allowed() {
   local role=$1 prior=$2
-  relay_v2_evidence || return 0
+  # Only v2 evidence from before this install, or v2 state the new Agent has
+  # actually written, forbids going back. The keep_last unit this install
+  # wrote itself is not evidence: it blocked rolling back a fresh install.
+  (( ${prior_v2_evidence:-0} )) || relay_v2_state_exists || return 0
   [[ -f $prior/binary && ! -L $prior/binary ]] && relay_binary_supports_v2 "$prior/binary" || return 1
   [[ $role != relay ]] || relay_unit_uses_v2 "$prior/unit"
 }
@@ -287,15 +292,6 @@ install_agent_cleanup() {
   if (( mutation && ! committed )); then
     systemctl stop "$unit" >/dev/null 2>&1 || true
     systemctl disable "$unit" >/dev/null 2>&1 || true
-    if [[ $capability == relay && ${firewall_mutation:-0} == 1 ]]; then
-      systemctl stop msboost-relay-firewall.service >/dev/null 2>&1 || true
-      "$stage/msboost-agent" --capability relay-firewall-cleanup >/dev/null 2>&1 || printf '防火墙受管规则未完全清理，请核查维护服务日志。\n' >&2
-      systemctl disable msboost-relay-firewall.service >/dev/null 2>&1 || true
-      if [[ -f $backup/firewall-unit ]]; then cp -p -- "$backup/firewall-unit" /etc/systemd/system/msboost-relay-firewall.service
-      else rm -f -- /etc/systemd/system/msboost-relay-firewall.service; fi
-      if [[ -f $backup/firewall-binary ]]; then cp -p -- "$backup/firewall-binary" "$managed/relay-firewall"
-      else rm -f -- "$managed/relay-firewall"; fi
-    fi
     if (( ${relay_reset_moved:-0} )); then
       local state_restore_ok=1
       if [[ -e $relay_reset_state || -L $relay_reset_state ]]; then
@@ -317,9 +313,22 @@ install_agent_cleanup() {
       fi
     fi
     if ! relay_rollback_allowed "$capability" "$backup"; then
+      # Nothing is restored here, firewall included (it is handled below,
+      # together with the Agent), so no unit file changed and none is reloaded.
       printf '新 v2 状态已存在，禁止自动回滚到旧程序/lease 单元。已停用本次安装的服务，保留兼容新文件和全部状态；请用兼容 v2 版本修复。原私有备份：%s\n' "$backup" >&2
       [[ "$stage" == /tmp/msboost-agent.* ]] && rm -rf -- "$stage"
       exit "$code"
+    fi
+    # The firewall follows the Agent: restored or removed only together
+    # with it, never left reverted beside a kept new Agent.
+    if [[ $capability == relay && ${firewall_mutation:-0} == 1 ]]; then
+      systemctl stop msboost-relay-firewall.service >/dev/null 2>&1 || true
+      "$stage/msboost-agent" --capability relay-firewall-cleanup >/dev/null 2>&1 || printf '防火墙受管规则未完全清理，请核查维护服务日志。\n' >&2
+      systemctl disable msboost-relay-firewall.service >/dev/null 2>&1 || true
+      if [[ -f $backup/firewall-unit ]]; then cp -p -- "$backup/firewall-unit" /etc/systemd/system/msboost-relay-firewall.service
+      else rm -f -- /etc/systemd/system/msboost-relay-firewall.service; fi
+      if [[ -f $backup/firewall-binary ]]; then cp -p -- "$backup/firewall-binary" "$managed/relay-firewall"
+      else rm -f -- "$managed/relay-firewall"; fi
     fi
     local key destination
     for key in binary environment unit; do
@@ -602,6 +611,10 @@ if [[ -n $relay_reset_state ]]; then
   [[ ! -L $(dirname -- "$relay_reset_state") && $(stat -c %u -- "$(dirname -- "$relay_reset_state")") == 0 ]] || fail '状态父目录不受 root 管理，拒绝移动。'
   [[ $(stat -c %d -- "$relay_reset_state") == "$(stat -c %d -- "$backup")" ]] || fail '旧状态和私有备份不在同一文件系统，拒绝非原子的重置。'
 fi
+# Sampled before anything is written, so the rollback decision sees the
+# machine as it was rather than the unit this install writes.
+prior_v2_evidence=0
+relay_v2_evidence && prior_v2_evidence=1
 mutation=1
 if (( fresh_reset )) && [[ -n $relay_reset_state ]]; then
   systemctl stop "$unit" >/dev/null || fail '无法停止旧中转 Agent，状态未移动。'

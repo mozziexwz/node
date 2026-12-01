@@ -541,9 +541,18 @@ if ln -s "$CASE_ROOT/missing-marker" "$INSTALL_ROOT/.disaster-incomplete" 2>/dev
   [[ ! -s $TRACE ]] || fail 'dangling marker symlink bypassed recovery guard'
 else printf 'SKIP: marker symlink needs Linux symlink support\n'; fi
 
-for invalid in duplicate interpolation unknown-key inconsistent-https malformed-image; do
+# Documented optional settings and Docker 28's fully qualified Postgres
+# reference are accepted; their values are still checked.
+fixture environment-optional-settings
+printf '%s\n' MSBOOST_HSTS_INCLUDE_SUBDOMAINS=1 GOMEMLIMIT=384MiB >> "$CASE_ROOT/recovery.env"
+env_set "$CASE_ROOT/recovery.env" POSTGRES_IMAGE "docker.io/library/postgres@sha256:$(printf '%064d' 2)"
+disaster_validate_environment "$CASE_ROOT/recovery.env" || fail 'documented optional settings refused'
+
+for invalid in duplicate interpolation unknown-key inconsistent-https malformed-image bad-hsts bad-memlimit; do
   fixture "environment-$invalid"
   case "$invalid" in
+    bad-hsts) printf '%s\n' MSBOOST_HSTS_INCLUDE_SUBDOMAINS=yes >> "$CASE_ROOT/recovery.env" ;;
+    bad-memlimit) printf '%s\n' GOMEMLIMIT=lots >> "$CASE_ROOT/recovery.env" ;;
     duplicate) printf '%s\n' PUBLIC_URL=https://other.example >> "$CASE_ROOT/recovery.env" ;;
     interpolation) printf '%s\n' 'MSBOOST_DATABASE_NAME=$(touch SHOULD_NOT_EXECUTE)' >> "$CASE_ROOT/recovery.env" ;;
     unknown-key) printf '%s\n' LD_PRELOAD=/tmp/untrusted >> "$CASE_ROOT/recovery.env" ;;

@@ -173,6 +173,7 @@ unitfile=/etc/systemd/system/msboost-relay.service
 unit=msboost-relay.service
 firewall_unit=/etc/systemd/system/msboost-relay-firewall.service
 firewall_paths=()
+firewall_program_only=0
 if [[ -e $firewall_unit || -L $firewall_unit ]]; then
   relay_uninstall_regular "$firewall_unit" && [[ $(stat -c %u "$firewall_unit") == 0 && $((8#$(stat -c %a "$firewall_unit") & 0022)) == 0 ]] &&
     grep -Fxq '# MSBOOST_RELAY_FIREWALL_MANAGED_V1' "$firewall_unit" &&
@@ -181,6 +182,12 @@ if [[ -e $firewall_unit || -L $firewall_unit ]]; then
     ! grep -Eq '^[[:space:]]*Exec(StartPre|StartPost|Stop|StopPost|Reload|Condition)[[:space:]]*=' "$firewall_unit" || relay_uninstall_fail '防火墙维护单元归属不明确，没有停止服务。'
   relay_uninstall_regular "$managed/relay-firewall" && [[ $(stat -c %u "$managed/relay-firewall") == 0 && $((8#$(stat -c %a "$managed/relay-firewall") & 0022)) == 0 ]] || relay_uninstall_fail '防火墙维护程序不可信，没有停止服务。'
   firewall_paths+=("${firewall_unit#/}")
+elif [[ -e $managed/relay-firewall || -L $managed/relay-firewall ]]; then
+  # The unit is gone but its program, and possibly its rules, remain: the
+  # rules are still cleaned with the trusted program before it is deleted,
+  # so neither leftover rules nor the file block removing the directory.
+  relay_uninstall_regular "$managed/relay-firewall" && [[ $(stat -c %u "$managed/relay-firewall") == 0 && $((8#$(stat -c %a "$managed/relay-firewall") & 0022)) == 0 ]] || relay_uninstall_fail '防火墙维护程序不可信，没有停止服务。'
+  firewall_program_only=1
 fi
 marker=$managed/managed-v1
 relay_uninstall_managed_manifest "$managed" || relay_uninstall_fail '受管程序目录包含外来文件或不安全链接。'
@@ -230,6 +237,9 @@ if (( ${#firewall_paths[@]} )); then
   "$managed/relay-firewall" --capability relay-firewall-cleanup || relay_uninstall_fail '本项目防火墙规则尚未清理，已保留组件和备份；不删除其他规则。'
   systemctl disable msboost-relay-firewall.service >/dev/null || relay_uninstall_fail '维护服务禁用失败，已保留组件。'
   rm -f -- "$firewall_unit" "$managed/relay-firewall"
+elif (( firewall_program_only )); then
+  "$managed/relay-firewall" --capability relay-firewall-cleanup || relay_uninstall_fail '本项目防火墙规则尚未清理，已保留组件和备份；不删除其他规则。'
+  rm -f -- "$managed/relay-firewall"
 fi
 rm -f -- "$unitfile" "$envfile"
 systemctl daemon-reload

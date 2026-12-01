@@ -9,10 +9,12 @@ relay_reconnect_site() (
   ulimit -c 0 || return
   [[ $# == 0 && -t 0 && -t 1 ]] || { die '请在面板服务器 root 交互终端运行 msboost relay-reconnect'; return 1; }
   local recovery_image_id recovery_database_id recovery_database_name
+  local -a recovery_key_args=()
   relay_recovery_site_identity || return
   [[ ! -L $INSTALL_ROOT/recovery ]] || { die '恢复目录不能是符号链接'; return 1; }
   install -d -m 0700 "$INSTALL_ROOT/recovery" || return
   backup_activity_docker run --rm -it --pull never --read-only --user 0:0 --cap-drop ALL --security-opt no-new-privileges:true --log-driver none --ulimit core=0 \
+    "${recovery_key_args[@]}" \
     --network "container:$recovery_database_id" --env-file "$INSTALL_ROOT/.env" \
     --env DATABASE_URL= --env DATABASE_HOST=127.0.0.1 --env DATABASE_PORT=5432 --env DATABASE_USER=msboost --env "DATABASE_NAME=$recovery_database_name" --env DATABASE_SSLMODE=disable \
     --mount "type=bind,source=$INSTALL_ROOT/recovery,target=/recovery" \
@@ -62,7 +64,18 @@ relay_recovery_site_identity() {
     [[ $mode =~ ^[0-7]{3,4}$ && $((8#$mode & 0022)) == 0 ]] || { die '安装配置或父目录可被其他用户写入'; return 1; }
   done
   [[ $(stat -c '%u:%a:%h' -- "$INSTALL_ROOT/.env") == 0:600:1 ]] || { die '.env 必须为原 root-only 0600 配置文件'; return 1; }
-  [[ $(env_get "$INSTALL_ROOT/.env" MASTER_KEY) =~ ^[a-fA-F0-9]{64}$ ]] || { die '受管配置缺少有效的原 MASTER_KEY；不会生成替代密钥'; return 1; }
+  local master_key
+  master_key=$(env_get "$INSTALL_ROOT/.env" MASTER_KEY)
+  recovery_key_args=()
+  if [[ -z $master_key ]]; then
+    # The site keeps its key in the data volume (/app/data/master.key):
+    # mount that volume read-only, with only the read bypass, for this run.
+    identity=$(backup_activity_docker volume inspect --format '{{index .Labels "com.docker.compose.project"}}|{{index .Labels "com.docker.compose.volume"}}' msboost_app_data) || return
+    [[ $identity == "$PROJECT|app_data" ]] || { die '原 app_data 数据卷不存在或不属于本站，无法读取原密钥'; return 1; }
+    recovery_key_args=(--cap-add DAC_READ_SEARCH --mount type=volume,source=msboost_app_data,target=/app/data,readonly)
+  else
+    [[ $master_key =~ ^[a-fA-F0-9]{64}$ ]] || { die '受管配置的 MASTER_KEY 无效；不会生成替代密钥'; return 1; }
+  fi
   image=$(env_get "$INSTALL_ROOT/.env" MSBOOST_IMAGE)
   recovery_image_id=$(env_get "$INSTALL_ROOT/.env" MSBOOST_IMAGE_ID)
   [[ $image =~ ^ghcr.io/mozziexwz/node@sha256:[a-f0-9]{64}$ || $image =~ ^msboost-release:v[0-9]+\.[0-9]+\.[0-9]+-(amd64|arm64)-[a-f0-9]{12}$ ]] || { die '只允许原已校验官方发布镜像'; return 1; }
@@ -115,6 +128,7 @@ relay_recovery_site() (
   [[ -z ${INVOCATION_ID:-} && -z ${SYSTEMD_EXEC_PID:-} && -z ${JOURNAL_STREAM:-} ]] || { die '中转恢复禁止自动任务调用'; return 1; }
   declare -F backup_activity_docker >/dev/null && declare -F backup_activity_environment_template >/dev/null || { die '缺少配套受保护本机身份核对模块'; return 1; }
   local recovery_action='' recovery_input='' recovery_output='' recovery_confirmation='' recovery_work='' recovery_published=0
+  local -a recovery_key_args=()
   local recovery_tty_fd recovery_input_fd recovery_image_id recovery_database_id recovery_database_name recovery_parent recovery_parent_id recovery_input_id
   export -n recovery_action recovery_input recovery_output recovery_confirmation recovery_work
   trap relay_recovery_private_cleanup EXIT
@@ -155,6 +169,7 @@ relay_recovery_site() (
   sync -f "$recovery_work" || return
   note "私有操作目录：$recovery_work（异常中断时保留；不公开其中内容）。"
   if ! backup_activity_docker run --rm -i --pull never --read-only --user 0:0 --cap-drop ALL --security-opt no-new-privileges:true --log-driver none --ulimit core=0 \
+    "${recovery_key_args[@]}" \
     --network "container:$recovery_database_id" --env-file "$INSTALL_ROOT/.env" \
     --env DATABASE_URL= --env DATABASE_HOST=127.0.0.1 --env DATABASE_PORT=5432 --env DATABASE_USER=msboost --env "DATABASE_NAME=$recovery_database_name" --env DATABASE_SSLMODE=disable \
     --entrypoint /usr/local/bin/msboost-restore "$recovery_image_id" relay-recovery "$recovery_action" <&"$recovery_input_fd" > "$recovery_work/result.partial" 2> "$recovery_work/error.log"; then

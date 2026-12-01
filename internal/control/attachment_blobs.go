@@ -10,6 +10,9 @@ import (
 	"encoding/json"
 	"errors"
 	"log"
+	"os"
+	"path/filepath"
+	"strings"
 	"time"
 )
 
@@ -279,6 +282,21 @@ func inlineStoredAttachments(store *Store) (int, error) {
 // after stopping the panel and before starting a version without the
 // attachment table.
 func InlineAttachmentsForDowngrade(databaseURL, dataDir string) (int, error) {
+	// This works on the existing site database only. Without a PostgreSQL
+	// address, openStore would quietly create an empty SQLite database (and
+	// its directory) and report success with nothing moved.
+	if !strings.HasPrefix(databaseURL, "postgres://") && !strings.HasPrefix(databaseURL, "postgresql://") {
+		path := strings.TrimPrefix(databaseURL, "sqlite://")
+		if path == "" {
+			if dataDir == "" {
+				return 0, errors.New("未找到站点数据库：请在网站容器内运行（需要 DATABASE_URL / DATABASE_HOST 或 DATA_DIR）")
+			}
+			path = filepath.Join(dataDir, "msboost.db")
+		}
+		if info, err := os.Stat(path); err != nil || !info.Mode().IsRegular() {
+			return 0, errors.New("未找到现有站点数据库 " + path + "；不会新建数据库")
+		}
+	}
 	store, err := openStore(Config{DatabaseURL: databaseURL, DataDir: dataDir})
 	if err != nil {
 		return 0, err

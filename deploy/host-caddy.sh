@@ -192,6 +192,18 @@ caddy_remove_custom() {
   [[ -z $(find "$CADDY_CUSTOM" -mindepth 1 -maxdepth 1 -type d -print) ]] || { die 'MSBOOST 扩展目录包含子目录，请先核对；不递归清理未知内容。'; return 1; }
   [[ $CADDY_CUSTOM == /etc/caddy/msboost-custom && $(realpath -e "$CADDY_CUSTOM") == /etc/caddy/msboost-custom ]] || return 1
   rm -rf -- /etc/caddy/msboost-custom
+  caddy_remove_import_journal
+}
+
+# A purge also ends a restore that was interrupted mid-import: its journal
+# would otherwise block every later restore. Only our own journal goes: a
+# root-owned regular file whose first line is an archive digest.
+caddy_remove_import_journal() {
+  local journal="$CADDY_ROOT/.msboost-restore-import"
+  caddy_safe_path "$journal" || return
+  [[ -e $journal || -L $journal ]] || return 0
+  [[ -f $journal && ! -L $journal && $(stat -c %u -- "$journal") == 0 && $(head -n 1 "$journal") =~ ^[a-f0-9]{64}$ ]] || { die '扩展恢复记录不是 MSBOOST 生成的普通文件，未删除，请人工核对'; return 1; }
+  rm -- "$journal"
 }
 
 caddy_export() {

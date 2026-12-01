@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"time"
 )
 
@@ -212,8 +213,11 @@ func Run(args []string, input io.Reader, output io.Writer) error {
 			defer cancel()
 			err = Upload(ctx, config, *archive)
 			if err != nil && *history != "" {
+				// A failed history write must not replace the upload's own
+				// stage: callers need it (and its exit status) to tell a
+				// failed cleanup from a failed upload.
 				if e := recordRemoteDiagnostic(*history, *id, err); e != nil {
-					return errors.New("异地上传失败且状态记录未保存，请查看本次终端日志")
+					fmt.Fprintln(os.Stderr, "异地上传失败，且状态记录未能保存；请以本次终端输出为准")
 				}
 			}
 			return err
@@ -259,6 +263,18 @@ func safeCommandError(command string, err error) error {
 		code = " [disaster/prepare-dir]"
 	case "pack":
 		code = " [disaster/pack]"
+	case "pack-online":
+		code = " [disaster/pack-online]"
+	case "record":
+		code = " [disaster/record]"
+	case "schedule-record":
+		code = " [disaster/schedule-record]"
+	case "status":
+		code = " [disaster/status]"
+	case "test-remote":
+		code = " [disaster/test-remote]"
+	case "format":
+		code = " [disaster/format]"
 	case "verify":
 		code = " [disaster/verify]"
 	case "unpack":

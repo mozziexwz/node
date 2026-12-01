@@ -8,6 +8,8 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"strconv"
+	"strings"
 	"syscall"
 
 	"github.com/mozziexwz/node/internal/buildinfo"
@@ -27,6 +29,14 @@ func main() {
 	recoveryFile := flag.String("recovery-file", "", "Private snapshot output or trusted plan input file (never put tokens in arguments)")
 	healthInvocation := flag.String("health-invocation", "", "Expected systemd InvocationID for a fresh authenticated sync")
 	flag.Parse()
+	// A stray word (e.g. "relay" without --capability) would otherwise run
+	// the default executor role; refuse anything but flags.
+	if flag.NArg() != 0 {
+		log.Fatal("unexpected argument " + strconv.Quote(flag.Arg(0)) + "; use --capability and other flags only")
+	}
+	// The same panel with or without a trailing slash is one origin; the
+	// relay state and health check compare it literally.
+	*server = strings.TrimRight(*server, "/")
 	if *showVersion {
 		fmt.Println(buildinfo.Version)
 		return

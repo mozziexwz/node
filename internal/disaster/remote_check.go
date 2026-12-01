@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"path"
+	"strings"
 	"time"
 
 	"github.com/mozziexwz/node/internal/executor"
@@ -65,10 +66,17 @@ func connectRemote(ctx context.Context, config Config, dial remoteDial) (*sftp.C
 	})
 	if err != nil {
 		cleanup()
-		if mismatch {
+		// Tell the cause apart: a wrong or unsupported host key, rejected
+		// credentials, or a connection that timed out or dropped.
+		text := err.Error()
+		switch {
+		case mismatch || strings.Contains(text, "no common algorithm"):
 			return nil, nil, remoteIdentityError
+		case strings.Contains(text, "unable to authenticate"):
+			return nil, nil, remoteAuthError
+		default:
+			return nil, nil, remoteConnectError
 		}
-		return nil, nil, remoteAuthError
 	}
 	client := ssh.NewClient(cc, channels, requests)
 	if conn.SetDeadline(deadline) != nil {
@@ -126,13 +134,6 @@ func checkRemoteWithDial(ctx context.Context, config Config, dial remoteDial) er
 		return remoteDirectoryError
 	}
 	defer f.Close()
-	// Remove only the exact random test file created by this invocation.
-	removed := false
-	defer func() {
-		if !removed {
-			_ = sf.Remove(name)
-		}
-	}()
 	if f.Chmod(0600) != nil {
 		return remoteDirectoryError
 	}
@@ -144,6 +145,15 @@ func checkRemoteWithDial(ctx context.Context, config Config, dial remoteDial) er
 	if err != nil || owner != nil && *owner != uid || privateRemoteDirectory(sf, config.RemoteDir, &uid) != nil {
 		return remoteDirectoryError
 	}
+	// Remove only the exact random test file created by this invocation, and
+	// only once the directory is proven to be the account's private one:
+	// nothing is deleted in a directory someone else controls.
+	removed := false
+	defer func() {
+		if !removed {
+			_ = sf.Remove(name)
+		}
+	}()
 	if n, err := f.Write(data[:]); err != nil || n != len(data) {
 		return remoteWriteError
 	}

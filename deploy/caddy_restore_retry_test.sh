@@ -36,4 +36,17 @@ install() {
 }
 if caddy_import "$WORK/archive" "$operation"; then exit 1; fi
 [[ ! -e $CADDY_CUSTOM/test.caddy && ! -e $CADDY_CUSTOM/second.caddy && ! -e $CADDY_ROOT/.msboost-restore-import ]]
+# purge ends an interrupted restore: only a root-owned journal starting with
+# an archive digest is removed; anything else is left for review.
+printf '%s\n' "$operation" > "$CADDY_ROOT/.msboost-restore-import"
+if [[ $(id -u) == 0 ]]; then
+  caddy_remove_import_journal
+  [[ ! -e $CADDY_ROOT/.msboost-restore-import ]]
+else
+  if caddy_remove_import_journal 2>/dev/null; then exit 1; fi
+  [[ -e $CADDY_ROOT/.msboost-restore-import ]]
+fi
+printf 'not-a-digest\n' > "$CADDY_ROOT/.msboost-restore-import"
+if caddy_remove_import_journal 2>/dev/null; then exit 1; fi
+command rm -f -- "$CADDY_ROOT/.msboost-restore-import"
 printf 'PASS: interrupted owned import resumes; different operation, manual edits and unowned identical files are preserved\n'

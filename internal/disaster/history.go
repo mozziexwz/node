@@ -58,7 +58,8 @@ func ReadHistory(file string) (BackupHistory, error) {
 	}
 	if h.Schedule.Enabled {
 		zone := time.FixedZone(h.Schedule.Zone, h.Schedule.Offset)
-		if loaded, e := time.LoadLocation(h.Schedule.Zone); e == nil && h.Schedule.Zone != "Local" {
+		// LoadLocation("") is UTC, which would discard the recorded offset.
+		if loaded, e := time.LoadLocation(h.Schedule.Zone); e == nil && h.Schedule.Zone != "" && h.Schedule.Zone != "Local" {
 			zone = loaded
 		}
 		now := time.Now().In(zone)
@@ -148,6 +149,14 @@ func RecordStage(file, id, stage, archive string, remote bool) error {
 		}
 		index = 0
 	}
+	if stage == "started" && index > 0 {
+		// A retried run becomes the latest again, so failure mail and status
+		// (which read the first run) report this attempt, not an older one.
+		retried := h.Runs[index]
+		copy(h.Runs[1:index+1], h.Runs[:index])
+		h.Runs[0] = retried
+		index = 0
+	}
 	r := &h.Runs[index]
 	r.Stage, r.UpdatedAt, r.Message = stage, now, message
 	if stage == "started" {
@@ -156,6 +165,7 @@ func RecordStage(file, id, stage, archive string, remote bool) error {
 		// A retry is a new attempt. A past remote result does not prove the
 		// current destination still holds a valid copy.
 		r.RemoteOK = false
+		r.RemoteVerifiedAt = 0
 	}
 	if stage == "local" {
 		if filepath.Base(archive) != id {
@@ -218,9 +228,15 @@ func RecordSchedule(file string, c Config, enabled, verified bool) error {
 		candidates = append(candidates, strings.TrimSpace(string(raw)))
 	}
 	zone, offset := scheduleTimeZone(now, candidates)
+	previous := h.Schedule
 	h.Schedule = BackupSchedule{Enabled: enabled, Time: c.Time, Zone: zone, Offset: offset, RemoteConfigured: c.RemoteHost != ""}
 	if verified {
 		h.Schedule.VerifiedAt = time.Now().UnixMilli()
+	} else if previous.Time == h.Schedule.Time && previous.RemoteConfigured == h.Schedule.RemoteConfigured {
+		// Every backup run records the schedule without verifying it again;
+		// that keeps the last verification instead of erasing it. A changed
+		// configuration goes through config-save, which verifies.
+		h.Schedule.VerifiedAt = previous.VerifiedAt
 	}
 	return saveHistory(file, h)
 }

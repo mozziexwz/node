@@ -117,7 +117,10 @@ disaster_backup() {
   [[ -n $(env_get "$INSTALL_ROOT/.env" MASTER_KEY) ]] || key_args=(--master-key-file /app/data/master.key)
   note '[1/4] 在线导出网站数据、文章附件和原密钥（网站及节点保持运行）'
   disaster_record export || return
-  compose_live run --rm --no-deps -T --user 0:0 --volume "$DISASTER_WORK:/recovery" --entrypoint /usr/local/bin/msboost-restore server export-online --directory /recovery "${key_args[@]}" || return
+  # The server service drops every capability, so root alone cannot read
+  # /app/data/master.key; this one-off run gets only the read bypass and the
+  # running server keeps cap_drop: [ALL].
+  compose_live run --rm --no-deps -T --user 0:0 --cap-add DAC_READ_SEARCH --volume "$DISASTER_WORK:/recovery" --entrypoint /usr/local/bin/msboost-restore server export-online --directory /recovery "${key_args[@]}" || return
   note '[2/4] 打包并完整校验本地备份'
   disaster_record pack || return
   "$DISASTER_TOOL" disaster pack-online --dir "$DISASTER_WORK" --output "$directory/$filename" || return
@@ -192,7 +195,10 @@ disaster_configure() {
     remote=$(read_tty '远程目录 [/root/msboost-backup]: '); remote=${remote:-/root/msboost-backup}
     note '请在远程服务器可信控制台运行 ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub，核对 SHA256 指纹。'
     fingerprint=$(read_tty '远程服务器 SHA256 指纹（必须独立核对）: ')
-    read -r -s -p '远程 SSH 密码（不回显）: ' password </dev/tty || return
+    # Keep leading/trailing spaces and backslashes as typed, and never trace
+    # the password into a log even if tracing was turned on.
+    { set +xv; } 2>/dev/null
+    IFS= read -r -s -p '远程 SSH 密码（不回显）: ' password </dev/tty || return
     printf '\n' >&2
     remote_args=(--remote-host "$host" --remote-port "$port" --remote-user "$user" --remote-dir "$remote" --fingerprint "$fingerprint")
     note '可选远程保留期清理：每次上传成功后完整回读校验远端候选包，至少留两份；会占用下载流量和本机临时磁盘。默认不删除远端文件。'
@@ -252,10 +258,17 @@ disaster_validate_environment() {
     seen[$key]=1
     case "$key" in
       MSBOOST_DOMAIN|MSBOOST_SITE_ADDRESS|PUBLIC_URL|COOKIE_SECURE|MSBOOST_VERSION|MSBOOST_IMAGE|MSBOOST_IMAGE_ID|MSBOOST_DATABASE_NAME|POSTGRES_IMAGE|MSBOOST_PROXY_MODE|ADMIN_EMAIL|ADMIN_PASSWORD|POSTGRES_PASSWORD|MASTER_KEY) ;;
+      # Documented optional settings (deployment.md); their values are
+      # checked below, so a site using them can still be backed up.
+      MSBOOST_HSTS_INCLUDE_SUBDOMAINS)
+        [[ $value =~ ^(0|1)?$ ]] || { die '备份 .env 的 MSBOOST_HSTS_INCLUDE_SUBDOMAINS 只能为 0 或 1'; return 1; } ;;
+      GOMEMLIMIT)
+        [[ $value =~ ^[1-9][0-9]*([KMGT]i?B|B)$ ]] || { die '备份 .env 的 GOMEMLIMIT 格式无效（例如 384MiB）'; return 1; } ;;
       *) die '备份包含自定义环境字段，需人工审核恢复，未执行归档代码'; return 1 ;;
     esac
   done < "$file"
-  [[ $(env_get "$file" MSBOOST_IMAGE_ID) =~ ^sha256:[a-f0-9]{64}$ && $(env_get "$file" POSTGRES_IMAGE) =~ ^postgres@sha256:[a-f0-9]{64}$ && $(env_get "$file" MSBOOST_PROXY_MODE) == systemd ]] || { die '备份镜像固定摘要或 systemd Caddy 部署标识无效'; return 1; }
+  # Docker 28 and later may record the fully qualified name, as manage.sh accepts.
+  [[ $(env_get "$file" MSBOOST_IMAGE_ID) =~ ^sha256:[a-f0-9]{64}$ && $(env_get "$file" POSTGRES_IMAGE) =~ ^(docker\.io/library/)?postgres@sha256:[a-f0-9]{64}$ && $(env_get "$file" MSBOOST_PROXY_MODE) == systemd ]] || { die '备份镜像固定摘要或 systemd Caddy 部署标识无效'; return 1; }
   [[ $(env_get "$file" MSBOOST_IMAGE) =~ ^ghcr.io/mozziexwz/node@sha256:[a-f0-9]{64}$ || $(env_get "$file" MSBOOST_IMAGE) =~ ^msboost-release:v[0-9]+\.[0-9]+\.[0-9]+-(amd64|arm64)-[a-f0-9]{12}$ ]] || { die '备份镜像不是官方固定摘要或已校验 Release 归档'; return 1; }
   [[ $(env_get "$file" ADMIN_EMAIL) =~ ^[1-9][0-9]{4,14}@qq\.com$ && -n $(env_get "$file" ADMIN_PASSWORD) && -n $(env_get "$file" POSTGRES_PASSWORD) ]] || { die '备份缺少原管理员或数据库凭据'; return 1; }
   value=$(env_get "$file" MASTER_KEY)
@@ -362,7 +375,8 @@ disaster_restore() {
   compose_live up -d --no-deps --no-build --pull never --wait --wait-timeout 180 database || return
   local -a key_args=()
   [[ -n $(env_get "$INSTALL_ROOT/.env" MASTER_KEY) ]] || key_args=(--master-key-file /app/data/master.key)
-  compose_live run --rm --no-deps -T --user 0:0 --volume "$recovered:/recovery:ro" --entrypoint /usr/local/bin/msboost-restore server \
+  # Same read bypass as the export, for a key kept in /app/data/master.key.
+  compose_live run --rm --no-deps -T --user 0:0 --cap-add DAC_READ_SEARCH --volume "$recovered:/recovery:ro" --entrypoint /usr/local/bin/msboost-restore server \
     --backup /recovery/state.msb --postgres-new-database "$recovered_db" --confirm-disaster-restore "${key_args[@]}" > "$DISASTER_WORK/import-result.json" || return
   [[ -f $INSTALL_ROOT/.disaster-incomplete && ! -L $INSTALL_ROOT/.disaster-incomplete ]] || return 1
   rm -- "$INSTALL_ROOT/.disaster-incomplete" || return

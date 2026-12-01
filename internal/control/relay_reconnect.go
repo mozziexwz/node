@@ -16,6 +16,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/mozziexwz/node/internal/executor"
@@ -232,7 +233,7 @@ func (a *App) reconnectOne(agent RelayAgent, directory string, ui reconnectPromp
 	address := net.JoinHostPort(cp.Host, strconv.Itoa(cp.Port))
 	conn, err := net.DialTimeout("tcp", address, 12*time.Second)
 	if err != nil {
-		return errors.New("无法连接节点 SSH，请检查 IP、端口和网络")
+		return relayReconnectDialError(cp.Host, err)
 	}
 	defer conn.Close()
 	_ = conn.SetDeadline(time.Now().Add(20 * time.Second))
@@ -511,4 +512,15 @@ func writeReconnectRemote(sf *sftp.Client, name string, raw []byte) error {
 		return errors.New("恢复计划提交未确认，请重试")
 	}
 	return nil
+}
+
+// relayReconnectDialError explains a failed SSH connection. The wizard runs
+// in a container sharing the database container's network, which usually
+// has no IPv6 route, so an IPv6-only address fails as "network unreachable"
+// before any packet leaves: say that, rather than blame the node.
+func relayReconnectDialError(host string, err error) error {
+	if ip := net.ParseIP(host); ip != nil && ip.To4() == nil && errors.Is(err, syscall.ENETUNREACH) {
+		return errors.New("恢复向导所在的面板容器网络没有 IPv6 出口，无法连接节点的 IPv6 地址；请改填该节点的 IPv4 地址后重试")
+	}
+	return errors.New("无法连接节点 SSH，请检查 IP、端口和网络")
 }

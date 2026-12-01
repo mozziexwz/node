@@ -91,7 +91,12 @@ func main() {
 	mux.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) { control.Fail(w, 404, "接口不存在") })
 	app.RegisterWeb(mux, env("WEB_DIR", "apps/web/dist"))
 	server := &http.Server{Addr: env("LISTEN_ADDR", "127.0.0.1:8080"), Handler: app.Authenticate(mux), ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 60 * time.Second, WriteTimeout: 10 * time.Minute, IdleTimeout: 90 * time.Second, MaxHeaderBytes: 1 << 20}
+	// ListenAndServe returns as soon as Shutdown starts. Returning then would
+	// run the deferred app.Close and close the database under requests still
+	// draining (payment callbacks, backups); wait for the drain to finish.
+	shutdownDone := make(chan struct{})
 	go func() {
+		defer close(shutdownDone)
 		<-ctx.Done()
 		shutdown, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
@@ -101,4 +106,5 @@ func main() {
 	if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Fatal(err)
 	}
+	<-shutdownDone
 }

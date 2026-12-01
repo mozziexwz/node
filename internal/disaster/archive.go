@@ -189,6 +189,14 @@ func packBundle(directory, output string, version int, files []string) error {
 	if err != nil {
 		return err
 	}
+	// A failed pack removes its partial file (after the close below), so it
+	// neither fills the disk nor blocks the next attempt's exclusive create.
+	published := false
+	defer func() {
+		if !published {
+			_ = os.Remove(output + ".partial")
+		}
+	}()
 	defer f.Close()
 	gz := gzip.NewWriter(f)
 	tw := tar.NewWriter(gz)
@@ -228,7 +236,11 @@ func packBundle(directory, output string, version int, files []string) error {
 	if _, err = Verify(output + ".partial"); err != nil {
 		return err
 	}
-	return publishBundle(output+".partial", output)
+	if err = publishBundle(output+".partial", output); err != nil {
+		return err
+	}
+	published = true
+	return nil
 }
 
 func Verify(archive string) (Manifest, error) { return readBundle(archive, "") }
@@ -338,6 +350,7 @@ func readBundle(archive, destination string) (Manifest, error) {
 }
 
 func Unpack(archive, destination string) error {
+	destination = filepath.Clean(destination)
 	if _, err := Verify(archive); err != nil {
 		return err
 	}
@@ -347,8 +360,13 @@ func Unpack(archive, destination string) error {
 	if err := os.Mkdir(destination, 0700); err != nil {
 		return errors.New("恢复暂存目录必须不存在，拒绝覆盖")
 	}
-	_, err := readBundle(archive, destination)
-	return err
+	if _, err := readBundle(archive, destination); err != nil {
+		// Only the directory created just above is removed, never a
+		// half-extracted copy left for a later run to trust.
+		_ = os.RemoveAll(destination)
+		return err
+	}
+	return nil
 }
 
 func Retain(config Config) error {

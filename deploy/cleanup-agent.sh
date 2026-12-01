@@ -32,6 +32,7 @@ safe_parent /etc/systemd/system && safe_parent /var/lib && safe_parent /var/lib/
 paths=()
 managed_files=("$unitfile" "$envfile")
 firewall_unit=/etc/systemd/system/msboost-relay-firewall.service
+firewall_program_only=0
 if [[ $role == relay && ( -e $firewall_unit || -L $firewall_unit ) ]]; then
   regular "$firewall_unit" && [[ $((8#$(stat -c %a "$firewall_unit") & 0022)) == 0 ]] && grep -Fxq '# MSBOOST_RELAY_FIREWALL_MANAGED_V1' "$firewall_unit" &&
     grep -Fxq 'ExecStart=/usr/local/libexec/msboost-agent/relay-firewall --capability relay-firewall' "$firewall_unit" &&
@@ -39,6 +40,11 @@ if [[ $role == relay && ( -e $firewall_unit || -L $firewall_unit ) ]]; then
     ! grep -Eq '^[[:space:]]*Exec(StartPre|StartPost|Stop|StopPost|Reload|Condition)[[:space:]]*=' "$firewall_unit" || fail '防火墙维护单元归属不明确，未清理'
   regular "$managed/relay-firewall" && [[ $((8#$(stat -c %a "$managed/relay-firewall") & 0022)) == 0 ]] || fail '维护程序归属不明确，未清理'
   managed_files+=("$firewall_unit" "$managed/relay-firewall")
+elif [[ $role == relay && ( -e $managed/relay-firewall || -L $managed/relay-firewall ) ]]; then
+  # The unit is gone but its program, and possibly its rules, remain.
+  regular "$managed/relay-firewall" && [[ $((8#$(stat -c %a "$managed/relay-firewall") & 0022)) == 0 ]] || fail '维护程序归属不明确，未清理'
+  managed_files+=("$managed/relay-firewall")
+  firewall_program_only=1
 fi
 declare -A original_hash=()
 for p in "${managed_files[@]}"; do
@@ -186,6 +192,8 @@ if [[ $role == relay && -n ${original_hash[$firewall_unit]:-} ]]; then
   systemctl stop msboost-relay-firewall.service || fail '防火墙维护服务停止失败，组件和备份已保留'
   "$managed/relay-firewall" --capability relay-firewall-cleanup || fail '本项目规则尚未完全清理，已保留组件；不删除其他防火墙规则'
   systemctl disable msboost-relay-firewall.service || fail '维护服务禁用失败，组件已保留'
+elif (( firewall_program_only )); then
+  "$managed/relay-firewall" --capability relay-firewall-cleanup || fail '本项目规则尚未完全清理，已保留组件；不删除其他防火墙规则'
 fi
 for p in "${managed_files[@]}"; do [[ ! -e $p ]] || { regular "$p" || fail '文件归属变化，停止清理'; rm -- "$p"; }; done
 if [[ -n $state ]]; then

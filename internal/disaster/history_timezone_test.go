@@ -58,3 +58,52 @@ func TestScheduleNamedZoneAndOffsetFallback(t *testing.T) {
 		}
 	}
 }
+
+// A retried backup becomes the latest run again (failure mail and status read
+// the first one) and forgets the earlier remote verification.
+func TestRetriedRunBecomesLatest(t *testing.T) {
+	file := filepath.Join(testPrivateDirectory(t), "history.json")
+	older, newer := "msboost-disaster-20260101T000000Z-aaaaaaaaaaaaaaaa.tar.gz", "msboost-disaster-20260102T000000Z-bbbbbbbbbbbbbbbb.tar.gz"
+	if err := saveHistory(file, BackupHistory{Version: 1, Runs: []BackupRun{{ID: newer, Stage: "remote"}, {ID: older, Stage: "remote", RemoteOK: true, RemoteVerifiedAt: 42}}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := RecordStage(file, older, "started", "", true); err != nil {
+		t.Fatal(err)
+	}
+	h, err := ReadHistory(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(h.Runs) != 2 || h.Runs[0].ID != older || h.Runs[1].ID != newer || h.Runs[0].RemoteVerifiedAt != 0 || h.Runs[0].RemoteOK {
+		t.Fatalf("retried run: %+v", h.Runs)
+	}
+}
+
+// A schedule without a zone name keeps its recorded offset instead of UTC,
+// and a backup run's unverified schedule record keeps the last verification.
+func TestScheduleOffsetAndVerificationSurvive(t *testing.T) {
+	file := filepath.Join(testPrivateDirectory(t), "history.json")
+	if err := saveHistory(file, BackupHistory{Version: 1, Runs: []BackupRun{}, Schedule: BackupSchedule{Enabled: true, Time: "02:30", Zone: "", Offset: 8 * 3600}}); err != nil {
+		t.Fatal(err)
+	}
+	h, err := ReadHistory(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if next := time.UnixMilli(h.Schedule.NextRunAt).In(time.FixedZone("", 8*3600)); next.Hour() != 2 || next.Minute() != 30 {
+		t.Fatalf("next run %v ignores the recorded offset", next)
+	}
+	c := Config{Time: "02:30", RemoteHost: "203.0.113.5"}
+	if err := RecordSchedule(file, c, true, true); err != nil {
+		t.Fatal(err)
+	}
+	h, _ = ReadHistory(file)
+	verified := h.Schedule.VerifiedAt
+	if err := RecordSchedule(file, c, true, false); err != nil {
+		t.Fatal(err)
+	}
+	h, _ = ReadHistory(file)
+	if verified == 0 || h.Schedule.VerifiedAt != verified {
+		t.Fatalf("unverified run erased verification: %d -> %d", verified, h.Schedule.VerifiedAt)
+	}
+}

@@ -3,6 +3,7 @@
 package main
 
 import (
+	"encoding/hex"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -14,6 +15,21 @@ import (
 	"github.com/mozziexwz/node/internal/disaster"
 )
 
+// recoveryMasterKey is MASTER_KEY, or, for a site that keeps its key in the
+// data volume instead (the installer's default without MASTER_KEY), the raw
+// 32 bytes of /app/data/master.key as hex. The recovery script mounts that
+// volume read-only only in that case.
+func recoveryMasterKey() string {
+	if key := os.Getenv("MASTER_KEY"); key != "" {
+		return key
+	}
+	raw, err := os.ReadFile("/app/data/master.key")
+	if err != nil || len(raw) != 32 {
+		return ""
+	}
+	return hex.EncodeToString(raw)
+}
+
 func main() {
 	if len(os.Args) == 2 && os.Args[1] == "relay-upgrade-check" {
 		if err := control.CheckRelayUpgrade(connectionURL(false), os.Stdout); err != nil {
@@ -23,14 +39,14 @@ func main() {
 		return
 	}
 	if len(os.Args) == 2 && os.Args[1] == "relay-reconnect" {
-		if err := control.RunRelayReconnectWizard(connectionURL(false), os.Getenv("MASTER_KEY"), os.Getenv("PUBLIC_URL"), "/recovery"); err != nil {
+		if err := control.RunRelayReconnectWizard(connectionURL(false), recoveryMasterKey(), os.Getenv("PUBLIC_URL"), "/recovery"); err != nil {
 			fmt.Fprintln(os.Stderr, "恢复连接："+err.Error())
 			os.Exit(1)
 		}
 		return
 	}
 	if len(os.Args) > 1 && os.Args[1] == "relay-recovery" {
-		if err := control.RunLocalRelayRecovery(connectionURL(false), os.Getenv("MASTER_KEY"), os.Getenv("PUBLIC_URL"), os.Args[2:], os.Stdin, os.Stdout); err != nil {
+		if err := control.RunLocalRelayRecovery(connectionURL(false), recoveryMasterKey(), os.Getenv("PUBLIC_URL"), os.Args[2:], os.Stdin, os.Stdout); err != nil {
 			fmt.Fprintln(os.Stderr, "受信中转恢复："+err.Error())
 			os.Exit(1)
 		}

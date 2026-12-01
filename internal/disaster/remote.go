@@ -113,22 +113,24 @@ func uploadWithDial(ctx context.Context, config Config, archive string, dial rem
 		return remoteDirectoryError
 	}
 	defer remote.Close()
+	// Permission and ownership failures all report the directory stage, the
+	// one diagnostic that survives the CLI boundary and reaches the history.
 	if err = remote.Chmod(0600); err != nil {
-		return errors.New("远程文件不能设置私有权限，未上传内容")
+		return remoteDirectoryError
 	}
 	state, err := remote.Stat()
 	if err != nil || !state.Mode().IsRegular() || state.Mode().Perm() != 0600 || state.Size() != 0 {
-		return errors.New("远程文件权限不安全，未上传内容")
+		return remoteDirectoryError
 	}
 	uid, err := executor.SFTPFileUID(state)
 	if err != nil || selfUID != nil && *selfUID != uid {
-		return errors.New("远程上传账户 UID 无法安全确定，未上传内容")
+		return remoteDirectoryError
 	}
 	selfUID = &uid
 	// The empty private upload itself is the ownership probe for non-root
 	// users. Only after checking the entire tree may the first byte be sent.
 	if err = privateRemoteDirectory(sf, config.RemoteDir, selfUID); err != nil {
-		return err
+		return remoteDirectoryError
 	}
 	sentHash := sha256.New()
 	n, err := io.Copy(remote, io.TeeReader(io.LimitReader(file, info.Size()+1), sentHash))
@@ -142,7 +144,7 @@ func uploadWithDial(ctx context.Context, config Config, archive string, dial rem
 		return remoteVerifyError
 	}
 	if err = privateRemoteDirectory(sf, config.RemoteDir, selfUID); err != nil {
-		return err
+		return remoteDirectoryError
 	}
 	if _, err = sf.Lstat(final); !os.IsNotExist(err) {
 		return errors.New("远程目标已存在或不可检查，拒绝覆盖")
