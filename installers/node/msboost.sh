@@ -265,7 +265,10 @@ rollback_install() {
   if (( CREATED_USER )); then
     userdel "${APP_USER}" >/dev/null 2>&1 || rollback_problem "could not remove the newly created service user."
   fi
-  if (( CREATED_GROUP )); then
+  # userdel usually removes the user's same-named group already; only a group
+  # that is still there needs removing, so that case is not reported as a
+  # failed rollback.
+  if (( CREATED_GROUP )) && getent group "${APP_GROUP}" >/dev/null 2>&1; then
     groupdel "${APP_GROUP}" >/dev/null 2>&1 || rollback_problem "could not remove the newly created service group."
   fi
   if (( ROLLBACK_FAILED )); then
@@ -465,8 +468,13 @@ install_dependencies() {
       bash ca-certificates chrony coreutils curl grep gzip iproute2 mawk passwd python3 tzdata util-linux
   elif command -v dnf >/dev/null 2>&1; then
     dnf -y -q makecache --refresh
-    dnf -y -q install \
-      bash ca-certificates chrony coreutils curl gawk grep gzip iproute python3 shadow-utils tzdata util-linux
+    local -a dnf_packages=(bash ca-certificates chrony gawk grep gzip iproute python3 shadow-utils tzdata util-linux)
+    # Minimal images ship curl-minimal and coreutils-single. They provide the
+    # same commands but conflict with the full packages, so requesting those
+    # failed the whole install; keep whichever variant is already present.
+    rpm -q curl-minimal >/dev/null 2>&1 || dnf_packages+=(curl)
+    rpm -q coreutils-single >/dev/null 2>&1 || dnf_packages+=(coreutils)
+    dnf -y -q install "${dnf_packages[@]}"
   elif command -v yum >/dev/null 2>&1; then
     yum -y -q makecache
     yum -y -q install \
@@ -483,7 +491,9 @@ install_dependencies() {
   done
   [[ -d /run/systemd/system ]] || fail "A running systemd instance is required (not merely the systemctl command)."
   [[ -x /usr/bin/python3 ]] || fail "The companion requires /usr/bin/python3."
-  python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 8) else 1)' || fail "Python 3.8 or newer is required."
+  # The interpreter the probe unit runs (/usr/bin/python3), not whichever
+  # python3 comes first on PATH.
+  /usr/bin/python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 8) else 1)' || fail "Python 3.8 or newer is required at /usr/bin/python3."
   SYSTEMD_VERSION="$(systemctl --version | awk 'NR == 1 { print $2; exit }')"
   [[ "${SYSTEMD_VERSION}" =~ ^[0-9]+$ ]] && (( SYSTEMD_VERSION >= 231 )) || fail "systemd 231 or newer is required for service hardening."
 }
@@ -691,7 +701,14 @@ udp_held_by_service() {
   sockets="$(ss -H -lunp "sport = :${PORT}" 2>/dev/null)" || return 1
   main_pid="$(systemctl show "${SERVICE}" -p MainPID --value 2>/dev/null)" || return 1
   [[ "${main_pid}" =~ ^[1-9][0-9]*$ ]] || return 1
-  [[ "$(grep -o 'pid=[0-9]*' <<< "${sockets}" | sort -u | tr '\n' ' ')" == "pid=${main_pid} " ]]
+  [[ -n "${sockets}" ]] || return 1
+  # Every listening record must belong to the service: a record without any
+  # pid (a kernel-held socket) or with another process is not ours.
+  local line
+  while IFS= read -r line; do
+    [[ -n "${line}" ]] || continue
+    [[ "$(grep -o 'pid=[0-9]*' <<< "${line}" | sort -u)" == "pid=${main_pid}" ]] || return 1
+  done <<< "${sockets}"
 }
 
 # An explicit MSBOOST_UDP wins; a rerun keeps the recorded choice, like the
@@ -1139,7 +1156,7 @@ MemoryDenyWriteExecute=true
 RestrictAddressFamilies=AF_INET
 CapabilityBoundingSet=
 MemoryMax=64M
-TasksMax=8
+TasksMax=16
 LimitNOFILE=64
 
 [Install]
@@ -1174,6 +1191,13 @@ import uuid
 
 
 MAX_LINE_BYTES = 4096
+# Accept failures that pass: a client gone before accept, or a brief shortage
+# of descriptors, buffers or memory. Only these keep the service running.
+TRANSIENT_ACCEPT_ERRORS = frozenset(
+    getattr(errno, name) for name in (
+        "ECONNABORTED", "ECONNRESET", "EPROTO", "EINTR", "EAGAIN",
+        "EMFILE", "ENFILE", "ENOBUFS", "ENOMEM")
+    if hasattr(errno, name))
 Limits = collections.namedtuple(
     "Limits", "idle lifetime connect write max_sessions max_connects",
     defaults=(3.0, 15.0, 2.0, 2.0, 4, 3))
@@ -1368,9 +1392,15 @@ class ProbeServer:
                     client, peer = self.listener.accept()
                 except socket.timeout:
                     continue
-                except OSError:
+                except OSError as error:
                     if self.stop_event.is_set():
                         break
+                    # A connection aborted before it was accepted, or a brief
+                    # shortage of descriptors or buffers, must not end the
+                    # service: pause briefly and accept again.
+                    if error.errno in TRANSIENT_ACCEPT_ERRORS:
+                        self.stop_event.wait(0.05)
+                        continue
                     raise
                 if peer[0] != "127.0.0.1" or not self.slots.acquire(blocking=False):
                     client.close()
@@ -1387,6 +1417,14 @@ class ProbeServer:
                     # Stop/join snapshots cannot observe an unstarted worker.
                     try:
                         worker.start()
+                    except RuntimeError:
+                        # The unit's task limit refused a thread: drop this
+                        # session and keep serving instead of exiting.
+                        self.clients.discard(client)
+                        self.workers.discard(worker)
+                        client.close()
+                        self.slots.release()
+                        continue
                     except BaseException:
                         self.clients.discard(client)
                         self.workers.discard(worker)
@@ -1708,20 +1746,29 @@ def unit_identity(path, expected, key, legacy=None):
     if os.path.islink(path):
         value = os.lstat(path)
         check(os.path.dirname(path))
+        known = {hashlib.sha256(expected).hexdigest()}
+        if legacy is not None:
+            known.add(hashlib.sha256(legacy).hexdigest())
         if (os.readlink(path) != '/dev/null' or (value.st_uid, value.st_gid) != (0, 0) or
-                not probe_present or settings.get(key) != hashlib.sha256(expected).hexdigest()):
+                not probe_present or settings.get(key) not in known):
             reject('unverifiable persisted mask ' + path)
     else:
         check(path, exact=(0, 0, 0o644))
         if os.path.lexists(path) and read(path) not in (expected, legacy):
             reject('unit template ' + path)
 
+# The probe source of every earlier release, so a node it installed can be
+# upgraded in place (the probe's unit then still says TasksMax=8).
+LEGACY_PROBE_SOURCE_SHA256S = {'981fd3f6b7434849ea6b2fb751527c119e4ada90abef48f594f70b56e9ba1683'}
 if probe_present:
     for path, expected in zip(probe_paths[:2], (stage + '/app/relay_tcp_probe.py', stage + '/app/tcp-probe.json')):
         check(path, exact=(0, gid, 0o640))
-        if read(path) != read(expected):
+        current = read(path)
+        legacy_source = path == probe_paths[0] and hashlib.sha256(current).hexdigest() in LEGACY_PROBE_SOURCE_SHA256S
+        if current != read(expected) and not legacy_source:
             reject('companion source/config identity ' + path)
-    unit_identity(probe_paths[2], read(stage + '/msboost-tcp-probe.service'), 'TCP_PROBE_UNIT_SHA256')
+    probe_unit = read(stage + '/msboost-tcp-probe.service')
+    unit_identity(probe_paths[2], probe_unit, 'TCP_PROBE_UNIT_SHA256', probe_unit.replace(b'TasksMax=16', b'TasksMax=8'))
 main_path = '/etc/systemd/system/msboost.service'
 expected = read(stage + '/msboost.service')
 legacy = expected.replace(b'Wants=network-online.target msboost-tcp-probe.service', b'Wants=network-online.target')
@@ -2167,8 +2214,10 @@ fi
 cleanup_test
 
 # ufw_allows PORT/PROTOCOL: UFW has an added allow rule for exactly that port.
+# Only a plain "ufw allow [in] PORT" rule counts, not "ufw route allow" or the
+# words appearing in a comment.
 ufw_allows() {
-  ufw show added 2>/dev/null | grep -Eq "(^|[[:space:]])allow[[:space:]]+$1([[:space:]]|$)"
+  ufw show added 2>/dev/null | grep -Eq "^[[:space:]]*ufw[[:space:]]+allow([[:space:]]+in)?[[:space:]]+$1([[:space:]]|$)"
 }
 
 configure_firewall() {
@@ -2277,7 +2326,10 @@ configure_firewall() {
 
   if (( ! managed )); then
     if command -v nft >/dev/null 2>&1; then
-      if ! nft_rules="$(nft list ruleset 2>/dev/null)"; then
+      # The node is reached over IPv4 only (this installer opens no IPv6
+      # path), so only rules that can see IPv4 traffic matter: an ip6-only
+      # drop policy must not stop the install.
+      if ! nft_rules="$( { nft list ruleset ip && nft list ruleset inet; } 2>/dev/null)"; then
         inspection_uncertain=1
       elif grep -Eqi 'hook[[:space:]]+input.*policy[[:space:]]+(drop|reject)' <<< "${nft_rules}"; then
         fail "A custom nftables input policy is restrictive; it cannot be changed safely by a generic installer."

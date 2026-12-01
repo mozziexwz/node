@@ -53,10 +53,19 @@ func TestTCPProbeCleanupPythonFixture(t *testing.T) {
 	probeConfig := tcpProbeHeredoc(t, source, "tcp-probe.json")
 	probeUnit := tcpProbeHeredoc(t, source, "msboost-tcp-probe.service")
 	sourceHash := sha256.Sum256([]byte(probeSource))
-	if !strings.Contains(cleanupPython, "probe_source_sha256='"+hex.EncodeToString(sourceHash[:])+"'") {
+	if !strings.Contains(cleanupPython, "probe_source_sha256s={'"+hex.EncodeToString(sourceHash[:])+"'") {
 		t.Fatal("cleanup identity does not match the installer TCP probe source")
 	}
-	for _, scenario := range []string{"owned", "legacy", "changed-config", "source-changed", "unknown-file", "missing-source", "missing-unit", "config-duplicate", "config-bool", "config-float", "config-listener", "config-unknown", "source-owner", "source-group", "source-mode", "source-hardlink", "config-owner", "unit-owner", "unit-group", "unit-mode", "source-symlink", "unit-symlink", "parent-symlink", "dropin", "active-dropin", "fragment", "unit-stop-hook", "unit-also", "unit-capability", "unit-extra-section", "main-other-dependency", "enable-link", "persistent-and-runtime", "changed-enable-link", "changed-runtime-link", "enable-parent-symlink", "unknown-enable-link", "alias-other-name", "runtime-mask", "root-account", "root-group"} {
+	// Nodes installed by an earlier release keep their probe source until
+	// they are upgraded; cleanup must still recognise it.
+	if !strings.Contains(cleanupPython, "'981fd3f6b7434849ea6b2fb751527c119e4ada90abef48f594f70b56e9ba1683'}") {
+		t.Fatal("cleanup no longer recognises the released TCP probe source")
+	}
+	released, err := os.ReadFile(filepath.Join("testdata", "tcp_probe_released.py"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, scenario := range []string{"owned", "legacy", "released-probe", "changed-config", "source-changed", "unknown-file", "missing-source", "missing-unit", "config-duplicate", "config-bool", "config-float", "config-listener", "config-unknown", "source-owner", "source-group", "source-mode", "source-hardlink", "config-owner", "unit-owner", "unit-group", "unit-mode", "source-symlink", "unit-symlink", "parent-symlink", "dropin", "active-dropin", "fragment", "unit-stop-hook", "unit-also", "unit-capability", "unit-extra-section", "main-other-dependency", "enable-link", "persistent-and-runtime", "changed-enable-link", "changed-runtime-link", "enable-parent-symlink", "unknown-enable-link", "alias-other-name", "runtime-mask", "root-account", "root-group"} {
 		t.Run(scenario, func(t *testing.T) {
 			root := filepath.ToSlash(t.TempDir())
 			write := func(path, data string) {
@@ -193,6 +202,11 @@ subprocess.run=fake_run
 				}
 				write("etc/systemd/system/msboost.service", strings.ReplaceAll(mainUnit, "Wants=network-online.target msboost-tcp-probe.service", "Wants=network-online.target"))
 				meta["legacy"] = true
+			case "released-probe":
+				// A node installed by an earlier release: its probe source and
+				// unit (TasksMax=8) are not the current ones but are ours.
+				write("etc/msboost/relay_tcp_probe.py", strings.ReplaceAll(string(released), "\r\n", "\n"))
+				write("etc/systemd/system/msboost-tcp-probe.service", strings.Replace(unit, "TasksMax=16", "TasksMax=8", 1))
 			case "changed-config":
 				write("etc/msboost/tcp-probe.json", " \n"+probeConfig)
 			case "source-changed":
@@ -305,7 +319,7 @@ subprocess.run=fake_run
 			}
 			data, _ := json.Marshal(meta)
 			write("fixture-metadata.json", string(data))
-			if scenario == "legacy" || scenario == "enable-link" || scenario == "persistent-and-runtime" {
+			if scenario == "legacy" || scenario == "released-probe" || scenario == "enable-link" || scenario == "persistent-and-runtime" {
 				out, err = run("cleanup-preview", "")
 				if err != nil {
 					t.Fatalf("legacy preview: %s %v", out, err)
@@ -314,7 +328,7 @@ subprocess.run=fake_run
 				_ = json.Unmarshal(raw, &preview)
 			}
 			out, err = run("cleanup", preview.Digest)
-			if scenario == "owned" || scenario == "legacy" || scenario == "enable-link" || scenario == "persistent-and-runtime" {
+			if scenario == "owned" || scenario == "legacy" || scenario == "released-probe" || scenario == "enable-link" || scenario == "persistent-and-runtime" {
 				if err != nil {
 					t.Fatalf("cleanup: %s %v", out, err)
 				}

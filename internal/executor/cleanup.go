@@ -75,8 +75,10 @@ scope,expected,action=sys.argv[1:4]
 selected=sys.argv[4] if len(sys.argv)>4 else ''
 managed_uid=-1;managed_gid=-1
 probe_present=False
-# This identity is synchronized with the single-file installer's embedded source.
-probe_source_sha256='981fd3f6b7434849ea6b2fb751527c119e4ada90abef48f594f70b56e9ba1683'
+# These identities are synchronized with the single-file installer's embedded
+# source: the current one first, then every released one, so nodes installed
+# by an older release can still be verified and cleaned.
+probe_source_sha256s={'ce15a2fe8e9fce7ab793ab0eddb526829c68a5ca669834330b4c91058e24a19a','981fd3f6b7434849ea6b2fb751527c119e4ada90abef48f594f70b56e9ba1683'}
 class Rejected(Exception): pass
 def reject(): raise Rejected()
 def run(args):
@@ -174,9 +176,11 @@ def check_unit(unit,path,required=None):
     values=dict(line.split('=',1) for line in required or [])
     credentials=[line.split('=',1)[1] for line in required or [] if line.startswith('LoadCredential=')]
     if unit=='msboost-tcp-probe.service':
-        expected={'Unit':{'Description':'msboost TCP probe v2','After':'msboost.service','PartOf':'msboost.service','BindsTo':'msboost.service'},'Install':{'WantedBy':'msboost.service'},'Service':{'Type':'simple','User':'msboost','Group':'msboost','ExecStart':'/usr/bin/python3 -B /etc/msboost/relay_tcp_probe.py --config /etc/msboost/tcp-probe.json','Restart':'on-failure','RestartSec':'3s','SyslogIdentifier':'msboost-tcp-probe','UMask':'0027','NoNewPrivileges':'true','PrivateTmp':'true','ProtectHome':'true','ProtectSystem':'strict','ProtectKernelTunables':'true','ProtectKernelModules':'true','ProtectControlGroups':'true','RestrictSUIDSGID':'true','LockPersonality':'true','MemoryDenyWriteExecute':'true','RestrictAddressFamilies':'AF_INET','CapabilityBoundingSet':'','MemoryMax':'64M','TasksMax':'8','LimitNOFILE':'64'}}
+        expected={'Unit':{'Description':'msboost TCP probe v2','After':'msboost.service','PartOf':'msboost.service','BindsTo':'msboost.service'},'Install':{'WantedBy':'msboost.service'},'Service':{'Type':'simple','User':'msboost','Group':'msboost','ExecStart':'/usr/bin/python3 -B /etc/msboost/relay_tcp_probe.py --config /etc/msboost/tcp-probe.json','Restart':'on-failure','RestartSec':'3s','SyslogIdentifier':'msboost-tcp-probe','UMask':'0027','NoNewPrivileges':'true','PrivateTmp':'true','ProtectHome':'true','ProtectSystem':'strict','ProtectKernelTunables':'true','ProtectKernelModules':'true','ProtectControlGroups':'true','RestrictSUIDSGID':'true','LockPersonality':'true','MemoryDenyWriteExecute':'true','RestrictAddressFamilies':'AF_INET','CapabilityBoundingSet':'','MemoryMax':'64M','TasksMax':'16','LimitNOFILE':'64'}}
     else:
         expected={'Unit':{'Description':values['Description'],'After':'network-online.target','Wants':'network-online.target'},'Install':{'WantedBy':'multi-user.target'}}
+    if unit=='msboost-tcp-probe.service' and 'TasksMax=8' in lines:
+        expected['Service']['TasksMax']='8' # the unit as released before v2.18.0
     if scope=='relay':
         expected['Service']={'Type':'simple','DynamicUser':'true','LoadCredential':credentials,'ExecStart':values['ExecStart'],'Restart':'on-failure','RestartSec':'3','NoNewPrivileges':'true','PrivateTmp':'true','ProtectSystem':'strict','ProtectHome':'true','RestrictAddressFamilies':'AF_INET AF_INET6 AF_UNIX'}
         if 'KillMode' in values: expected['Service']['KillMode']=values['KillMode']
@@ -218,7 +222,7 @@ def check_probe_file(path,mode,gid):
 def check_probe():
     source='/etc/msboost/relay_tcp_probe.py';config='/etc/msboost/tcp-probe.json';unitpath='/etc/systemd/system/msboost-tcp-probe.service'
     check_probe_file(source,0o640,managed_gid);check_probe_file(config,0o640,managed_gid);check_probe_file(unitpath,0o644,0)
-    if fingerprint(source)[0][4]!=probe_source_sha256: reject()
+    if fingerprint(source)[0][4] not in probe_source_sha256s: reject()
     def unique(pairs):
         document={}
         for key,value in pairs:

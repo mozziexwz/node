@@ -14,7 +14,7 @@ UI 样式和产品需求来自用户提供的 `msboost-v4.1-ui` 文件夹及后�
 |---|---|
 | `installers/node/msboost.sh` | `fa06ea04d09050039e9044fd4d0701bac49744b157b67b5e6007bd299d040c53` |
 
-测速维护源码 `installers/node/tcp_probe.py` 的 SHA256 为 `981fd3f6b7434849ea6b2fb751527c119e4ada90abef48f594f70b56e9ba1683`。
+测速维护源码 `installers/node/tcp_probe.py` 的 SHA256 为 `ce15a2fe8e9fce7ab793ab0eddb526829c68a5ca669834330b4c91058e24a19a`。
 
 MSBOOST 脚本运行时使用 [MetaCubeX/mihomo](https://github.com/MetaCubeX/mihomo)，默认版本 `v1.19.33`（内置 [enfein/mieru](https://github.com/enfein/mieru) v3.38.1），可受 `MSBOOST_ENGINE_VERSION` 环境变量影响；上游 [该版本 LICENSE](https://github.com/MetaCubeX/mihomo/blob/v1.19.33/LICENSE) 为 GPLv3。相应下载、使用与分发应保留上游要求的许可及来源信息。脚本写死默认版本各 Linux 文件的 SHA256，下载后先与写死值核对，再与 GitHub 发布摘要核对；用 `MSBOOST_ENGINE_VERSION` 指定其他版本时只核对 GitHub 发布摘要：
 
@@ -41,7 +41,7 @@ MSBOOST 脚本运行时使用 [MetaCubeX/mihomo](https://github.com/MetaCubeX/mi
 | 文件 | SHA256 | 用途 |
 |---|---|---|
 | `installers/reinstall/reinstall.upstream.sh` | `da118210a149ec055aaa9b0c4d48a3c71ec71268976fda27e7cf549113898458` | 保存原始上游字节 |
-| `installers/reinstall/reinstall.sh` | `5683838626eeda9236c3d119e497668c25b2db70d586c979100bcb6adc888a1c` | 实际执行副本 |
+| `installers/reinstall/reinstall.sh` | `ed10f9d102ccd7217bcf2162b80b77f61342f133c24938a59a92c3dfe9466a20` | 实际执行副本 |
 
 本项目的修改仅将脚本内部指向该仓库 `main` 的资源 URL 固定到同一上游提交，包括对应镜像/CDN地址。修改说明和机器可读来源见 [manifest.json](installers/reinstall/manifest.json)。这不表示所有外部操作系统镜像、软件仓库或下载资源都已固定或验收。
 

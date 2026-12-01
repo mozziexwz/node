@@ -22,6 +22,13 @@ import uuid
 
 
 MAX_LINE_BYTES = 4096
+# Accept failures that pass: a client gone before accept, or a brief shortage
+# of descriptors, buffers or memory. Only these keep the service running.
+TRANSIENT_ACCEPT_ERRORS = frozenset(
+    getattr(errno, name) for name in (
+        "ECONNABORTED", "ECONNRESET", "EPROTO", "EINTR", "EAGAIN",
+        "EMFILE", "ENFILE", "ENOBUFS", "ENOMEM")
+    if hasattr(errno, name))
 Limits = collections.namedtuple(
     "Limits", "idle lifetime connect write max_sessions max_connects",
     defaults=(3.0, 15.0, 2.0, 2.0, 4, 3))
@@ -216,9 +223,15 @@ class ProbeServer:
                     client, peer = self.listener.accept()
                 except socket.timeout:
                     continue
-                except OSError:
+                except OSError as error:
                     if self.stop_event.is_set():
                         break
+                    # A connection aborted before it was accepted, or a brief
+                    # shortage of descriptors or buffers, must not end the
+                    # service: pause briefly and accept again.
+                    if error.errno in TRANSIENT_ACCEPT_ERRORS:
+                        self.stop_event.wait(0.05)
+                        continue
                     raise
                 if peer[0] != "127.0.0.1" or not self.slots.acquire(blocking=False):
                     client.close()
@@ -235,6 +248,14 @@ class ProbeServer:
                     # Stop/join snapshots cannot observe an unstarted worker.
                     try:
                         worker.start()
+                    except RuntimeError:
+                        # The unit's task limit refused a thread: drop this
+                        # session and keep serving instead of exiting.
+                        self.clients.discard(client)
+                        self.workers.discard(worker)
+                        client.close()
+                        self.slots.release()
+                        continue
                     except BaseException:
                         self.clients.discard(client)
                         self.workers.discard(worker)

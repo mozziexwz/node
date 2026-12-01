@@ -246,6 +246,47 @@ class SessionTests(unittest.TestCase):
         except (ConnectionResetError, ConnectionAbortedError):
             pass
 
+    def test_transient_accept_errors_and_refused_thread_keep_serving(self):
+        server = probe.ProbeServer(listen_port=0)
+        failures = [OSError(errno.EMFILE, "simulated"), OSError(errno.ECONNABORTED, "simulated")]
+
+        class FlakyListener:
+            def __init__(self, inner):
+                self.inner = inner
+
+            def accept(self):
+                if failures:
+                    raise failures.pop(0)
+                return self.inner.accept()
+
+            def __getattr__(self, name):
+                return getattr(self.inner, name)
+        server.listener = FlakyListener(server.listener)
+        real_thread = threading.Thread
+        refused = [True]
+
+        def thread_factory(*args, **kwargs):
+            worker = real_thread(*args, **kwargs)
+            if refused and kwargs.get("target") == server._run_session:
+                refused.pop()
+
+                def refuse():
+                    raise RuntimeError("can't start new thread")
+                worker.start = refuse
+            return worker
+        thread = real_thread(target=server.serve_forever, daemon=True)
+        with mock.patch.object(probe.threading, "Thread", side_effect=thread_factory):
+            thread.start()
+            first = socket.create_connection(server.address, timeout=1)
+            self.addCleanup(first.close)
+            self.assert_closed(first)
+        self.assertTrue(thread.is_alive(), "probe stopped after transient errors")
+        client = self.open_client(server)
+        self.hello(client, server)
+        server.request_stop()
+        thread.join(3)
+        self.assertFalse(thread.is_alive())
+
     def test_real_connect_no_game_handshake_and_resource_release(self):
         target = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         target.bind(("127.0.0.1", 0))

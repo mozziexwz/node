@@ -22,6 +22,16 @@ release_commit=$(git rev-parse --verify "refs/tags/$version^{commit}") || {
 }
 out="$root/.runtime/release"
 mkdir -p "$out"
+# The prebuilt images come from the image job; without both there is no
+# complete release, so stop before writing anything.
+for arch in amd64 arm64; do
+  [[ -s "$out/msboost-image-linux-${arch}.tar.gz" ]] || {
+    printf 'Missing prebuilt image msboost-image-linux-%s.tar.gz; no artifacts were written.\n' "$arch" >&2
+    exit 1
+  }
+done
+# A bundle of an earlier version left here would be published with this one.
+rm -f -- "$out"/msboost-deploy-*.tar.gz "$out/SHA256SUMS" "$out/SHA256SUMS.tmp"
 # Only reviewed, committed sources enter the bundle; no local .env, data or tools.
 git archive --format=tar HEAD | gzip -n > "$out/msboost-deploy-${version}.tar.gz"
 cp deploy/install-agent.sh "$out/install-agent.sh"
@@ -31,5 +41,8 @@ for arch in amd64 arm64; do
 done
 (
   cd "$out"
-  sha256sum "msboost-deploy-${version}.tar.gz" install-agent.sh msboost-agent-linux-amd64 msboost-agent-linux-arm64 msboost-restore-linux-amd64 msboost-restore-linux-arm64 msboost-image-linux-amd64.tar.gz msboost-image-linux-arm64.tar.gz > SHA256SUMS
+  # Written beside and then renamed: an interrupted run never leaves a
+  # partial checksum list that looks complete.
+  sha256sum "msboost-deploy-${version}.tar.gz" install-agent.sh msboost-agent-linux-amd64 msboost-agent-linux-arm64 msboost-restore-linux-amd64 msboost-restore-linux-arm64 msboost-image-linux-amd64.tar.gz msboost-image-linux-arm64.tar.gz > SHA256SUMS.tmp
+  mv -f -- SHA256SUMS.tmp SHA256SUMS
 )

@@ -92,7 +92,16 @@ git -C "$fixture" -c user.name=isolated-test -c user.email=isolated@example.inva
 if run_package v9.8.7; then fail 'release tag pointing away from HEAD accepted'; fi
 assert_no_output
 git -C "$fixture" tag v9.8.8
+# A missing prebuilt image stops the release before anything is written.
+mv -- "$fixture/.runtime/release/msboost-image-linux-arm64.tar.gz" "$TEST_WORK/held-image"
+if run_package v9.8.8; then fail 'release without the arm64 image accepted'; fi
+[[ ! -e $RELEASE_TEST_TRACE && ! -e $fixture/.runtime/release/msboost-deploy-v9.8.8.tar.gz && ! -e $fixture/.runtime/release/SHA256SUMS ]] || fail 'incomplete release wrote artifacts'
+mv -- "$TEST_WORK/held-image" "$fixture/.runtime/release/msboost-image-linux-arm64.tar.gz"
+# A bundle left from an earlier version is not published with this one.
+printf 'stale\n' > "$fixture/.runtime/release/msboost-deploy-v9.8.0.tar.gz"
 run_package v9.8.8 || fail 'clean reviewed tag with ignored build assets rejected'
+[[ ! -e $fixture/.runtime/release/msboost-deploy-v9.8.0.tar.gz && ! -e $fixture/.runtime/release/SHA256SUMS.tmp ]] || fail 'stale bundle or partial checksum list left in the release'
+
 [[ $(wc -l < "$RELEASE_TEST_TRACE") == 4 ]] || fail 'expected two architectures and two binaries'
 (cd "$fixture/.runtime/release" && sha256sum --check --strict SHA256SUMS > "$TEST_WORK/checksums") || fail 'generated artifact checksums mismatch'
 tar -tzf "$fixture/.runtime/release/msboost-deploy-v9.8.8.tar.gz" > "$TEST_WORK/members"
