@@ -128,3 +128,9 @@ python -B scripts/test-msboost-fullpath.py --run --config "$privateIpv6ClientJso
 验证结果：本地 44 项 Python 测试通过（含实际 BAT 兼容测试），Debian 12 隔离执行同一源码的 32 项协议测试通过，附件 Packaging 与 20 组 Latency 测试通过，`go test ./... -count=1`、`go vet ./...`、安装器 Bash 语法及 diff 空白检查通过。另在 Debian 12 以 nobody 身份执行五项严格隔离的清理测试及其子用例，通过真实文件、链接和属主检查验证非 root CI 兼容性；未操作生产服务或防火墙。Python 3.9/3.11/3.13 的 CI 矩阵已配置。
 
 最终客户端配置与详细环境记录仅保存在本地私有目录及各节点 root 私有目录中，不进入公开仓库。验收结束后两台均运行各自的直连 MSBOOST 节点。
+
+## v2.18.0 变化
+
+- 探针遇到瞬时 `accept` 错误（如 `EMFILE`、`ECONNABORTED`），或线程因任务上限无法启动时，会继续服务，不再退出。单元的 `TasksMax` 从 8 提高到 16。
+- 当前源码 SHA-256：`ce15a2fe8e9fce7ab793ab0eddb526829c68a5ca669834330b4c91058e24a19a`。
+- 兼容旧版：v2.17.0 及更早版本发布的探针源码（`981fd3f6b7434849ea6b2fb751527c119e4ada90abef48f594f70b56e9ba1683`）和其 `TasksMax=8` 单元仍被安装器（原地升级）和执行机清理视为本项目资源，已有游戏节点可以平滑升级或清理。

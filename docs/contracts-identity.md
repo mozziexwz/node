@@ -35,3 +35,10 @@ All timestamps are Unix milliseconds. JSON requests use `Content-Type: applicati
 `Config.TrustedProxyCIDRs` is a string slice of explicit CIDRs. Default is empty (ignore forwarding headers); a trusted peer can supply X-Forwarded-For, which is walked right to left until the first untrusted hop. SMTP failures are categorized in administrator audit and in the email log without preserving raw SMTP responses or credentials; failures before any SMTP traffic are `render_failure` or `credential_decrypt_failure`, never an SMTP authentication failure.
 
 Bootstrap admin is created only from configured `ADMIN_EMAIL` and `ADMIN_PASSWORD`, only when there is no admin. No demo account or fixed verification code exists. Other modules must call `safeUser` before returning a `User` because `PasswordHash` is included in SQL persistence serialization.
+
+## v2.18.0 补充
+
+- 管理员账号可以使用并验证非 QQ 的普通邮箱（初始 `ADMIN_EMAIL` 本来就允许）；会员仍只能使用纯数字 QQ 邮箱。
+- 已停用的第二位管理员可以删除；只有活跃管理员计入「最后一个管理员」保护。
+- 邀请码使用记录的 `user` 为注册邮箱，新记录另含 `userId`；旧记录没有 `userId`。
+- 管理员修改账号权益（到期、流量、速率、等级等）时，同时取消该账号仍有效的在线待付订单并释放其席位。

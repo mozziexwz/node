@@ -135,3 +135,7 @@ MSBOOST 本地版是在用户自己电脑上通过 SSH 部署节点和中转的 
 - `GET /api/admin/overview`：原有 `users,tasks,routes,orders,tickets,version,database` 之外，向后兼容地新增 `activeMembers`（当前有效且 `active` 的会员数）、`paidReviewOrders`、`refundPendingOrders`、`openPaymentConflicts`（任一项大于 0 时首页红色提示并可跳转 `#orders`）、`openTickets`、`unreadTickets`、`onlineAgents`/`totalAgents`、`onlineExecutors`/`totalExecutors`、`monthPaidOrders`/`monthPaidCents`（按原 `paidAt` 归入本月的 `paid` 订单，金额为分，退款单不计入），以及 `backupUsedPercent`/`backupStatus`（`normal`、`warning`、`exceeded`）/`backupEstimatedAt`/`backupEstimatedBytes`。容量需要整份状态编码，由每小时任务计算并缓存，复用备份容量页的判定（80 MiB 内容预算的 90% 为 `warning`，超过 100 MiB 硬上限为 `exceeded`）；尚未统计时不返回这几项。容量邮件分两档：首次进入 `warning` 发一次，估算达到 90 MiB 再发一次，回落到 68 MiB 以下才重置；邮件记录类型为 `capacity_alert`。
 - `GET /api/admin/audit?limit=&q=&source=`：合并 `audit`（`identity`）、`commerce_audit`（`commerce`）与 `content_audit`（`content`）三类记录，按时间从新到旧；每条另带 `source` 与 `actorEmail`（按操作者当前账号解析，原记录只存 ID）。`source` 为 `all`（默认）或上述三者之一，其他值 400；`q` 不区分大小写地匹配动作、操作者、对象和操作者邮箱；返回 `{events,total}`，`total` 为筛选后的总数。后台「平台管理 → 系统审计日志」展示该接口。
 - 结构化日志使用标准库 `log/slog`：写事务超过 200 ms 记录 `slow store transaction`；易支付回调记录校验失败、付款冲突与转人工的原因码；管理员审计动作记录动作、操作者与对象 ID，不记录原因、备注、金额以外的敏感值、密钥或签名。
+
+## v2.18.0 补充
+
+文章排序、置顶和发布/公开切换的响应除 `articles` 外还返回 `notice`（管理员可见的完整公告）。前端合并更新，不再因列表变更丢失公告编辑区。
