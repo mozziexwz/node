@@ -6,6 +6,7 @@ import (
 	"log"
 	"net"
 	"net/netip"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -14,6 +15,9 @@ import (
 const (
 	udpGuardSessions = 4096
 	udpGuardIdle     = 90 * time.Second
+	// A session the backend never answered is most likely a spoofed or
+	// stray source; it holds a slot only briefly.
+	udpGuardUnanswered = 15 * time.Second
 	// Mieru keeps its datagrams under the 1400-byte MTU of the configuration.
 	udpGuardDatagram = 8192
 )
@@ -37,14 +41,21 @@ type udpGuard struct {
 	done     chan struct{}
 	once     sync.Once
 	rejects  *rejectLog
+	// started anchors session times on the monotonic clock, so a wall-clock
+	// step (NTP) neither expires every session nor keeps them forever.
+	started time.Time
 }
 
 type udpSession struct {
-	conn *net.UDPConn
-	seen atomic.Int64 // UnixNano of the last datagram either way
+	conn    *net.UDPConn
+	seen    atomic.Int64 // nanoseconds since the guard started, last datagram either way
+	replied atomic.Bool  // the backend has answered at least once
 }
 
-func reserveUDPBackend(publicPort int) (*net.UDPConn, error) {
+func (g *udpGuard) elapsed() int64 { return int64(time.Since(g.started)) }
+
+// reserveUDPBackend is reserveGuardBackend for UDP, avoiding the same ports.
+func reserveUDPBackend(publicPort int, others ...int) (*net.UDPConn, error) {
 	if publicPort < 1 || publicPort > 65535 {
 		return nil, errors.New("invalid relay port")
 	}
@@ -53,7 +64,8 @@ func reserveUDPBackend(publicPort int) (*net.UDPConn, error) {
 		if err != nil {
 			return nil, err
 		}
-		if conn.LocalAddr().(*net.UDPAddr).Port != publicPort {
+		port := conn.LocalAddr().(*net.UDPAddr).Port
+		if port != publicPort && !slices.Contains(others, port) {
 			return conn, nil
 		}
 		_ = conn.Close()
@@ -70,7 +82,7 @@ func newUDPGuard(rule Rule, backend string) (*udpGuard, error) {
 	if err != nil || addr.IP == nil || !addr.IP.IsLoopback() {
 		return nil, errors.New("invalid private relay UDP port")
 	}
-	return &udpGuard{port: rule.ListenPort, backend: addr, allowed: allowed, sessions: map[netip.AddrPort]*udpSession{}, closed: make(chan struct{}), done: make(chan struct{}), rejects: newRejectLog(rule.ID, "UDP")}, nil
+	return &udpGuard{port: rule.ListenPort, backend: addr, allowed: allowed, sessions: map[netip.AddrPort]*udpSession{}, closed: make(chan struct{}), done: make(chan struct{}), rejects: newRejectLog(rule.ID, "UDP"), started: time.Now()}, nil
 }
 
 func (g *udpGuard) close() {
@@ -136,7 +148,7 @@ func (g *udpGuard) serve(ctx context.Context) {
 				continue
 			}
 			if session := g.session(conn, client, &workers); session != nil {
-				session.seen.Store(time.Now().UnixNano())
+				session.seen.Store(g.elapsed())
 				_, _ = session.conn.Write(buffer[:n])
 			}
 		}
@@ -184,14 +196,20 @@ func (g *udpGuard) session(public *net.UDPConn, client netip.AddrPort, workers *
 	default:
 	}
 	if len(g.sessions) >= udpGuardSessions {
-		return nil
+		// A full table never refuses a new client: expired sessions go
+		// first, then the oldest unanswered one, then the least recent.
+		// Refusing let some 45 spoofed packets a second hold every slot.
+		g.sweepLocked(g.elapsed())
+		if len(g.sessions) >= udpGuardSessions {
+			g.evictLocked()
+		}
 	}
 	conn, err := net.DialUDP("udp4", nil, g.backend)
 	if err != nil {
 		return nil
 	}
 	session := &udpSession{conn: conn}
-	session.seen.Store(time.Now().UnixNano())
+	session.seen.Store(g.elapsed())
 	g.sessions[client] = session
 	workers.Add(1)
 	go func() {
@@ -205,7 +223,8 @@ func (g *udpGuard) session(public *net.UDPConn, client netip.AddrPort, workers *
 			if err != nil {
 				return
 			}
-			session.seen.Store(time.Now().UnixNano())
+			session.seen.Store(g.elapsed())
+			session.replied.Store(true)
 			_, _ = public.WriteToUDPAddrPort(buffer[:n], client)
 		}
 	}()
@@ -234,15 +253,41 @@ func (g *udpGuard) expire() {
 	}
 }
 
-// sweep closes the sessions idle since before now-udpGuardIdle; their reply
-// goroutines then end.
+// sweep closes the sessions idle for longer than their limit; their reply
+// goroutines then end. now is compared on the monotonic clock.
 func (g *udpGuard) sweep(now time.Time) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	g.sweepLocked(int64(now.Sub(g.started)))
+}
+
+func (g *udpGuard) sweepLocked(now int64) {
 	for client, session := range g.sessions {
-		if now.UnixNano()-session.seen.Load() > int64(udpGuardIdle) {
+		limit := udpGuardIdle
+		if !session.replied.Load() {
+			limit = udpGuardUnanswered
+		}
+		if now-session.seen.Load() > int64(limit) {
 			_ = session.conn.Close()
 			delete(g.sessions, client)
 		}
+	}
+}
+
+// evictLocked closes one session to make room: the oldest one the backend
+// never answered, otherwise the least recently used.
+func (g *udpGuard) evictLocked() {
+	var victim netip.AddrPort
+	var oldest int64
+	found, unanswered := false, false
+	for client, session := range g.sessions {
+		seen, quiet := session.seen.Load(), !session.replied.Load()
+		if !found || quiet && !unanswered || quiet == unanswered && seen < oldest {
+			victim, oldest, found, unanswered = client, seen, true, quiet
+		}
+	}
+	if found {
+		_ = g.sessions[victim].conn.Close()
+		delete(g.sessions, victim)
 	}
 }

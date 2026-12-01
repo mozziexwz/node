@@ -294,6 +294,15 @@ func (s *runtimeState) observer(w http.ResponseWriter, r *http.Request) {
 			if !fresh {
 				continue
 			}
+			// Statistics come only from a running service. If GOST's single
+			// "running" event was missed, the TCP service's statistics prove
+			// it is listening, so the rule does not stay pending for good.
+			if !udp && !p.stopping && !p.serviceReady && p.ack.State == "pending" {
+				p.serviceReady = true
+				p.ack.State = "ready"
+				p.ack.Message = "GOST listener bound; public reachability not independently verified"
+				s.refreshFirewallLocked(p)
+			}
 			if s.cfg.OfflinePolicy == KeepLast {
 				s.recordV2TrafficLocked(p, input, output, connections, time.Now().UnixMilli())
 				if input >= p.traffic.InputBytes && output >= p.traffic.OutputBytes && connections >= 0 {
@@ -397,12 +406,32 @@ func (p *preparedProcess) cleanup() {
 	_ = os.Remove(p.path)
 }
 
+// publicPortsLocked lists the public ports of every other rule this node
+// runs or is configured to run.
+func (s *runtimeState) publicPortsLocked(except string) []int {
+	var ports []int
+	for id, p := range s.processes {
+		if id != except && p != nil {
+			ports = append(ports, p.rule.ListenPort)
+		}
+	}
+	if s.v2 != nil {
+		for id, record := range s.v2.disk.Records {
+			if id != except && record.Command.Rule != nil {
+				ports = append(ports, record.Command.Rule.ListenPort)
+			}
+		}
+	}
+	return ports
+}
+
 func (s *runtimeState) prepareProcess(rule Rule) (*preparedProcess, error) {
 	epoch := randomID()
 	if _, err := parseGuardSources(rule.AllowedSources); err != nil {
 		return nil, err
 	}
-	backend, err := reserveGuardBackend(rule.ListenPort)
+	others := s.publicPortsLocked(rule.ID)
+	backend, err := reserveGuardBackend(rule.ListenPort, others...)
 	if err != nil {
 		return nil, err
 	}
@@ -412,7 +441,7 @@ func (s *runtimeState) prepareProcess(rule Rule) (*preparedProcess, error) {
 	if rule.UDP {
 		// A UDP port GOST cannot bind would end the whole process, TCP included,
 		// so it is reserved here like the TCP one.
-		if prepared.udpBackend, err = reserveUDPBackend(rule.ListenPort); err != nil {
+		if prepared.udpBackend, err = reserveUDPBackend(rule.ListenPort, others...); err != nil {
 			prepared.releaseBackends()
 			return nil, err
 		}

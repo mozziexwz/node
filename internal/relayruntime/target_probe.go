@@ -80,9 +80,18 @@ func (s *runtimeState) acceptTargetProbeResponse(ctx context.Context, sent []Tar
 	}
 	now := time.Now().UnixMilli()
 	for _, request := range response.TargetProbes {
-		if !validV2ID(request.ID) || !validV2ID(request.RuleID) || request.ExpiresAt <= now || request.ExpiresAt > now+int64(30*time.Second/time.Millisecond) {
+		if !validV2ID(request.ID) || !validV2ID(request.RuleID) {
 			continue
 		}
+		// The request arrives in the answer to this node's own sync, so it
+		// is fresh; replays are caught by ID. Its expiry is the controller's
+		// clock: a skewed node clock refused every probe. Use the remaining
+		// time when plausible and a short local deadline otherwise.
+		ttl := request.ExpiresAt - now
+		if ttl <= 0 || ttl > int64(30*time.Second/time.Millisecond) {
+			ttl = int64(15 * time.Second / time.Millisecond)
+		}
+		request.ExpiresAt = now + ttl
 		if _, done := s.v2.targetProbeResults[request.ID]; done || s.v2.targetProbeRunning[request.ID] || len(s.v2.targetProbeRunning) >= MaxTargetProbes {
 			continue
 		}
@@ -104,7 +113,8 @@ func (s *runtimeState) runTargetProbe(parent context.Context, request TargetProb
 	defer cancel()
 	start := time.Now()
 	conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", request.Target)
-	latency := time.Since(start).Milliseconds()
+	// Never more than the dial timeout, whatever the scheduler did.
+	latency := min(time.Since(start).Milliseconds(), 3000)
 	status := "success"
 	if err != nil {
 		status = "failed"

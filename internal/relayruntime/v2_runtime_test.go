@@ -541,6 +541,56 @@ func TestV2UnexpectedExitRetriesSameCommandWithoutRestartingOthers(t *testing.T)
 	v2Echo(t, other, 2)
 }
 
+// A GOST that keeps exiting before it is ready is not restarted every second:
+// the first exit restarts at once, a repeated one shows failed and backs off.
+func TestV2RepeatedCrashBacksOffAndShowsFailed(t *testing.T) {
+	s, ctx, target := v2TestFixture(t)
+	command := v2TestCommand(t, "test-v2-crash-loop", target)
+	request, response := v2TestResponse(s, []V2Command{command})
+	if err := s.applyV2Response(ctx, request, response); err != nil {
+		t.Fatal(err)
+	}
+	kill := func() {
+		t.Helper()
+		s.mu.Lock()
+		p := s.processes[command.RuleID]
+		s.mu.Unlock()
+		if p == nil {
+			t.Fatal("no process to stop")
+		}
+		_ = p.cmd.Process.Kill()
+		select {
+		case <-p.done:
+		case <-time.After(3 * time.Second):
+			t.Fatal("killed helper did not exit")
+		}
+	}
+	reconcile := func() (string, time.Time) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if err := s.reconcileV2Locked(ctx); err != nil {
+			t.Fatal(err)
+		}
+		return s.v2.disk.Records[command.RuleID].State, s.v2.retryAt[command.RuleID]
+	}
+	kill()
+	if state, _ := reconcile(); state == "failed" {
+		t.Fatal("first exit was not restarted at once")
+	}
+	kill()
+	state, retry := reconcile()
+	if state != "failed" || !retry.After(time.Now().Add(time.Second)) {
+		t.Fatalf("repeated exit: state %s, retry in %v", state, time.Until(retry))
+	}
+	if state, _ = reconcile(); state != "failed" {
+		t.Fatal("restarted during the back-off")
+	}
+	disk, err := loadV2State(s.cfg, s.v2.disk.AgentID)
+	if err != nil || disk.Records[command.RuleID].State != "failed" {
+		t.Fatalf("failed state not durable: %v", err)
+	}
+}
+
 func TestV2CacheColdStartRebuildsRunningRulesAndRetainsTombstones(t *testing.T) {
 	s, ctx, target := v2TestFixture(t)
 	command := v2TestCommand(t, "test-v2-cold-running", target)

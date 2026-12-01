@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"slices"
 	"sync"
 	"time"
 )
@@ -36,7 +37,10 @@ func acceptBackoff(delay time.Duration) time.Duration {
 	return min(2*delay, time.Second)
 }
 
-func reserveGuardBackend(publicPort int) (net.Listener, error) {
+// reserveGuardBackend takes a private loopback port for GOST. It avoids the
+// rule's own public port and every other rule's (others): holding one of them
+// on loopback would stop that rule's public listener from binding.
+func reserveGuardBackend(publicPort int, others ...int) (net.Listener, error) {
 	if publicPort < 1 || publicPort > 65535 {
 		return nil, errors.New("invalid relay port")
 	}
@@ -45,7 +49,8 @@ func reserveGuardBackend(publicPort int) (net.Listener, error) {
 		if err != nil {
 			return nil, err
 		}
-		if listener.Addr().(*net.TCPAddr).Port != publicPort {
+		port := listener.Addr().(*net.TCPAddr).Port
+		if port != publicPort && !slices.Contains(others, port) {
 			return listener, nil
 		}
 		_ = listener.Close()

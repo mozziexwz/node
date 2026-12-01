@@ -55,6 +55,12 @@ func (l rootRecoveryListener) Accept() (net.Conn, error) {
 }
 
 func recoverySocketInfo(path string, owner uint32) (os.FileInfo, error) {
+	return recoverySocketInfoModes(path, owner, 0600)
+}
+
+// recoverySocketInfoModes is recoverySocketInfo accepting any of the given
+// permission modes.
+func recoverySocketInfoModes(path string, owner uint32, modes ...uint32) (os.FileInfo, error) {
 	info, err := os.Lstat(path)
 	if err != nil {
 		return nil, err
@@ -63,7 +69,11 @@ func recoverySocketInfo(path string, owner uint32) (os.FileInfo, error) {
 	if err := unix.Lstat(path, &metadata); err != nil {
 		return nil, err
 	}
-	if metadata.Mode&unix.S_IFMT != unix.S_IFSOCK || metadata.Mode&07777 != 0600 || metadata.Uid != owner || metadata.Nlink != 1 || info.Mode()&os.ModeSymlink != 0 {
+	modeOK := false
+	for _, mode := range modes {
+		modeOK = modeOK || metadata.Mode&07777 == mode
+	}
+	if metadata.Mode&unix.S_IFMT != unix.S_IFSOCK || !modeOK || metadata.Uid != owner || metadata.Nlink != 1 || info.Mode()&os.ModeSymlink != 0 {
 		return nil, errors.New("local recovery endpoint must be an owned mode-0600 Unix socket")
 	}
 	return info, nil
@@ -74,7 +84,9 @@ func serveV2Recovery(ctx context.Context, s *runtimeState) (func(), error) {
 		return nil, err
 	}
 	path := filepath.Join(s.cfg.StateDir, v2RecoverySocketName)
-	if previous, err := recoverySocketInfo(path, uint32(os.Geteuid())); err == nil {
+	// A process that died between creating the socket and restricting it
+	// left mode 0700 (umask 077); that dead socket may be removed as well.
+	if previous, err := recoverySocketInfoModes(path, uint32(os.Geteuid()), 0600, 0700); err == nil {
 		conn, dialErr := net.DialTimeout("unix", path, 200*time.Millisecond)
 		if dialErr == nil {
 			_ = conn.Close()
@@ -97,7 +109,8 @@ func serveV2Recovery(ctx context.Context, s *runtimeState) (func(), error) {
 	if err != nil {
 		return nil, err
 	}
-	listener.SetUnlinkOnClose(false)
+	// Until the socket is restricted and checked, closing it also removes
+	// it, so a failed setup leaves no socket behind.
 	if err := os.Chmod(path, 0600); err != nil {
 		_ = listener.Close()
 		return nil, err
@@ -107,6 +120,7 @@ func serveV2Recovery(ctx context.Context, s *runtimeState) (func(), error) {
 		_ = listener.Close()
 		return nil, err
 	}
+	listener.SetUnlinkOnClose(false)
 	mux := http.NewServeMux()
 	mux.HandleFunc("/snapshot", func(w http.ResponseWriter, r *http.Request) {
 		var empty struct{}

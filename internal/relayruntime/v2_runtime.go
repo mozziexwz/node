@@ -21,10 +21,12 @@ type v2Prepared struct {
 	process   *preparedProcess
 }
 type v2RuntimeState struct {
-	disk                 v2DiskState
-	path                 string
-	prepared             map[string]v2Prepared
-	retryAt              map[string]time.Time
+	disk     v2DiskState
+	path     string
+	prepared map[string]v2Prepared
+	retryAt  map[string]time.Time
+	// failures counts unexpected GOST exits per rule since it was last ready.
+	failures             map[string]int
 	controlStatus        string
 	sequence             int64
 	cacheOnly            bool
@@ -187,10 +189,13 @@ func (s *runtimeState) applyV2Response(ctx context.Context, request V2SyncReques
 			// expired or removed rules on this node could never be stopped.
 			continue
 		}
+		if !exists && len(next.Records) >= maxV2Records {
+			// A full catalogue holds back only this new rule; pause and
+			// revoke for rules already here must still apply.
+			log.Printf("relay v2 retained rule catalogue is full; new rule held back, manual review required")
+			continue
+		}
 		next.Records[command.RuleID] = v2Record{Command: command, State: "persisted", LastApplied: previous.LastApplied}
-	}
-	if len(next.Records) > maxV2Records {
-		return errors.New("v2 retained rule catalogue is full; manual review required")
 	}
 	next.ControlEpoch, next.Revision = response.ControlEpoch, response.Revision
 	if next.RecoveryRequired && next.Recovery != nil && next.Recovery.PlanSequence > 0 && !next.Recovery.HasHolds && response.Status == "ready" && len(response.Commands) == 0 {
@@ -223,6 +228,14 @@ func (s *runtimeState) reconcileV2Locked(ctx context.Context) error {
 		return s.reconcileFrozenV2Locked(ctx)
 	}
 	var firstErr error
+	if s.v2.failures == nil {
+		s.v2.failures = map[string]int{}
+	}
+	// All results of one pass are written once: a write (and fsync) per
+	// record held the lock long enough for GOST's one-time "running" event
+	// to be lost.
+	var next v2DiskState
+	changed := false
 	for id, record := range s.v2.disk.Records {
 		command := record.Command
 		p := s.processes[id]
@@ -241,8 +254,20 @@ func (s *runtimeState) reconcileV2Locked(ctx context.Context) error {
 			}
 		} else {
 			if p != nil && processDone(p) {
+				unexpected := !p.stopping
 				delete(s.processes, id)
 				p = nil
+				if unexpected {
+					// The first crash restarts at once; repeated ones back
+					// off from 5s to 60s and the rule shows failed meanwhile,
+					// instead of a restart every second hiding the fault.
+					s.v2.failures[id]++
+					if n := s.v2.failures[id]; n > 1 {
+						s.v2.retryAt[id] = time.Now().Add(min(60*time.Second, 5*time.Second<<min(n-2, 4)))
+						state = "failed"
+						goto persistResult
+					}
+				}
 			}
 			if p != nil {
 				hash, err := RuntimeHash(p.rule)
@@ -257,6 +282,7 @@ func (s *runtimeState) reconcileV2Locked(ctx context.Context) error {
 					p.ack.Version = command.Rule.Version
 					if p.ack.State == "ready" {
 						state = "ready"
+						delete(s.v2.failures, id)
 						copy := command
 						record.LastApplied = &copy
 					} else {
@@ -310,18 +336,23 @@ func (s *runtimeState) reconcileV2Locked(ctx context.Context) error {
 	persistResult:
 		if record.State != state || state == "ready" && (s.v2.disk.Records[id].LastApplied == nil || !sameV2Command(*s.v2.disk.Records[id].LastApplied, command)) {
 			record.State = state
-			next := s.v2.disk
-			next.Records = make(map[string]v2Record, len(s.v2.disk.Records))
-			for key, value := range s.v2.disk.Records {
-				next.Records[key] = value
+			if !changed {
+				next = s.v2.disk
+				next.Records = make(map[string]v2Record, len(s.v2.disk.Records))
+				for key, value := range s.v2.disk.Records {
+					next.Records[key] = value
+				}
+				changed = true
 			}
 			next.Records[id] = record
-			if err := writeV2PrivateJSON(s.v2.path, next); err != nil {
-				if firstErr == nil {
-					firstErr = errors.New("v2 result persistence unavailable")
-				}
-				continue
+		}
+	}
+	if changed {
+		if err := writeV2PrivateJSON(s.v2.path, next); err != nil {
+			if firstErr == nil {
+				firstErr = errors.New("v2 result persistence unavailable")
 			}
+		} else {
 			s.v2.disk = next
 		}
 	}
