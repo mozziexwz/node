@@ -1377,16 +1377,23 @@ const featureNames: Record<string, string> = {
 export function Settings({ onRefresh }: { onRefresh: () => void }) {
   const { data, error, loading, reload } = useData("/api/admin/settings");
   const [tab, setTab] = useState(() => {
-      // A link such as the launcher page's "去系统设置填写" picks the tab once.
+      // A link such as the launcher page's "去系统设置填写" picks the tab
+      // once. It is cleared in an effect: StrictMode calls this twice, and
+      // clearing here made the second call lose the requested tab.
       try {
-        const requested = sessionStorage.getItem(settingsTabKey);
-        sessionStorage.removeItem(settingsTabKey);
-        return requested || "features";
+        return sessionStorage.getItem(settingsTabKey) || "features";
       } catch {
         return "features";
       }
     }),
     [values, setValues] = useState<RecordData>({});
+  useEffect(() => {
+    try {
+      sessionStorage.removeItem(settingsTabKey);
+    } catch {
+      // Storage unavailable: nothing was stored.
+    }
+  }, []);
   const [loadedSettings, setLoadedSettings] = useState<RecordData | null>(null);
   // Reload deliberately removes the editable form. Keep the completed write's
   // feedback here so it survives both that read and a failed refresh.
@@ -1930,7 +1937,7 @@ export function AdminRules() {
               )}
             </span>,
             <VerifyBadge verify={r.verify} />,
-            (r.trafficBytes / 1e9).toFixed(2) + " GB",
+            (Number(r.trafficBytes || 0) / 1e9).toFixed(2) + " GB",
             <div className="actions">
               <Button onClick={() => setSelectedID(r.id)}>详情</Button>
               {actions(r)}

@@ -288,8 +288,13 @@ export function Modal({
   const ref = useRef<HTMLDialogElement>(null);
   useEffect(() => {
     const previous = document.activeElement as HTMLElement;
-    ref.current?.showModal();
-    return () => previous?.focus();
+    const dialog = ref.current;
+    // StrictMode runs this twice; showModal() on an open dialog throws.
+    if (dialog && !dialog.open) dialog.showModal();
+    return () => {
+      if (dialog?.open) dialog.close();
+      previous?.focus();
+    };
   }, []);
   return (
     <dialog

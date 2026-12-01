@@ -154,12 +154,21 @@ export function RuleVerify({
   onDone: () => void;
 }) {
   const verify = rule.verify;
+  // "asked" holds the result time seen when the check was requested. Any
+  // newer result ends the wait. The server's clock is never compared with
+  // this browser's, which may be ahead and made the wait endless. If no
+  // result arrives within three minutes the button is offered again.
   const [busy, setBusy] = useState(false),
-    [asked, setAsked] = useState(0),
+    [asked, setAsked] = useState<{ seen: number } | null>(null),
     [error, setError] = useState("");
   useEffect(() => {
-    if (asked && verify?.checkedAt > asked) setAsked(0);
+    if (asked && Number(verify?.checkedAt || 0) !== asked.seen) setAsked(null);
   }, [verify?.checkedAt, asked]);
+  useEffect(() => {
+    if (!asked) return;
+    const timer = setTimeout(() => setAsked(null), 3 * 60 * 1000);
+    return () => clearTimeout(timer);
+  }, [asked]);
   if (!verify || rule.state === "revoking") return null;
   const enforce = rule.verifyMode === "enforce";
   const failed = ["tunnel_failed", "not_msboost"].includes(verify.code);
@@ -224,7 +233,7 @@ export function RuleVerify({
             setError("");
             try {
               await post(`/api/user/routes/${routeId}/verify`, {});
-              setAsked(Date.now());
+              setAsked({ seen: Number(verify?.checkedAt || 0) });
               onDone();
             } catch (e) {
               setError((e as Error).message);

@@ -112,10 +112,9 @@ export function Articles({ admin = false }: { admin?: boolean }) {
     ),
     [active, setActive] = useState(() => {
       // Opened from a link to one article, such as the guide's latest list.
+      // Cleared in an effect below: StrictMode calls this twice.
       try {
-        const id = sessionStorage.getItem(openArticleKey) || "";
-        sessionStorage.removeItem(openArticleKey);
-        return id;
+        return sessionStorage.getItem(openArticleKey) || "";
       } catch {
         return "";
       }
@@ -132,6 +131,13 @@ export function Articles({ admin = false }: { admin?: boolean }) {
     [previewPanel, setPreviewPanel] = useState<HTMLDivElement | null>(null);
   const editSession = useRef(0),
     editMutation = useRef(false);
+  useEffect(() => {
+    try {
+      sessionStorage.removeItem(openArticleKey);
+    } catch {
+      // Storage unavailable: nothing was stored.
+    }
+  }, []);
   useEffect(() => {
     if (!expanded) return;
     const escape = (event: KeyboardEvent) => {

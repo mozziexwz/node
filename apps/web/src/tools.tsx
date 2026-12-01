@@ -516,11 +516,19 @@ export function SSHFields({
 }
 export function ConfigUpload({
   onLoad,
+  loaded,
 }: {
   onLoad: (d: RecordData | null) => void;
+  // Whether the parent still holds the loaded configuration.
+  loaded?: boolean;
 }) {
   const [error, setError] = useState(""),
     [name, setName] = useState("");
+  // A submit clears the parent's configuration; the field then forgets the
+  // file name too, instead of showing a file that is no longer used.
+  useEffect(() => {
+    if (loaded === false) setName("");
+  }, [loaded]);
   return (
     <div className="upload-zone">
       <Upload size={24} className="orange" />
@@ -532,6 +540,8 @@ export function ConfigUpload({
         onChange={async (e) => {
           onLoad(null);
           const f = e.target.files?.[0];
+          // Choosing the same file again after a submit must load it again.
+          e.target.value = "";
           setError("");
           setName("");
           if (!f) return;
@@ -1176,7 +1186,7 @@ export function ToolForm({
               <div className="step-label">
                 <b>1</b>上传节点配置
               </div>
-              <ConfigUpload onLoad={setConfig} />
+              <ConfigUpload onLoad={setConfig} loaded={!!config} />
               <div className="step-label">
                 <b>2</b>填写中转服务器
               </div>
@@ -1979,7 +1989,7 @@ export function TasksPage({
       )}
       {restoring && (
         <Modal title="导入本机配置" onClose={() => setRestoring(null)}>
-          <ConfigUpload onLoad={setRestoreConfig} />
+          <ConfigUpload onLoad={setRestoreConfig} loaded={!!restoreConfig} />
           <Notice>
             只恢复当前浏览器中的副本，不会修改服务器。文件入口必须与原任务一致。
           </Notice>

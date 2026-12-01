@@ -35,7 +35,31 @@ export async function api<T = RecordData>(
   if (result?.csrfToken) csrf = result.csrfToken;
   return result as T;
 }
+// Idempotency keys of requests whose outcome is not known yet. A retry of the
+// same request reuses its key so the server applies it at most once. A key
+// is forgotten once the server answered definitively, after five minutes, or
+// (oldest first) when 100 are held, so failures can never lock the site.
 const attempts = new Map<string, { id: string; at: number }>();
+const attemptTTL = 5 * 60 * 1000;
+const attemptLimit = 100;
+// Statuses that mean the request was rejected before anything was applied;
+// a retry may safely use a new key. 409 (same key in use or conflicting),
+// 429, 5xx and network errors keep the key so a retry stays idempotent.
+const definitiveRejections = new Set([400, 401, 403, 404, 405, 410, 413, 422]);
+export function forgetsIdempotencyKey(error: unknown): boolean {
+  return error instanceof APIError && definitiveRejections.has(error.status);
+}
+function pruneAttempts(now: number) {
+  for (const [key, value] of attempts)
+    if (now - value.at > attemptTTL) attempts.delete(key);
+  while (attempts.size >= attemptLimit) {
+    let oldest = "";
+    let oldestAt = Infinity;
+    for (const [key, value] of attempts)
+      if (value.at < oldestAt) [oldest, oldestAt] = [key, value.at];
+    attempts.delete(oldest);
+  }
+}
 export async function post<T = RecordData>(
   path: string,
   data: unknown,
@@ -55,20 +79,27 @@ export async function post<T = RecordData>(
     fingerprint = Array.from(new Uint8Array(digest), (b) =>
       b.toString(16).padStart(2, "0"),
     ).join("");
-    const previous = attempts.get(fingerprint);
+    const now = Date.now();
+    const held = attempts.get(fingerprint);
+    const previous = held && now - held.at <= attemptTTL ? held : undefined;
     const id =
       previous?.id || String(object.requestId || h.get("Idempotency-Key"));
-    if (!previous && attempts.size >= 100)
-      throw new Error("待核对的请求过多，请先查看任务或兑换记录。");
-    attempts.set(fingerprint, { id, at: Date.now() });
+    if (!previous) pruneAttempts(now);
+    attempts.set(fingerprint, { id, at: previous?.at ?? now });
     if (object.requestId) body = { ...object, requestId: id };
     if (h.has("Idempotency-Key")) h.set("Idempotency-Key", id);
   }
-  const result = await api<T>(path, {
-    method,
-    body: JSON.stringify(body),
-    headers: h,
-  });
+  let result: T;
+  try {
+    result = await api<T>(path, {
+      method,
+      body: JSON.stringify(body),
+      headers: h,
+    });
+  } catch (error) {
+    if (fingerprint && forgetsIdempotencyKey(error)) attempts.delete(fingerprint);
+    throw error;
+  }
   if (fingerprint) attempts.delete(fingerprint);
   return result;
 }

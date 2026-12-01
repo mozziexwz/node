@@ -462,7 +462,10 @@ function UseCodeForm({
       setFront(withoutSecrets(front));
       setConfig(null);
       reload();
-      void query(code);
+      // Refresh the remaining uses only while some are left: after the last
+      // one the lookup just fails and still counts as an attempt.
+      if (Number(preview?.remaining) > 1) void query(code);
+      else setPreview((p) => (p ? { ...p, remaining: 0, usable: false } : p));
     } catch (e) {
       setError((e as Error).message);
     } finally {
@@ -564,7 +567,7 @@ function UseCodeForm({
         <div className="step-label">
           <b>2</b>上传节点配置
         </div>
-        <ConfigUpload onLoad={setConfig} />
+        <ConfigUpload onLoad={setConfig} loaded={!!config} />
         <Field
           label="配置备注"
           placeholder="例如：首尔中转（将用于配置名称和文件名）"
@@ -1397,7 +1400,10 @@ function CodeDetail({
             <div className="kv">
               <span>服务器指纹</span>
               <strong className="mono">
-                {code.fingerprint.slice(0, 11)}…{code.fingerprint.slice(-4)}
+                {/* Older codes may lack a stored fingerprint. */}
+                {code.fingerprint
+                  ? `${String(code.fingerprint).slice(0, 11)}…${String(code.fingerprint).slice(-4)}`
+                  : "—"}
               </strong>
             </div>
             <div className="kv">
@@ -1780,7 +1786,6 @@ function ServerManager({
       : held[0]?.id || "",
   );
   const [ssh, setSSH] = useState<SSH>(newSSH),
-    [prepared, setPrepared] = useState<{ ssh: SSH; at: number } | null>(null),
     [connection, setConnection] = useState<RecordData | null>(null),
     [rows, setRows] = useState<RecordData[]>([]),
     [showConnect, setShowConnect] = useState(true),
@@ -1797,12 +1802,32 @@ function ServerManager({
     [message, setMessage] = useState(""),
     [error, setError] = useState("");
   // Typed SSH stays only in this page's memory. A fingerprint check is valid
-  // for 30 minutes, so it is reused instead of repeated for every action.
+  // for 30 minutes, so it is reused instead of repeated for every action. A
+  // ref, not state: connect() clears it and reads it in the same call, and a
+  // stale state value would have reused the previous server's SSH.
+  const prepared = useRef<{ ssh: SSH; at: number } | null>(null);
+  const setPrepared = (value: { ssh: SSH; at: number } | null) => {
+    prepared.current = value;
+  };
+  // Codes load after the first render: once they do, select a held code
+  // and the stored source, unless the user already chose.
+  const sourceChosen = useRef(false);
+  const heldIds = held.map((code) => code.id).join(",");
+  useEffect(() => {
+    if (!held.length) return;
+    if (!held.some((code) => code.id === codeId))
+      setCodeId(
+        held.some((code) => code.id === initialCodeId)
+          ? initialCodeId
+          : held[0].id,
+      );
+    if (!sourceChosen.current && storedAllowed) setSource("stored");
+  }, [heldIds, storedAllowed]);
   async function target(next = connection): Promise<RecordData> {
     const useStored = next ? next.source === "stored" : source === "stored";
     if (useStored) return { codeId: next ? next.codeId : codeId };
-    if (prepared && Date.now() - prepared.at < 25 * 60000)
-      return { ssh: prepared.ssh };
+    const reuse = prepared.current;
+    if (reuse && Date.now() - reuse.at < 25 * 60000) return { ssh: reuse.ssh };
     const value = await prepareSSH(next?.ssh || ssh, setSSH);
     setPrepared({ ssh: value, at: Date.now() });
     return { ssh: value };
@@ -1910,7 +1935,10 @@ function ServerManager({
               aria-selected={source === "stored"}
               className={source === "stored" ? "active" : ""}
               disabled={!storedAllowed}
-              onClick={() => setSource("stored")}
+              onClick={() => {
+                sourceChosen.current = true;
+                setSource("stored");
+              }}
             >
               <KeyRound size={14} />
               使用中转码暂存的 SSH
@@ -1920,7 +1948,10 @@ function ServerManager({
               role="tab"
               aria-selected={source === "input"}
               className={source === "input" ? "active" : ""}
-              onClick={() => setSource("input")}
+              onClick={() => {
+                sourceChosen.current = true;
+                setSource("input");
+              }}
             >
               <Server size={14} />
               输入 SSH

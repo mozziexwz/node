@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api, post, array, requestID, download, RecordData } from "./api";
 import {
   Header,
@@ -19,7 +19,14 @@ import {
   date,
   gb,
 } from "./ui";
-import { ConfigUpload, SSHFields, SSH, prepareSSH, TaskDetail } from "./tools";
+import {
+  ConfigUpload,
+  SSHFields,
+  SSH,
+  prepareSSH,
+  TaskDetail,
+  withoutSecrets,
+} from "./tools";
 import { PaymentReturn, orderStateLabel } from "./payment-return";
 import {
   PaymentConflicts,
@@ -589,7 +596,39 @@ export function Routes({ user }: { user: RecordData }) {
     [useFront, setUseFront] = useState(false),
     [message, setMessage] = useState(""),
     [diagnosis, setDiagnosis] = useState<RecordData | null>(null),
-    [diagnosing, setDiagnosing] = useState(false);
+    [diagnosing, setDiagnosing] = useState(false),
+    [diagnosisError, setDiagnosisError] = useState("");
+  // Each diagnosis request takes a number; closing the dialog or starting
+  // another one makes an older answer stale, so a late reply never reopens
+  // a closed dialog or replaces a newer result.
+  const diagnosisSeq = useRef(0);
+  async function diagnose(route: RecordData, exit?: number) {
+    const seq = ++diagnosisSeq.current;
+    setDiagnosing(true);
+    setDiagnosisError("");
+    if (exit === undefined) setMessage("");
+    try {
+      const result = await post(
+        `/api/user/routes/${route.id}/diagnose` +
+          (exit === undefined ? "" : `?exit=${exit}`),
+        {},
+      );
+      if (seq === diagnosisSeq.current) setDiagnosis({ route, result });
+    } catch (e) {
+      if (seq !== diagnosisSeq.current) return;
+      // Inside the dialog the page message is hidden behind it.
+      if (exit === undefined) setMessage((e as Error).message);
+      else setDiagnosisError((e as Error).message);
+    } finally {
+      if (seq === diagnosisSeq.current) setDiagnosing(false);
+    }
+  }
+  function closeDiagnosis() {
+    diagnosisSeq.current++;
+    setDiagnosing(false);
+    setDiagnosisError("");
+    setDiagnosis(null);
+  }
   const rules = array(rulesData, "rules");
   const userRate =
     rulesData?.userRateMbps ?? data?.userRateMbps ?? user.rateMbps;
@@ -750,21 +789,9 @@ export function Routes({ user }: { user: RecordData }) {
                     </Button>
                     <Button
                       disabled={diagnosing || relayNeedsRecovery(rule)}
-                      onClick={async () => {
+                      onClick={() => {
                         if (diagnosing || relayNeedsRecovery(rule)) return;
-                        setDiagnosing(true);
-                        setMessage("");
-                        try {
-                          const result = await post(
-                            `/api/user/routes/${route.id}/diagnose`,
-                            {},
-                          );
-                          setDiagnosis({ route, result });
-                        } catch (e) {
-                          setMessage((e as Error).message);
-                        } finally {
-                          setDiagnosing(false);
-                        }
+                        void diagnose(route);
                       }}
                     >
                       {diagnosing ? "诊断中…" : "诊断"}
@@ -847,7 +874,8 @@ export function Routes({ user }: { user: RecordData }) {
           onClose={() => {
             setSelected(null);
             setConfig(null);
-            setFront({ ...front, password: "" });
+            // Password, private key and passphrase all leave with the dialog.
+            setFront(withoutSecrets(front));
           }}
         >
           <AsyncForm
@@ -864,11 +892,11 @@ export function Routes({ user }: { user: RecordData }) {
               });
               setSelected(null);
               setConfig(null);
-              setFront({ ...front, password: "" });
+              setFront(withoutSecrets(front));
               reloadRules();
             }}
           >
-            <ConfigUpload onLoad={setConfig} />
+            <ConfigUpload onLoad={setConfig} loaded={!!config} />
             <Check
               checked={useFront}
               disabled={selected.requireFront}
@@ -903,7 +931,7 @@ export function Routes({ user }: { user: RecordData }) {
         />
       )}
       {diagnosis && (
-        <Modal title="中转诊断结果" onClose={() => setDiagnosis(null)}>
+        <Modal title="中转诊断结果" onClose={closeDiagnosis}>
           {diagnosis.result.exitCount > 1 && (
             <div className="actions">
               {Array.from(
@@ -912,20 +940,7 @@ export function Routes({ user }: { user: RecordData }) {
                   <Button
                     key={index}
                     disabled={diagnosing}
-                    onClick={async () => {
-                      setDiagnosing(true);
-                      try {
-                        const result = await post(
-                          `/api/user/routes/${diagnosis.route.id}/diagnose?exit=${index}`,
-                          {},
-                        );
-                        setDiagnosis({ ...diagnosis, result });
-                      } catch (e) {
-                        setMessage((e as Error).message);
-                      } finally {
-                        setDiagnosing(false);
-                      }
-                    }}
+                    onClick={() => void diagnose(diagnosis.route, index)}
                   >
                     检测出口 {index + 1}
                   </Button>
@@ -933,6 +948,7 @@ export function Routes({ user }: { user: RecordData }) {
               )}
             </div>
           )}
+          <ErrorNotice error={diagnosisError} />
           {diagnosis.result.checkedAt && (
             <p className="muted">
               检查时间：{new Date(diagnosis.result.checkedAt).toLocaleString()}
