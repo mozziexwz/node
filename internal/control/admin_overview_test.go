@@ -214,3 +214,36 @@ func TestAdminSlowTransactionsAreLogged(t *testing.T) {
 type writerFunc func([]byte) (int, error)
 
 func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
+
+// A capacity warning reached while mail is not configured is not recorded as
+// sent: it goes out once SMTP is ready instead of being suppressed for good.
+func TestCapacityAlertWaitsForMail(t *testing.T) {
+	a, f := overviewFixture(t)
+	var mu sync.Mutex
+	sent := 0
+	a.mailSender = func(context.Context, SMTPConfig, string, string, EmailMessage) error {
+		mu.Lock()
+		defer mu.Unlock()
+		sent++
+		return nil
+	}
+	ctx := context.Background()
+	a.capacityAlert(ctx, 73<<20, "warning")
+	f.view(func(s *State) {
+		if state, _ := LoadDoc[capacityAlertState](s, "capacity_alert", "default"); state.Tier != 0 {
+			t.Fatal("tier recorded while no mail could be sent")
+		}
+	})
+	sealed, _ := a.Seal([]byte("mail-secret"))
+	f.update(func(s *State) error {
+		s.Settings["smtp"] = true
+		s.Settings["smtpConfig"] = SMTPConfig{Host: "smtp.example.com", Port: 465, Sender: "12345678@qq.com", Name: "MSBOOST", Encryption: "tls", Secret: sealed, TestedAt: time.Now().UnixMilli()}
+		return nil
+	})
+	a.capacityAlert(ctx, 73<<20, "warning")
+	mu.Lock()
+	defer mu.Unlock()
+	if sent == 0 {
+		t.Fatal("warning never sent after SMTP became ready")
+	}
+}

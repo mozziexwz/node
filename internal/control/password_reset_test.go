@@ -473,3 +473,57 @@ func TestPasswordResetValidationOriginCaptchaAndLimits(t *testing.T) {
 	identityResponse(t, resetRequest(h, resetTestEmail), 429)
 	a.passwordRecovery.wg.Wait()
 }
+
+// Requests that fail the human check must not spend the member's per-email
+// confirmation attempts, and a full mail queue must not start a cooldown for
+// a mail that was never sent.
+func TestPasswordResetLimitsCountOnlyRealAttempts(t *testing.T) {
+	a, h := identityFixture(t, false)
+	identityRegister(t, h, resetTestEmail)
+	resetMailFixture(t, a)
+	_ = a.Store.Update(func(s *State) error { s.Settings["turnstile"] = true; return nil })
+	for range 20 {
+		identityResponse(t, resetConfirm(h, resetTestEmail, "028461", resetTestPassword), 400)
+	}
+	_ = a.Store.Update(func(s *State) error { s.Settings["turnstile"] = false; return nil })
+	if w := resetConfirm(h, resetTestEmail, "028461", resetTestPassword); w.Code == 429 {
+		t.Fatal("unsolved human checks spent the member's confirmation attempts")
+	}
+
+	release := make(chan struct{})
+	defer a.passwordRecovery.wg.Wait()
+	defer close(release)
+	for {
+		if !a.queuePasswordMail(func(ctx context.Context) {
+			select {
+			case <-release:
+			case <-ctx.Done():
+			}
+		}) {
+			break
+		}
+	}
+	identityResponse(t, resetRequest(h, resetTestEmail), 503)
+	sent := make(chan struct{}, 1)
+	a.mailSender = func(context.Context, SMTPConfig, string, string, EmailMessage) error {
+		sent <- struct{}{}
+		return nil
+	}
+	release <- struct{}{} // free one slot
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		w := resetRequest(h, resetTestEmail)
+		if w.Code == 200 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("retry after a full queue: %d %s", w.Code, w.Body.String())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	select {
+	case <-sent:
+	case <-time.After(3 * time.Second):
+		t.Fatal("retry after a full queue was silently held by a cooldown")
+	}
+}

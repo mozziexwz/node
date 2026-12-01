@@ -709,6 +709,11 @@ func (a *App) commerceRedeem(w http.ResponseWriter, r *http.Request) {
 	hash := commerceHash(strings.ToUpper(strings.TrimSpace(in.Code)))
 	var balance int64
 	err = a.Store.Update(func(s *State) error {
+		// Checked before the replay below: a deleted account has no user
+		// record to read a balance from, and a disabled one gets no answer.
+		if s.Users[u.ID] == nil || s.Users[u.ID].Status != "active" {
+			return errors.New("账号已失效")
+		}
 		key := u.ID + ":" + in.RequestID
 		if prev, ok := LoadDoc[commerceIdempotency](s, "redeem_requests", key); ok {
 			if prev.Fingerprint != hash {
@@ -722,9 +727,6 @@ func (a *App) commerceRedeem(w http.ResponseWriter, r *http.Request) {
 		}
 		if !boolSetting(s, "cards") {
 			return errors.New("兑换码兑换暂时关闭")
-		}
-		if s.Users[u.ID] == nil || s.Users[u.ID].Status != "active" {
-			return errors.New("账号已失效")
 		}
 		for _, card := range ListDocs[BalanceCard](s, "cards") {
 			if card.CodeHash != hash {

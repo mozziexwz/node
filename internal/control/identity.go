@@ -75,9 +75,14 @@ type Invitation struct {
 	Note      string          `json:"note"`
 	Batch     string          `json:"batch"`
 }
+
+// InvitationUse records one registration with a code. User is the email at
+// registration; UserID (from v2.18.0) links the account even after its email
+// changes. Older records have no UserID.
 type InvitationUse struct {
-	User string `json:"user"`
-	At   int64  `json:"at"`
+	User   string `json:"user"`
+	UserID string `json:"userId,omitempty"`
+	At     int64  `json:"at"`
 }
 type emailChallenge struct {
 	ID        string `json:"id"`
@@ -336,6 +341,21 @@ func (a *App) setCookie(w http.ResponseWriter, token string, maxAge int) {
 	http.SetCookie(w, &http.Cookie{Name: "msboost_session", Value: token, Path: "/", HttpOnly: true, Secure: a.Config.SecureCookies, SameSite: http.SameSiteLaxMode, MaxAge: maxAge})
 }
 
+// accountEmailValid accepts the address an account may hold. Members use a
+// numeric QQ mailbox. An administrator may keep any plain address, as the
+// initial one from ADMIN_EMAIL already can; otherwise turning on email
+// verification would lock that administrator out.
+func accountEmailValid(email, role string) bool {
+	if qqEmail(email) {
+		return true
+	}
+	if role != "admin" || len(email) > 254 {
+		return false
+	}
+	addr, err := mail.ParseAddress(email)
+	return err == nil && addr.Name == "" && addr.Address == email
+}
+
 func qqEmail(email string) bool {
 	if !strings.HasSuffix(email, "@qq.com") {
 		return false
@@ -427,7 +447,7 @@ func (a *App) register(w http.ResponseWriter, r *http.Request) {
 		u := &User{ID: ID(), Email: in.Email, Role: "member", Status: "active", PasswordHash: string(hash), EmailVerifiedAt: verified, CreatedAt: time.Now().UnixMilli(), RateMbps: 1, Level: 1}
 		s.Users[u.ID] = u
 		if invite != nil {
-			invite.Uses = append(invite.Uses, InvitationUse{User: u.Email, At: u.CreatedAt})
+			invite.Uses = append(invite.Uses, InvitationUse{User: u.Email, UserID: u.ID, At: u.CreatedAt})
 			if e := SaveDoc(s, "invitations", invite.ID, invite); e != nil {
 				return e
 			}
@@ -511,7 +531,7 @@ func (a *App) emailSend(w http.ResponseWriter, r *http.Request) {
 	}
 	in.Purpose = canonicalPurpose(in.Purpose)
 	in.Email = strings.ToLower(strings.TrimSpace(in.Email))
-	owner := ""
+	owner, role := "", ""
 	if in.Purpose == "verify" {
 		u, err := a.User(r)
 		if err != nil {
@@ -519,12 +539,12 @@ func (a *App) emailSend(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		in.Email = u.Email
-		owner = u.ID
+		owner, role = u.ID, u.Role
 	} else if in.Purpose != "register" {
 		Fail(w, 400, "验证码用途无效")
 		return
 	}
-	if !qqEmail(in.Email) {
+	if !accountEmailValid(in.Email, role) {
 		Fail(w, 400, "请填写纯数字 QQ 邮箱")
 		return
 	}
@@ -1100,7 +1120,9 @@ func (a *App) adminUser(w http.ResponseWriter, r *http.Request) {
 		if actor.ID == id {
 			return errors.New("不能删除当前登录管理员")
 		}
-		if u.Role == "admin" && activeAdminCount(s) <= 1 {
+		// Only an active administrator counts toward the last one; a disabled
+		// second administrator can be removed.
+		if u.Role == "admin" && u.Status == "active" && activeAdminCount(s) <= 1 {
 			return errors.New("不能删除最后一个管理员")
 		}
 		if _, err := endOwnerRelayCodes(s, id, "owner_disabled", actor.ID, time.Now()); err != nil {
@@ -1185,7 +1207,11 @@ func (a *App) saveAdminUser(w http.ResponseWriter, r *http.Request, actor *User,
 		}
 		if in.Email != nil {
 			email := strings.ToLower(strings.TrimSpace(*in.Email))
-			if !qqEmail(email) {
+			role := u.Role
+			if in.Role != nil {
+				role = *in.Role
+			}
+			if !accountEmailValid(email, role) {
 				return errors.New("请填写纯数字 QQ 邮箱")
 			}
 			for _, other := range s.Users {
@@ -1294,6 +1320,14 @@ func (a *App) saveAdminUser(w http.ResponseWriter, r *http.Request, actor *User,
 		if u.ExpiresAt != before.ExpiresAt || u.TrafficTotal != before.TrafficTotal || u.TrafficUsed != before.TrafficUsed || u.RateMbps != before.RateMbps || u.Level != before.Level || explicitTrafficReset {
 			if err := SaveDoc(s, "entitlement_versions", u.ID, nextEntitlementVersion); err != nil {
 				return err
+			}
+			// A still-open online order was priced and seated against the
+			// entitlement just replaced; paying it later must not stack on
+			// top, and its seat reservation is released now.
+			if !created {
+				if err := cancelAccountPendingOrders(s, u.ID, now); err != nil {
+					return err
+				}
 			}
 		}
 		forcedSeat := false

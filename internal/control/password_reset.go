@@ -108,8 +108,13 @@ func (a *App) passwordResetRequest(w http.ResponseWriter, r *http.Request) {
 	// Apply identical account limits to existing, missing and administrator
 	// emails. Neither an ineligible account nor a cooldown reveals itself.
 	key := tokenHash(in.Email)
-	if a.allow("password-reset-email-minute:"+key, 1, passwordResetCooldown) && a.allow("password-reset-email-hour:"+key, 5, time.Hour) {
+	minute, hour := "password-reset-email-minute:"+key, "password-reset-email-hour:"+key
+	if a.allow(minute, 1, passwordResetCooldown) && a.allow(hour, 5, time.Hour) {
 		if !a.queuePasswordMail(func(ctx context.Context) { a.issuePasswordReset(ctx, in.Email) }) {
+			// Nothing was queued, so the member may retry at once instead
+			// of waiting out a cooldown for a mail that was never sent.
+			a.refund(minute)
+			a.refund(hour)
 			Fail(w, 503, "邮件服务繁忙，请稍后重试")
 			return
 		}
@@ -206,12 +211,14 @@ func (a *App) passwordResetConfirm(w http.ResponseWriter, r *http.Request) {
 		Fail(w, 400, err.Error())
 		return
 	}
-	if !a.allow("password-reset-confirm-email:"+tokenHash(in.Email), 15, 15*time.Minute) {
-		Fail(w, 429, "尝试过于频繁，请稍后重试")
-		return
-	}
+	// The human check comes first: otherwise anyone could spend a member's
+	// per-email attempts without solving it and lock them out of resetting.
 	if err := a.verifyTurnstile(r, in.TurnstileToken); err != nil {
 		Fail(w, 400, err.Error())
+		return
+	}
+	if !a.allow("password-reset-confirm-email:"+tokenHash(in.Email), 15, 15*time.Minute) {
+		Fail(w, 429, "尝试过于频繁，请稍后重试")
 		return
 	}
 	// Perform the same bounded bcrypt work for all eligible input shapes, not

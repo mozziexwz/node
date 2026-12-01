@@ -1343,8 +1343,9 @@ export function CodesPage({ invitations = false }: { invitations?: boolean }) {
           <Table
             headers={["用户", "使用时间"]}
             rows={(editing.uses || []).map((v: RecordData) => [
-              v.userEmail || v.email || v.userId,
-              date(v.usedAt || v.createdAt || v.at),
+              // The server records the registered email as "user".
+              v.user || v.userEmail || v.email || v.userId || "—",
+              date(v.at || v.usedAt || v.createdAt),
             ])}
           />
         </Modal>

@@ -447,6 +447,14 @@ func TestIdentityRateLimitAndTrustedProxyBoundary(t *testing.T) {
 	if trusted.clientIP(r) != "203.0.113.80" {
 		t.Fatal("failed to stop at nearest untrusted proxy hop")
 	}
+	// A client's own header line comes first; the trusted proxy appends the
+	// real source on a second line. Both lines are one list.
+	r.Header.Del("X-Forwarded-For")
+	r.Header.Add("X-Forwarded-For", "198.51.100.200")
+	r.Header.Add("X-Forwarded-For", "203.0.113.81")
+	if trusted.clientIP(r) != "203.0.113.81" {
+		t.Fatalf("multi-line forwarding header picked %s", trusted.clientIP(r))
+	}
 	// The account-wide failure ceiling still stops distributed guessing.
 	for i := 0; i < 50; i++ {
 		a.record("login-fail:12345678@qq.com")
@@ -611,4 +619,34 @@ func TestIdentityPurchaseEmailPolicyIsIndependentAndRequiresMail(t *testing.T) {
 	}
 	identityResponse(t, identityRequest(h, "PUT", "/api/admin/settings", map[string]any{"smtp": false}, cookie, csrf), 400)
 	identityResponse(t, identityRequest(h, "PUT", "/api/admin/settings", map[string]any{"purchaseRequireVerifiedEmail": false, "smtp": false}, cookie, csrf), 200)
+}
+
+// An administrator may hold a non-QQ address (the initial one from
+// ADMIN_EMAIL already can) and verify it, so turning on email verification
+// cannot lock them out; members keep the QQ rule. A disabled second
+// administrator can be deleted.
+func TestAdminEmailRulesAndDisabledAdminDeletion(t *testing.T) {
+	a, h := identityFixture(t, true)
+	resetMailFixture(t, a)
+	cookie, csrf := identityLoginAdmin(t, h)
+	memberCookie, _, member := identityRegister(t, h, "12345678@qq.com")
+	_ = memberCookie
+	memberID := member["id"].(string)
+	identityResponse(t, identityRequest(h, "PATCH", "/api/admin/users/"+memberID, map[string]any{"email": "member@example.org"}, cookie, csrf), 400)
+	var adminID string
+	_ = a.Store.View(func(s *State) error {
+		for id, u := range s.Users {
+			if u.Role == "admin" {
+				adminID = id
+			}
+		}
+		return nil
+	})
+	identityResponse(t, identityRequest(h, "PATCH", "/api/admin/users/"+memberID, map[string]any{"role": "admin", "status": "suspended", "email": "second-admin@example.org"}, cookie, csrf), 200)
+	identityResponse(t, identityRequest(h, "DELETE", "/api/admin/users/"+memberID, nil, cookie, csrf), 200)
+	identityResponse(t, identityRequest(h, "PATCH", "/api/admin/users/"+adminID, map[string]any{"email": "ops@example.org"}, cookie, csrf), 200)
+	w := identityRequest(h, "POST", "/api/auth/login", map[string]any{"email": "ops@example.org", "password": "test-admin-password-123"}, nil, "")
+	out := identityResponse(t, w, 200)
+	cookie, csrf = w.Result().Cookies()[0], out["csrfToken"].(string)
+	identityResponse(t, identityRequest(h, "POST", "/api/auth/email/send", map[string]any{"purpose": "verify"}, cookie, csrf), 200)
 }

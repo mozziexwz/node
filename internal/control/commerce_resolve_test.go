@@ -345,3 +345,33 @@ func TestOrderResolveValidationAndRollback(t *testing.T) {
 		t.Fatalf("member admin orders: %d", w.Code)
 	}
 }
+
+// Granting an entitlement by hand, either by fulfilling a reviewed payment or
+// by editing the account, cancels the member's other open online order: it
+// was priced and seated against the entitlement just replaced, and paying it
+// later would stack on top while holding a second seat.
+func TestManualEntitlementCancelsOpenOnlineOrders(t *testing.T) {
+	f := newSeatFixture(t)
+	f.plan("plan", 0)
+	u := f.member("manual-member")
+	reviewed := f.reviewOrder(u, "plan", "manual-review", "manual-trade")
+	open := f.created(u, "plan", "alipay", "manual-open")
+	if open.State != "pending" || open.PaymentURL == "" {
+		t.Fatalf("fixture open order: %+v", open)
+	}
+	if w := f.resolve(seatAdmin, reviewed.ID, map[string]any{"action": "fulfill", "note": "核对后补发"}); w.Code != 200 {
+		t.Fatalf("fulfill: %d %s", w.Code, w.Body.String())
+	}
+	if o := f.orderState(open.ID); o.State != "cancelled" || o.PaymentURL != "" || o.CancelledAt == 0 {
+		t.Fatalf("fulfil kept the open online order: %+v", o)
+	}
+	again := f.created(u, "plan", "alipay", "manual-open-2")
+	var expires int64
+	f.view(func(s *State) { expires = s.Users[u.ID].ExpiresAt })
+	if w := f.patchUser(u.ID, map[string]any{"expiresAt": expires + commerceDay}); w.Code != 200 {
+		t.Fatalf("extend: %d %s", w.Code, w.Body.String())
+	}
+	if o := f.orderState(again.ID); o.State != "cancelled" || o.PaymentURL != "" {
+		t.Fatalf("entitlement edit kept the open online order: %+v", o)
+	}
+}

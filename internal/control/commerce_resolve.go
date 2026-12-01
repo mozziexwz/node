@@ -176,6 +176,11 @@ func (a *App) commerceResolveOrder(w http.ResponseWriter, r *http.Request) {
 				}
 				return err
 			}
+			// The account now holds this entitlement; an online order it
+			// still had open would stack on it and keep a second seat.
+			if err := cancelAccountPendingOrders(s, o.UserID, now); err != nil {
+				return err
+			}
 			if short {
 				if err := commerceAuditNote(s, admin.ID, "order.resolve.fulfill.force_exceed_seats", o.ID, note); err != nil {
 					return err

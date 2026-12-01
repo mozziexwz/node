@@ -88,7 +88,8 @@ func (a *App) capacityAlert(ctx context.Context, size int, status string) {
 	var recipients []recipient
 	var config SMTPConfig
 	send := false
-	_ = a.Store.Update(func(s *State) error {
+	err := a.Store.Update(func(s *State) error {
+		recipients, send = nil, false
 		current, _ := LoadDoc[capacityAlertState](s, "capacity_alert", "default")
 		if size < capacityAlertReset && current.Tier != 0 {
 			return SaveDoc(s, "capacity_alert", "default", capacityAlertState{})
@@ -96,10 +97,8 @@ func (a *App) capacityAlert(ctx context.Context, size int, status string) {
 		if tier <= current.Tier {
 			return nil
 		}
-		// The tier is recorded first so a failed send is not retried hourly.
-		if err := SaveDoc(s, "capacity_alert", "default", capacityAlertState{Tier: tier}); err != nil {
-			return err
-		}
+		// Nothing is recorded while mail cannot go out, so the alert is sent
+		// once SMTP and an active administrator are available.
 		if !smtpReady(s) {
 			return nil
 		}
@@ -108,10 +107,23 @@ func (a *App) capacityAlert(ctx context.Context, size int, status string) {
 				recipients = append(recipients, recipient{u.ID, u.Email})
 			}
 		}
+		if len(recipients) == 0 {
+			return nil
+		}
 		config, _ = getSMTP(s)
-		send = len(recipients) > 0
+		// The tier is recorded before sending so a failed send is not
+		// retried hourly.
+		if err := SaveDoc(s, "capacity_alert", "default", capacityAlertState{Tier: tier}); err != nil {
+			return err
+		}
+		send = true
 		return nil
 	})
+	if err != nil {
+		// Without a recorded tier the next hourly check would mail again.
+		slog.Warn("backup capacity alert not recorded; not sending", "error", err.Error())
+		return
+	}
 	if !send {
 		return
 	}

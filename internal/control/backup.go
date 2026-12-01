@@ -745,7 +745,15 @@ func (b *BackupService) download(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Disposition", "attachment; filename=msboost-"+record.ID+".msb")
 	http.ServeFile(w, r, filepath.Join(b.app.Config.DataDir, "backups", record.ID+".msb"))
 }
+
+// backupUploadReadTimeout bounds one backup upload for preflight or restore.
+const backupUploadReadTimeout = 10 * time.Minute
+
 func (b *BackupService) readUpload(w http.ResponseWriter, r *http.Request) ([]byte, error) {
+	// The server's 60-second ReadTimeout suits ordinary API calls but cut
+	// off a backup near the 100 MiB limit on a slow link. Only these
+	// administrator-only upload endpoints (checked by the callers) read longer.
+	_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(backupUploadReadTimeout))
 	r.Body = http.MaxBytesReader(w, r.Body, backupMaxBytes+(1<<20))
 	if err := r.ParseMultipartForm(1 << 20); err != nil {
 		return nil, err

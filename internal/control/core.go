@@ -383,7 +383,10 @@ func (a *App) clientIP(r *http.Request) string {
 	if !trusted(peer) {
 		return peer
 	}
-	forwarded := strings.Split(r.Header.Get("X-Forwarded-For"), ",")
+	// Several X-Forwarded-For header lines form one list (RFC 9110). Reading
+	// only the first line let a client's own header hide the hops a trusted
+	// proxy appended on a later line, and so pick its own rate-limit bucket.
+	forwarded := strings.Split(strings.Join(r.Header.Values("X-Forwarded-For"), ","), ",")
 	for i := len(forwarded) - 1; i >= 0; i-- {
 		hop := strings.TrimSpace(forwarded[i])
 		ip := net.ParseIP(hop)
@@ -450,6 +453,20 @@ func (a *App) record(key string) {
 	a.rateMu.Lock()
 	defer a.rateMu.Unlock()
 	a.rateRecordLocked(key)
+}
+
+// refund removes a bucket's most recent event, for an action that was
+// counted and then not carried out (such as a mail queue that was full).
+func (a *App) refund(key string) {
+	a.rateMu.Lock()
+	defer a.rateMu.Unlock()
+	switch events := a.rates[key]; len(events) {
+	case 0:
+	case 1:
+		delete(a.rates, key)
+	default:
+		a.rates[key] = events[:len(events)-1]
+	}
 }
 
 func (a *App) forget(key string) {
