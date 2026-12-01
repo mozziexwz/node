@@ -1587,8 +1587,18 @@ func (t *TaskService) result(w http.ResponseWriter, r *http.Request) {
 		// Relay-code counting and SSH storage commit with the result itself.
 		now := time.Now()
 		if job.Kind == "relay-check" && out.State == "succeeded" {
-			if err := activateRelayCode(s, job.ID, pendingSecret, out.OS, now); err != nil {
+			reason, err := activateRelayCode(s, job.ID, pendingSecret, out.OS, now)
+			if err != nil {
 				return err
+			}
+			if reason != "" {
+				// The server checked out, but no code can be issued: report
+				// that, not a success whose code is then deleted.
+				job.State, job.Message, job.NextStep = "failed", reason, "请重新生成中转码"
+				out.State = "failed"
+				if err := SaveDoc(s, "tasks", job.ID, job); err != nil {
+					return err
+				}
 			}
 		}
 		var err error

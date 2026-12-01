@@ -357,31 +357,42 @@ func endOwnerRelayCodes(s *State, ownerID, reason, actor string, now time.Time) 
 	return count, nil
 }
 
-func activateRelayCode(s *State, taskID string, pending pendingCodeSecret, os string, now time.Time) error {
+// activateRelayCode issues the checked code. When the server checked out but
+// the code still cannot be issued, it returns why, so the check is reported
+// as failed instead of a success whose code then disappears.
+func activateRelayCode(s *State, taskID string, pending pendingCodeSecret, os string, now time.Time) (string, error) {
 	link, ok := LoadDoc[relayCodeTaskLink](s, relayCodeTasksCollection, taskID)
 	if !ok || link.Purpose != "check" || link.Settled {
-		return nil
+		return "", nil
 	}
 	code, ok := LoadDoc[RelayCode](s, relayCodesCollection, link.CodeID)
-	if !ok || code.State != "checking" || pending.Sealed == "" || pending.CodeID != code.ID {
-		return nil
+	if !ok || code.State != "checking" {
+		return "", nil
+	}
+	if pending.Sealed == "" || pending.CodeID != code.ID {
+		// SSH is held only in memory during the check; a panel restart or
+		// a check outliving its hold loses it, and it is never stored.
+		return "检查期间暂存的 SSH 已失效（面板重启或检查超时），中转码未生成；请重新生成", nil
 	}
 	owner := s.Users[code.OwnerID]
-	if owner == nil || relayCodeGate(s, owner) != nil {
-		return nil
+	if owner == nil {
+		return "账号已不存在，中转码未生成", nil
+	}
+	if err := relayCodeGate(s, owner); err != nil {
+		return "中转码未生成：" + err.Error(), nil
 	}
 	// The time limit starts when the code becomes usable.
 	code.State, code.OS = "active", os
 	code.CreatedAt = now.UnixMilli()
 	code.ExpiresAt = now.Add(time.Duration(code.TTLHours) * time.Hour).UnixMilli()
 	if err := SaveDoc(s, relayCodeSecretsCollection, code.ID, relayCodeSecret{CodeID: code.ID, SealedSSH: pending.Sealed, ExpiresAt: code.ExpiresAt}); err != nil {
-		return err
+		return "", err
 	}
 	if err := SaveDoc(s, relayCodesCollection, code.ID, code); err != nil {
-		return err
+		return "", err
 	}
 	link.Settled, link.Outcome = true, "succeeded"
-	return SaveDoc(s, relayCodeTasksCollection, taskID, link)
+	return "", SaveDoc(s, relayCodeTasksCollection, taskID, link)
 }
 
 func relayTaskEnded(state string) bool { return state != "queued" && state != "running" }
@@ -586,7 +597,9 @@ func (t *TaskService) sweepRelayCodes() {
 func (t *TaskService) openRelayCodeSSH(s *State, code RelayCode) (executor.SSH, error) {
 	var ssh executor.SSH
 	secret, ok := LoadDoc[relayCodeSecret](s, relayCodeSecretsCollection, code.ID)
-	if !ok || code.State != "active" {
+	// An expired code's SSH is not used even before the sweep deletes it.
+	now := time.Now().UnixMilli()
+	if !ok || code.State != "active" || now >= code.ExpiresAt || now >= secret.ExpiresAt {
 		return ssh, errors.New("这个中转码暂存的 SSH 已删除")
 	}
 	plain, err := t.app.Open(secret.SealedSSH)

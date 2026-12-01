@@ -93,5 +93,45 @@ class FreeRelayGuardTest(unittest.TestCase):
                 backend_thread.join(timeout=2)
 
 
+class PublicListenerTest(unittest.TestCase):
+    """IPv6 falls back to IPv4 only when the host has no usable IPv6."""
+
+    def listen_with_ipv6_error(self, code):
+        real_socket = socket.socket
+
+        class FakeSocket:
+            def __init__(self, family, kind):
+                self.family = family
+                self.inner = None if family == socket.AF_INET6 else real_socket(family, kind)
+
+            def setsockopt(self, *args):
+                if self.inner is not None:
+                    self.inner.setsockopt(*args)
+
+            def bind(self, address):
+                if self.family == socket.AF_INET6:
+                    raise OSError(code, "simulated")
+                self.inner.bind(("127.0.0.1", 0))
+
+            def close(self):
+                if self.inner is not None:
+                    self.inner.close()
+
+        free_relay_guard.socket.socket = FakeSocket
+        try:
+            return free_relay_guard._public_listener(4321)
+        finally:
+            free_relay_guard.socket.socket = real_socket
+
+    def test_port_in_use_is_not_hidden_by_ipv4(self):
+        with self.assertRaises(OSError):
+            self.listen_with_ipv6_error(free_relay_guard.errno.EADDRINUSE)
+
+    def test_no_ipv6_falls_back_to_ipv4(self):
+        listener = self.listen_with_ipv6_error(free_relay_guard.errno.EAFNOSUPPORT)
+        self.assertEqual(listener.family, socket.AF_INET)
+        listener.close()
+
+
 if __name__ == "__main__":
     unittest.main()

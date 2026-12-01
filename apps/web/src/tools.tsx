@@ -585,6 +585,7 @@ export const taskKinds: Record<string, string> = {
   "relay-inventory": "读取中转列表",
   "relay-manage": "管理中转",
   "relay-verify": "中转校验",
+  "gost-mirror-probe": "加速站点测试",
 };
 // Kinds whose result never contains a client configuration.
 const noConfigKinds = [
@@ -596,6 +597,8 @@ const noConfigKinds = [
   "relay-check",
   "relay-inventory",
   "relay-manage",
+  "relay-verify",
+  "gost-mirror-probe",
 ];
 const phases: Record<string, string> = {
   queued: "等待执行机",

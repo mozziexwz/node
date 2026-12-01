@@ -365,7 +365,9 @@ func (e *Engine) deployRelay(ctx context.Context, job Job, r Result) Result {
 	if err != nil {
 		return failed(r, "config", err.Error())
 	}
-	target, err := resolvePublicTarget(ctx, info.TargetHost)
+	// A dual-stack target name resolves to the relay server's own address
+	// family: an IPv4-only relay must not be handed the target's IPv6.
+	target, err := resolvePublicTargetLike(ctx, info.TargetHost, job.Request.SSH.Host)
 	if err != nil {
 		return failed(r, "target", err.Error())
 	}

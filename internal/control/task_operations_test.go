@@ -380,3 +380,44 @@ func TestRestoreResolvesInterruptedReadOnlyChecks(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// Revoking an executor leaves a read-only check resolved (it changed nothing
+// on a server), a DD reinstall in an unknown state with its own advice, and
+// any other operation held for review.
+func TestExecutorRevocationByTaskKind(t *testing.T) {
+	a, service, u := taskFixture(t)
+	_, admin := operationExecutor(t, a)
+	if err := a.Store.Update(func(s *State) error {
+		for _, kind := range []string{"relay-verify", "dd", "deploy"} {
+			id := "revoked-" + kind
+			if err := SaveDoc(s, "tasks", id, Task{ID: id, UserID: u.ID, Kind: kind, Host: "8.8.8.8", State: "running"}); err != nil {
+				return err
+			}
+			op := taskOperation{ID: id, AgentID: "executor-test", Hosts: []string{"8.8.8.8"}, Status: "running"}
+			op.Request.Kind = kind
+			if err := SaveDoc(s, "task_operations", id, op); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	r := taskRequest(t, admin, "POST", "/api/admin/executors/executor-test/revoke", "", map[string]string{"confirm": "REVOKE_EXECUTOR"})
+	r.SetPathValue("id", "executor-test")
+	w := httptest.NewRecorder()
+	service.revokeExecutor(w, r)
+	if w.Code != 200 {
+		t.Fatal(w.Body.String())
+	}
+	_ = a.Store.View(func(s *State) error {
+		for kind, want := range map[string][2]string{"relay-verify": {"resolved", "interrupted"}, "dd": {"review", "unknown"}, "deploy": {"review", "interrupted"}} {
+			op, _ := LoadDoc[taskOperation](s, "task_operations", "revoked-"+kind)
+			task, _ := LoadDoc[Task](s, "tasks", "revoked-"+kind)
+			if op.Status != want[0] || task.State != want[1] || task.NeedsReview != (want[0] == "review") {
+				t.Errorf("%s after revocation: op=%s task=%s review=%v", kind, op.Status, task.State, task.NeedsReview)
+			}
+		}
+		return nil
+	})
+}

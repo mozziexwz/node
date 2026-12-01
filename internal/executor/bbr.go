@@ -29,8 +29,11 @@ msboost_bbr_apply() {
     apt-get update > "$work/bbr-packages.log" 2>&1 &&
       apt-get install -y --no-install-recommends procps kmod >> "$work/bbr-packages.log" 2>&1 || return 1
   fi
-  modprobe tcp_bbr 2> "$work/bbr-modprobe.log" || [ -d /sys/module/tcp_bbr ] || return 1
-  [ -d /sys/module/tcp_bbr ] || return 1
+  # Loading the module is best effort: a kernel with BBR built in has no
+  # module to load (and often no /sys/module entry). The list of available
+  # congestion controls is what decides.
+  modprobe tcp_bbr 2> "$work/bbr-modprobe.log" || true
+  grep -qw bbr /proc/sys/net/ipv4/tcp_available_congestion_control 2>/dev/null || return 1
   cat > "$work/bbr-candidate" <<'MSBOOST_BBR_CONF' || return 1
 net.core.default_qdisc=fq
 net.ipv4.tcp_congestion_control=bbr

@@ -129,11 +129,15 @@ msboost_phase=preflight
 msboost_diagnostic() {
   local code=execution_failed
   if [ -n "${work:-}" ] && [ -f "$work/private.log" ]; then
-    if grep -Eq 'curl: \([0-9]+\)|wget: unable|Could not resolve|Temporary failure resolving|Failed to fetch' "$work/private.log"; then code=download_failed
-    elif grep -Eq 'SHA256.*(mismatch|failed)|checksum.*(mismatch|failed)|FAILED$' "$work/private.log"; then code=integrity_failed
-    elif grep -Eq 'not marked as an msboost|refusing to overwrite|ownership|symbolic link' "$work/private.log"; then code=ownership_failed
-    elif grep -Eq 'Unsupported (distribution|architecture|operating)|running systemd instance is required' "$work/private.log"; then code=unsupported_system
-    elif grep -Eq 'command not found|Unable to locate package|Unmet dependencies' "$work/private.log"; then code=missing_dependency
+    # Case-insensitive, to match msboost.sh's own wording ("SHA-256",
+    # "Refusing to overwrite", "symbolic-link", "Unsupported CPU
+    # architecture"). sha256sum's ": FAILED" stays case-sensitive so an
+    # ordinary line ending in "failed" is not read as an integrity error.
+    if grep -Eiq 'curl: \([0-9]+\)|wget: unable|Could not resolve|Temporary failure resolving|Failed to fetch' "$work/private.log"; then code=download_failed
+    elif grep -Eiq 'SHA-?256.*(mismatch|failed)|checksum.*(mismatch|failed)' "$work/private.log" || grep -Eq ': FAILED$' "$work/private.log"; then code=integrity_failed
+    elif grep -Eiq 'not marked as an msboost|refusing to overwrite|refusing a symbolic|symbolic[ -]link|ownership' "$work/private.log"; then code=ownership_failed
+    elif grep -Eiq 'Unsupported (CPU )?(distribution|architecture|operating)|running systemd instance is required' "$work/private.log"; then code=unsupported_system
+    elif grep -Eiq 'command not found|Unable to locate package|Unmet dependencies' "$work/private.log"; then code=missing_dependency
     fi
   fi
   printf 'MSBOOST_ERROR_CODE=%s\nMSBOOST_ERROR_PHASE=%s\n' "$code" "$msboost_phase"

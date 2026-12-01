@@ -388,7 +388,10 @@ func (t *TaskService) adjustRelayCode(w http.ResponseWriter, r *http.Request) {
 			return errors.New("中转码不存在")
 		}
 		secret, held := LoadDoc[relayCodeSecret](s, relayCodeSecretsCollection, code.ID)
-		if code.State != "active" || !held {
+		// Expiry takes effect at once, not at the next minute's sweep: an
+		// expired code cannot be extended back to life.
+		nowMs := time.Now().UnixMilli()
+		if code.State != "active" || !held || nowMs >= code.ExpiresAt || nowMs >= secret.ExpiresAt {
 			return errors.New("只有 SSH 仍在暂存期的中转码可以调整")
 		}
 		if err := relayCodeGate(s, s.Users[u.ID]); err != nil {

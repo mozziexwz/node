@@ -631,3 +631,55 @@ func TestRelayCodeKeyTasksNeedKeyCapableExecutor(t *testing.T) {
 		t.Fatal("private key kept in memory after delivery")
 	}
 }
+
+// Expiry takes effect at once: before the minute sweep deletes it, an
+// expired code can neither be extended back to life nor have its SSH used.
+func TestRelayCodeExpiredBeforeSweep(t *testing.T) {
+	h := newRelayCodeHarness(t)
+	code, _ := h.generate(3, true)
+	var current RelayCode
+	if err := h.service.app.Store.Update(func(s *State) error {
+		c, _ := LoadDoc[RelayCode](s, relayCodesCollection, code.ID)
+		secret, _ := LoadDoc[relayCodeSecret](s, relayCodeSecretsCollection, code.ID)
+		past := time.Now().Add(-time.Second).UnixMilli()
+		c.ExpiresAt, secret.ExpiresAt = past, past
+		current = c
+		if err := SaveDoc(s, relayCodeSecretsCollection, code.ID, secret); err != nil {
+			return err
+		}
+		return SaveDoc(s, relayCodesCollection, code.ID, c)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	w := h.call(h.service.adjustRelayCode, h.owner, "PATCH", "/api/relay-codes/"+code.ID, "", map[string]any{"extendHours": 1}, "id", code.ID)
+	if w.Code == 200 {
+		t.Fatal("expired code extended back to life")
+	}
+	h.state(func(s *State) {
+		if _, err := h.service.openRelayCodeSSH(s, current); err == nil {
+			t.Fatal("expired code's SSH opened before the sweep")
+		}
+	})
+}
+
+// A check that passes but cannot issue its code (here the SSH held in memory
+// was lost, as after a panel restart) is reported as failed with the reason,
+// not as a success whose code then disappears.
+func TestRelayCheckWithoutHeldSSHFailsVisibly(t *testing.T) {
+	h := newRelayCodeHarness(t)
+	w := h.call(h.service.createRelayCode, h.owner, "POST", "/api/relay-codes", ID(), relayCodeInput(3))
+	if w.Code != 202 {
+		t.Fatalf("generate: %d %s", w.Code, w.Body.String())
+	}
+	job := h.claim()
+	h.service.mu.Lock()
+	clear(h.service.codeSecrets)
+	h.service.mu.Unlock()
+	h.report(executor.Result{ID: job.ID, Lease: job.Lease, State: "succeeded", Phase: "complete", OS: "Debian 12"})
+	h.state(func(s *State) {
+		task, _ := LoadDoc[Task](s, "tasks", job.ID)
+		if task.State != "failed" || !strings.Contains(task.Message, "中转码未生成") {
+			t.Fatalf("lost SSH reported as %s: %s", task.State, task.Message)
+		}
+	})
+}

@@ -153,13 +153,25 @@ func (t *TaskService) revokeExecutor(w http.ResponseWriter, r *http.Request) {
 		a.Status, a.TokenHash = "disabled", ""
 		for _, id := range executorPending(s, a.ID) {
 			o, _ := LoadDoc[taskOperation](s, "task_operations", id)
-			o.Status = "review"
+			job, _ := LoadDoc[Task](s, "tasks", id)
+			job.State, job.Phase = "interrupted", "executor_revoked"
+			switch {
+			case readOnlyTaskKind(job.Kind) || readOnlyTaskKind(o.Request.Kind):
+				// A check changes nothing on a server: nothing to verify
+				// and nothing to hold the host for.
+				o.Status, job.NeedsReview = "resolved", false
+				job.Message, job.NextStep = "执行机已紧急撤销；此检查不改动服务器", "可直接重新发起检查"
+			case job.Kind == "dd":
+				// A reinstall may still be running and its outcome is open.
+				o.Status, job.NeedsReview, job.State = "review", true, "unknown"
+				job.Message, job.NextStep = "执行机已紧急撤销；DD 重装可能仍在进行", "请等待重装结束并通过 VPS 控制台核实系统；确认原操作结束后解除占用，再部署 MSBOOST"
+			default:
+				o.Status, job.NeedsReview = "review", true
+				job.Message, job.NextStep = "执行机已紧急撤销；远程操作可能仍在运行", "请从 VPS 控制台确认原操作结束后解除占用"
+			}
 			if err := SaveDoc(s, "task_operations", id, o); err != nil {
 				return err
 			}
-			job, _ := LoadDoc[Task](s, "tasks", id)
-			job.State, job.Phase, job.NeedsReview = "interrupted", "executor_revoked", true
-			job.Message, job.NextStep = "执行机已紧急撤销；远程操作可能仍在运行", "请从 VPS 控制台确认原操作结束后解除占用"
 			if err := SaveDoc(s, "tasks", id, job); err != nil {
 				return err
 			}

@@ -254,3 +254,11 @@ func TestAdminTaskAuditProtectsConfigurationAndMemberAPI(t *testing.T) {
 		}
 	}
 }
+
+// Mirror probes are task records too, so the audit can filter by them.
+func TestTaskAuditFiltersMirrorProbes(t *testing.T) {
+	_, service, admin, _ := taskAuditFixture(t)
+	if w := taskAuditGet(t, service, admin, "", "gost-mirror-probe"); w.Code != 200 {
+		t.Fatalf("mirror probe filter refused: %d %s", w.Code, w.Body.String())
+	}
+}

@@ -138,3 +138,29 @@ func TestFrontTargetNameResolvesInTheFrontsFamily(t *testing.T) {
 		t.Fatal("a name with an internal address accepted")
 	}
 }
+
+// A relay to a dual-stack node name forwards in the relay server's own
+// family: an IPv4 relay must not be given the node's IPv6 address.
+func TestRelayTargetNameResolvesInTheRelaysFamily(t *testing.T) {
+	saved := lookupNetIP
+	defer func() { lookupNetIP = saved }()
+	lookupNetIP = func(context.Context, string, string) ([]netip.Addr, error) {
+		return []netip.Addr{netip.MustParseAddr("2001:4860:4860::8888"), netip.MustParseAddr("8.8.8.8")}, nil
+	}
+	info, err := ParseClientConfig([]byte(sampleConfig))
+	if err != nil {
+		t.Fatal(err)
+	}
+	config, err := RewriteClientConfig([]byte(sampleConfig), "node.example.com", info.TargetPort)
+	if err != nil {
+		t.Fatal(err)
+	}
+	remote := relayRemote()
+	out := verifyingEngine(remote, nil).Execute(context.Background(), Job{ID: "famjob", Request: Request{Kind: "relay", SSH: testSSH("1.1.1.1"), ClientConfig: config}})
+	if out.State != "succeeded" {
+		t.Fatalf("relay: %+v", out)
+	}
+	if scriptsFor(remote, "1.1.1.1", encodedAssignment("target_host", "8.8.8.8")) != 1 {
+		t.Fatal("IPv4 relay was not given the node's IPv4 address")
+	}
+}

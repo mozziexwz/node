@@ -396,38 +396,65 @@ func (e *Engine) probeGostMirrors(ctx context.Context, job Job, r Result) Result
 		return failed(r, "validate", "执行机缺少固定版本下载配置")
 	}
 	client := &http.Client{Timeout: 8 * time.Second, CheckRedirect: httpsOnlyRedirect, Transport: &http.Transport{Proxy: http.ProxyFromEnvironment, TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12}}}
-	for _, mirror := range gostMirrorsFor(job) {
-		started := time.Now()
-		item := MirrorProbeResult{Mirror: mirror}
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, mirror+source, nil)
-		if err == nil {
-			req.Header.Set("Range", "bytes=0-1023")
-			var resp *http.Response
-			resp, err = client.Do(req)
-			if err == nil {
-				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 2048))
-				resp.Body.Close()
-				item.Status = resp.StatusCode
-				switch {
-				case resp.StatusCode != 200 && resp.StatusCode != 206:
-					item.Reason = "http"
-				case strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/html"):
-					item.Reason = "html"
-				default:
-					item.OK = true
-				}
+	// Mirrors are probed a few at a time: one after another, a list of slow
+	// or dead mirrors took a full timeout each. Results keep the list order.
+	mirrors := gostMirrorsFor(job)
+	results := make([]MirrorProbeResult, len(mirrors))
+	limit := make(chan struct{}, gostMirrorProbeParallel)
+	var wg sync.WaitGroup
+	for i, mirror := range mirrors {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			select {
+			case limit <- struct{}{}:
+				defer func() { <-limit }()
+			case <-ctx.Done():
+				results[i] = MirrorProbeResult{Mirror: mirror, Reason: "timeout"}
+				return
 			}
-		}
-		if err != nil {
-			item.Reason = "err"
-			var netErr net.Error
-			if errors.As(err, &netErr) && netErr.Timeout() {
-				item.Reason = "timeout"
-			}
-		}
-		item.Ms = time.Since(started).Milliseconds()
-		r.MirrorProbe = append(r.MirrorProbe, item)
+			results[i] = probeGostMirror(ctx, client, mirror, source)
+		}()
 	}
-	r.State, r.Phase, r.Message = "succeeded", "complete", "已完成加速站点测"
+	wg.Wait()
+	r.MirrorProbe = append(r.MirrorProbe, results...)
+	r.State, r.Phase, r.Message = "succeeded", "complete", "已完成加速站点测试"
 	return r
+}
+
+// gostMirrorProbeParallel bounds concurrent mirror probes per job.
+const gostMirrorProbeParallel = 4
+
+// probeGostMirror requests the first kilobyte of the archive via one mirror.
+func probeGostMirror(ctx context.Context, client *http.Client, mirror, source string) MirrorProbeResult {
+	started := time.Now()
+	item := MirrorProbeResult{Mirror: mirror}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, mirror+source, nil)
+	if err == nil {
+		req.Header.Set("Range", "bytes=0-1023")
+		var resp *http.Response
+		resp, err = client.Do(req)
+		if err == nil {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 2048))
+			resp.Body.Close()
+			item.Status = resp.StatusCode
+			switch {
+			case resp.StatusCode != 200 && resp.StatusCode != 206:
+				item.Reason = "http"
+			case strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/html"):
+				item.Reason = "html"
+			default:
+				item.OK = true
+			}
+		}
+	}
+	if err != nil {
+		item.Reason = "err"
+		var netErr net.Error
+		if errors.As(err, &netErr) && netErr.Timeout() {
+			item.Reason = "timeout"
+		}
+	}
+	item.Ms = time.Since(started).Milliseconds()
+	return item
 }
