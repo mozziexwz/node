@@ -290,7 +290,8 @@ func (a *App) relayV2Issue(s *State, catalog *RelayV2Catalog, agent RelayAgent, 
 		}
 		command.BillingPeriodID = period
 	}
-	if exists && previous.Action == action && previous.RuntimeHash == command.RuntimeHash && previous.BillingPeriodID == command.BillingPeriodID {
+	sameVersion := action != "upsert" || seg.IssuedVersion == 0 || seg.IssuedVersion == wireRule.Version
+	if exists && previous.Action == action && previous.RuntimeHash == command.RuntimeHash && previous.BillingPeriodID == command.BillingPeriodID && sameVersion {
 		if action == "upsert" {
 			// A second edit may have restored the already-issued policy.
 			seg.FrontSourcesPending = false
@@ -327,6 +328,7 @@ func (a *App) relayV2Issue(s *State, catalog *RelayV2Catalog, agent RelayAgent, 
 	seg.LastCommandID, seg.LastCommandAction, seg.RuntimeHash = command.CommandID, command.Action, command.RuntimeHash
 	if action == "upsert" {
 		seg.IssuedRateMbps, seg.IssuedEntitlementVersion, seg.IssuedUDP = wireRule.RateMbps, wireRule.EntitlementVersion, wireRule.UDP
+		seg.IssuedVersion = wireRule.Version
 		seg.FrontSourcesPending = false
 	}
 	seg.StopConfirmed, seg.AckState = false, "pending"
@@ -337,6 +339,12 @@ func (a *App) relayV2Commands(s *State, catalog *RelayV2Catalog, agent RelayAgen
 	rows := []RelayV2Command{}
 	for _, command := range ListDocs[RelayV2Command](s, "relay_v2_commands") {
 		if command.AgentID != agent.ID || command.Action == "upsert" && command.AckState == "ready" || command.Action != "upsert" && command.AckState == "stopped" {
+			continue
+		}
+		// A node with degraded accounting holds back new running
+		// configuration; resending it would only crowd out the pause and
+		// revoke commands that must still reach it.
+		if command.Action == "upsert" && agent.AccountingDegraded {
 			continue
 		}
 		rows = append(rows, command)
@@ -471,7 +479,12 @@ func (a *App) relaySyncAgentV2(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 			catalog.InstanceID, catalog.Sequence = in.AgentInstanceID, in.Sequence
-			agent.LastSeen, agent.BootID, agent.AccountingDegraded = now, in.AgentInstanceID, in.AccountingDegraded
+			agent.LastSeen, agent.BootID = now, in.AgentInstanceID
+			// One-way: a degradation this side found in a sample, or one the
+			// node reported earlier, is not cleared by a later healthy report.
+			// Only retiring the node or a fresh reset (a new node record)
+			// starts clean.
+			agent.AccountingDegraded = agent.AccountingDegraded || in.AccountingDegraded
 			agent.ControlStatus = "online"
 		}
 		for _, rule := range ListDocs[UserRule](s, "user_rules") {

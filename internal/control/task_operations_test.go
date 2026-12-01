@@ -348,3 +348,35 @@ func taskTargetBusy(service *TaskService, s *State, host string) bool {
 	defer service.mu.Unlock()
 	return operationsBusy(s, host) || service.envelopesBusyLocked(host)
 }
+
+// A restored snapshot taken while a read-only check was running must not hold
+// that check in review: it changed nothing on a server, and a review entry
+// blocks pause-backups and TLS rotation.
+func TestRestoreResolvesInterruptedReadOnlyChecks(t *testing.T) {
+	a, _, u := taskFixture(t)
+	if err := a.Store.Update(func(s *State) error {
+		for _, kind := range []string{"relay-verify", "gost-mirror-probe", "deploy"} {
+			id := "restore-" + kind
+			if err := SaveDoc(s, "tasks", id, Task{ID: id, UserID: u.ID, Kind: kind, Host: "8.8.8.8", State: "running"}); err != nil {
+				return err
+			}
+			op := taskOperation{ID: id, Hosts: []string{"8.8.8.8"}, Status: "running"}
+			op.Request.Kind = kind
+			if err := SaveDoc(s, "task_operations", id, op); err != nil {
+				return err
+			}
+		}
+		if err := isolateRestoredState(s, false); err != nil {
+			return err
+		}
+		for kind, want := range map[string]string{"relay-verify": "resolved", "gost-mirror-probe": "resolved", "deploy": "review"} {
+			op, _ := LoadDoc[taskOperation](s, "task_operations", "restore-"+kind)
+			if op.Status != want {
+				t.Errorf("%s after restore: %s, want %s", kind, op.Status, want)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}

@@ -1,6 +1,7 @@
 package control
 
 import (
+	"bytes"
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
@@ -122,7 +123,7 @@ func OfflineRestore(opts OfflineRestoreOptions) (OfflineRestoreResult, error) {
 		return result, errors.New("全新恢复目标已创建但无法打开；请保留该隔离目标检查，生产库未修改")
 	}
 	defer store.Close()
-	err = store.Update(func(current *State) error {
+	err = store.importRestoredState(func(current *State) error {
 		if len(current.Users) != 0 || len(current.Sessions) != 0 || len(current.Docs) != 0 || len(current.Settings) != 0 {
 			return errors.New("恢复目标出现已有内容，拒绝覆盖；请使用另一个全新目标")
 		}
@@ -144,7 +145,7 @@ func OfflineRestore(opts OfflineRestoreOptions) (OfflineRestoreResult, error) {
 		if e != nil {
 			return e
 		}
-		if string(before) != string(after) {
+		if !bytes.Equal(before, after) {
 			return errors.New("恢复后读回数据与隔离快照不一致")
 		}
 		return nil

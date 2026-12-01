@@ -386,6 +386,7 @@ func isolateRestoredState(s *State, disaster bool) error {
 		return err
 	}
 	for _, agent := range ListDocs[RelayAgent](s, "relay_agents") {
+		agent.RestoreFrozen = agent.RestoreFrozen || agent.Enabled
 		agent.Enabled, agent.Online = false, false
 		agent.TokenHash, agent.EnrollmentHash = "", ""
 		clearRelayEnrollmentRetry(&agent)
@@ -428,10 +429,14 @@ func isolateRestoredState(s *State, disaster bool) error {
 			op.LeaseHash, op.Receipt = "", ""
 			if op.Status == "queued" {
 				op.Status = "resolved"
-			} else if (exists && op.Status != "resolved") || (!exists && uncertain && task.Kind != "fingerprint") {
+			} else if (exists && op.Status != "resolved") || (!exists && uncertain && !readOnlyTaskKind(task.Kind)) {
 				op.Status = "review"
 			}
-			if task.Kind == "fingerprint" {
+			// A read-only check changed nothing on a server, so an
+			// interrupted one needs no review. Holding it in review blocked
+			// pause-backups and TLS rotation after restoring a snapshot taken
+			// during a relay check or mirror probe.
+			if readOnlyTaskKind(task.Kind) {
 				op.Status = "resolved"
 			}
 			task.NeedsReview = operationBusy(op)

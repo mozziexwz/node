@@ -107,6 +107,9 @@ func TestRelayV2TrafficCollectionMonthAndUncertainIntervals(t *testing.T) {
 	if period.ConfirmedBytes != 300 || period.ReviewBytes != 300 || s.Users["member"].TrafficUsed != 300 || len(s.Docs["relay_v2_traffic_review"]) != 1 {
 		t.Fatal("uncertain interval lost or silently charged as precise")
 	}
+	if rule, _ := LoadDoc[UserRule](s, "user_rules", "member:route"); rule.TrafficBytes != 300 {
+		t.Fatalf("uncertain interval added to the rule's own totals: %d", rule.TrafficBytes)
+	}
 }
 
 func TestRelayV2TrafficInvalidSampleIsolatedBeforeMutation(t *testing.T) {

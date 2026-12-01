@@ -1,6 +1,7 @@
 package control
 
 import (
+	"encoding/json"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -42,9 +43,15 @@ func TestBackupTargetConnectionTestGatesPlanAndInvalidatesChangedCredentials(t *
 		t.Fatalf("probe files left: %v %v", files, err)
 	}
 	w = httptest.NewRecorder()
+	plan.Targets = []string{target.ID, target.ID}
 	b.savePlan(w, taskRequest(t, admin, "PUT", "/api/admin/backup-plan", "", plan))
 	if w.Code != 200 {
 		t.Fatal(w.Body.String())
+	}
+	// A target listed twice is kept once, so it is not uploaded twice.
+	var saved BackupPlan
+	if json.Unmarshal(w.Body.Bytes(), &saved) != nil || len(saved.Targets) != 1 || saved.Targets[0] != target.ID {
+		t.Fatalf("duplicate targets kept: %s", w.Body.String())
 	}
 	// Identity fields or credentials invalidate the last successful test. Client
 	// supplied verification flags cannot re-enable a target.

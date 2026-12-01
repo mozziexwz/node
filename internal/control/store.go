@@ -151,6 +151,19 @@ func (s *Store) transaction(write bool, fn func(*State) error) (err error) {
 // Only the local backup gate acquire/release path may bypass an existing gate.
 // The check is inside the same row lock as the callback, not a cached precheck.
 func (s *Store) transactionWithBackupPause(write, gateOperation bool, fn func(*State) error) (err error) {
+	return s.transactionOptions(write, gateOperation, false, fn)
+}
+
+// importRestoredState writes a complete restored state into a brand-new,
+// empty recovery target. The state came from a backup already verified
+// within the 100 MiB limit; restore isolation adds a few KiB of records on
+// top, which the ordinary growth guard would refuse for a backup near that
+// limit. Only the offline restore of a fresh target uses it.
+func (s *Store) importRestoredState(fn func(*State) error) error {
+	return s.transactionOptions(true, false, true, fn)
+}
+
+func (s *Store) transactionOptions(write, gateOperation, importing bool, fn func(*State) error) (err error) {
 	// A single connection prevents local read/modify/write races. BEGIN IMMEDIATE
 	// (SQLite) and FOR UPDATE (Postgres) also serialize independent processes.
 	s.mu.Lock()
@@ -221,7 +234,7 @@ func (s *Store) transactionWithBackupPause(write, gateOperation bool, fn func(*S
 		changed = string(encoded) != raw
 		if changed {
 			// Table-stored attachment bodies count as they will be packed.
-			if backupPackedBudget(len(encoded)+attachmentTableBytes(state)) > backupMaxBytes && len(encoded) >= len(raw) {
+			if !importing && backupPackedBudget(len(encoded)+attachmentTableBytes(state)) > backupMaxBytes && len(encoded) >= len(raw) {
 				return errBackupStateCapacity
 			}
 			query = "UPDATE control_state SET payload=?,revision=revision+1 WHERE id=1"

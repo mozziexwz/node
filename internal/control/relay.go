@@ -28,34 +28,38 @@ type PortRange struct {
 	End   int `json:"end"`
 }
 type RelayAgent struct {
-	ID                    string      `json:"id"`
-	Name                  string      `json:"name"`
-	Address               string      `json:"address"`
-	Addresses             []string    `json:"addresses,omitempty"`
-	Enabled               bool        `json:"enabled"`
-	Archived              bool        `json:"archived,omitempty"`
-	RequireFront          bool        `json:"requireFront"`
-	PortRanges            []PortRange `json:"portRanges"`
-	Capability            string      `json:"capability"`
-	EnrollmentHash        string      `json:"enrollmentHash,omitempty"`
-	EnrollmentExpires     int64       `json:"enrollmentExpires,omitempty"`
-	TokenHash             string      `json:"tokenHash,omitempty"`
-	LastSeen              int64       `json:"lastSeen"`
-	Version               string      `json:"version"`
-	BootID                string      `json:"bootId,omitempty"`
-	Online                bool        `json:"online"`
-	ProtocolVersion       int         `json:"protocolVersion,omitempty"`
-	OfflinePolicy         string      `json:"offlinePolicy,omitempty"`
-	Capabilities          []string    `json:"capabilities,omitempty"`
-	KeepLastConfirmed     bool        `json:"keepLastConfirmed,omitempty"`
-	ReconcileState        string      `json:"reconcileState,omitempty"`
-	ControlStatus         string      `json:"controlStatus,omitempty"`
-	AccountingDegraded    bool        `json:"accountingDegraded,omitempty"`
-	EnrollmentEpoch       string      `json:"enrollmentEpoch,omitempty"`
-	EnrollmentAttemptID   string      `json:"enrollmentAttemptId,omitempty"`
-	EnrollmentRetryHash   string      `json:"enrollmentRetryHash,omitempty"`
-	EnrollmentRetryUntil  int64       `json:"enrollmentRetryUntil,omitempty"`
-	EnrollmentSealedToken string      `json:"enrollmentSealedToken,omitempty"`
+	ID                 string      `json:"id"`
+	Name               string      `json:"name"`
+	Address            string      `json:"address"`
+	Addresses          []string    `json:"addresses,omitempty"`
+	Enabled            bool        `json:"enabled"`
+	Archived           bool        `json:"archived,omitempty"`
+	RequireFront       bool        `json:"requireFront"`
+	PortRanges         []PortRange `json:"portRanges"`
+	Capability         string      `json:"capability"`
+	EnrollmentHash     string      `json:"enrollmentHash,omitempty"`
+	EnrollmentExpires  int64       `json:"enrollmentExpires,omitempty"`
+	TokenHash          string      `json:"tokenHash,omitempty"`
+	LastSeen           int64       `json:"lastSeen"`
+	Version            string      `json:"version"`
+	BootID             string      `json:"bootId,omitempty"`
+	Online             bool        `json:"online"`
+	ProtocolVersion    int         `json:"protocolVersion,omitempty"`
+	OfflinePolicy      string      `json:"offlinePolicy,omitempty"`
+	Capabilities       []string    `json:"capabilities,omitempty"`
+	KeepLastConfirmed  bool        `json:"keepLastConfirmed,omitempty"`
+	ReconcileState     string      `json:"reconcileState,omitempty"`
+	ControlStatus      string      `json:"controlStatus,omitempty"`
+	AccountingDegraded bool        `json:"accountingDegraded,omitempty"`
+	// RestoreFrozen marks an Agent that was enabled before a restore
+	// disabled it for recovery, as opposed to one an administrator turned
+	// off. Finalizing that Agent's recovery enables it again.
+	RestoreFrozen         bool   `json:"restoreFrozen,omitempty"`
+	EnrollmentEpoch       string `json:"enrollmentEpoch,omitempty"`
+	EnrollmentAttemptID   string `json:"enrollmentAttemptId,omitempty"`
+	EnrollmentRetryHash   string `json:"enrollmentRetryHash,omitempty"`
+	EnrollmentRetryUntil  int64  `json:"enrollmentRetryUntil,omitempty"`
+	EnrollmentSealedToken string `json:"enrollmentSealedToken,omitempty"`
 }
 type RouteStage struct {
 	AgentIDs  []string `json:"agentIds"`
@@ -111,6 +115,11 @@ type RelaySegment struct {
 	// IssuedUDP is Runtime.UDP as last issued, so a hop opening UDP is not
 	// ready until the Agent has applied it.
 	IssuedUDP bool `json:"issuedUdp,omitempty"`
+	// IssuedVersion is Runtime.Version as last issued (from v2.18.0; 0 for
+	// commands issued before). A quick pause and resume bumps the version
+	// without changing the runtime hash; the new version is still issued so
+	// the stored command never lags behind the rule.
+	IssuedVersion int64 `json:"issuedVersion,omitempty"`
 	// A ready ACK for the previous source policy cannot confirm an unissued edit.
 	FrontSourcesPending bool `json:"frontSourcesPending,omitempty"`
 	ConfigError         bool `json:"configError,omitempty"`
@@ -899,6 +908,8 @@ func (a *App) relaySaveAgent(w http.ResponseWriter, r *http.Request) {
 			in.BootID = old.BootID
 			in.ProtocolVersion, in.OfflinePolicy, in.Capabilities = old.ProtocolVersion, old.OfflinePolicy, old.Capabilities
 			in.KeepLastConfirmed, in.ReconcileState, in.ControlStatus, in.AccountingDegraded = old.KeepLastConfirmed, old.ReconcileState, old.ControlStatus, old.AccountingDegraded
+			// An administrator's own enable or disable replaces the restore's.
+			in.RestoreFrozen = old.RestoreFrozen && in.Enabled == old.Enabled
 		} else {
 			in.ID = commerceID()
 			in.Archived = false
@@ -919,6 +930,7 @@ func (a *App) relaySaveAgent(w http.ResponseWriter, r *http.Request) {
 			in.TokenHash = ""
 			in.ProtocolVersion, in.OfflinePolicy, in.Capabilities = 0, "", nil
 			in.KeepLastConfirmed, in.ReconcileState, in.ControlStatus, in.AccountingDegraded = false, "", "", false
+			in.RestoreFrozen = false
 		}
 		in.Capability = "relay"
 		in.Online = false

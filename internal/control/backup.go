@@ -15,6 +15,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -177,6 +178,14 @@ func (b *BackupService) savePlan(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p.NextAt = next
+	// A target listed twice would be uploaded to, and counted, twice.
+	unique := make([]string, 0, len(p.Targets))
+	for _, id := range p.Targets {
+		if !slices.Contains(unique, id) {
+			unique = append(unique, id)
+		}
+	}
+	p.Targets = unique
 	err = b.app.Store.Update(func(s *State) error {
 		for _, id := range p.Targets {
 			target, ok := LoadDoc[BackupTarget](s, "backup_targets", id)

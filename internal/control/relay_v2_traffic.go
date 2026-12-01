@@ -157,7 +157,10 @@ func applyRelayTrafficV2(s *State, agent RelayAgent, report relayruntime.V2Traff
 			return relayruntime.V2TrafficAck{}, err
 		}
 	}
-	if collection != "" && grant.EntitlementVersion == ruleTrafficEntitlementVersion(associated) {
+	// An uncertain sample is held for review like the user and month totals
+	// above; adding it to the rule's own totals would count it unreviewed.
+	countRule := collection != "" && grant.EntitlementVersion == ruleTrafficEntitlementVersion(associated) && !uncertain
+	if countRule {
 		associated.TrafficBytes, err = addRelayV2Bytes(associated.TrafficBytes, delta)
 		if err != nil {
 			return relayruntime.V2TrafficAck{}, err
@@ -186,7 +189,7 @@ func applyRelayTrafficV2(s *State, agent RelayAgent, report relayruntime.V2Traff
 	} else if err = SaveDoc(s, "traffic_months", monthKey, month); err != nil {
 		return relayruntime.V2TrafficAck{}, err
 	}
-	if collection != "" && grant.EntitlementVersion == ruleTrafficEntitlementVersion(associated) {
+	if countRule {
 		if err = SaveDoc(s, collection, associatedKey, associated); err != nil {
 			return relayruntime.V2TrafficAck{}, err
 		}

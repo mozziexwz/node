@@ -232,6 +232,16 @@ func TestRelayRetirementCannotMistakeLostInventoryForEmptyNode(t *testing.T) {
 }
 
 func TestRelayRetirementAcceptsExplicitlyRecoveredEmptyInventory(t *testing.T) {
+	relayRetirementRecoveredEmptyInventory(t, false)
+}
+
+// A node restarted after its recovery runs as a new instance; the recovered
+// instance is recorded as retired, and the node can still be retired.
+func TestRelayRetirementAcceptsRecoveredNodeAfterRestart(t *testing.T) {
+	relayRetirementRecoveredEmptyInventory(t, true)
+}
+
+func relayRetirementRecoveredEmptyInventory(t *testing.T, restart bool) {
 	f := newRelayV2Fixture(t)
 	f.app.Config.PublicURL = "https://new-panel.example.test"
 	if err := f.app.Store.Update(func(s *State) error {
@@ -266,6 +276,12 @@ func TestRelayRetirementAcceptsExplicitlyRecoveredEmptyInventory(t *testing.T) {
 	}
 	if err := f.app.finalizeRelayRecovery("OLD_CONTROL_ISOLATED_AND_FINANCES_REVIEWED "+epoch, time.Now().UnixMilli()); err != nil {
 		t.Fatal(err)
+	}
+	if restart {
+		for i := range f.agents {
+			f.requests[i].AgentInstanceID, f.requests[i].Sequence = commerceID(), 0
+			f.sync(t, i)
+		}
 	}
 	retireFixtureAgents(t, f)
 	_ = f.app.Store.View(func(s *State) error {

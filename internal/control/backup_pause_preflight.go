@@ -214,6 +214,12 @@ func backupPausePreflight(s *State, now int64) BackupPauseReport {
 			if command.Action != action || action == "upsert" && (command.AckState != "ready" || seg.StopConfirmed) || action != "upsert" && (command.AckState != "stopped" || !seg.StopConfirmed) {
 				block(rule.ID, seg.AgentID, "intent_unconfirmed", "当前运行或停止意图尚未确认，不能在此时停站")
 			}
+			// Its customer front is still being deployed by a worker that
+			// holds the SSH credentials only in memory; a pause would lose it
+			// with the outcome unknown.
+			if rule.State == "awaiting_front" {
+				block(rule.ID, seg.AgentID, "intent_unconfirmed", "客户前置机仍在部署，请等待其完成或失败后再停站")
+			}
 			if command.Action == "upsert" {
 				var grant RelayBillingGrantV2
 				if !backupPauseDecode(s.Docs["relay_v2_billing_grants"][command.BillingPeriodID], &grant) || grant.ID != command.BillingPeriodID || grant.AgentID != seg.AgentID || grant.RuleID != rule.ID || grant.UserID != rule.UserID || grant.EntitlementVersion != rule.EntitlementVersion || grant.Billing != seg.Runtime.Billing || grant.TrafficMode != rule.TrafficMode || grant.Multiplier != rule.TrafficMultiplierPermille || seg.Runtime.Version < grant.FirstVersion || seg.Runtime.Version > grant.LastVersion {

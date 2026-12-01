@@ -733,3 +733,56 @@ func TestRelayV2UnknownInventoryAndDowngradeFreeze(t *testing.T) {
 		t.Fatal("v2 node silently downgraded to lease sync")
 	}
 }
+
+// Degraded accounting is one-way on the control plane: a later healthy
+// report does not clear it. While it holds, an unacknowledged upsert is not
+// resent, so pause and revoke commands are never crowded out.
+func TestRelayAccountingDegradedLatchesAndHoldsUpserts(t *testing.T) {
+	f := newRelayV2Fixture(t)
+	f.sync(t, 1)
+	exit := f.sync(t, 1)
+	if len(exit.Commands) != 1 || exit.Commands[0].Action != "upsert" {
+		t.Fatalf("fixture exit command: %+v", exit.Commands)
+	}
+	f.requests[1].AccountingDegraded = true
+	if out := f.sync(t, 1); len(out.Commands) != 0 {
+		t.Fatalf("upsert resent to a node with degraded accounting: %+v", out.Commands)
+	}
+	f.requests[1].AccountingDegraded = false
+	if out := f.sync(t, 1); len(out.Commands) != 0 {
+		t.Fatal("a healthy report re-opened new configuration")
+	}
+	_ = f.app.Store.View(func(s *State) error {
+		agent, _ := LoadDoc[RelayAgent](s, "relay_agents", f.agents[1].ID)
+		if !agent.AccountingDegraded {
+			t.Fatal("degraded accounting cleared by a later healthy report")
+		}
+		return nil
+	})
+}
+
+// A pause and resume before the node next syncs bumps the rule version but
+// leaves the runtime hash unchanged. The new version is still issued (the
+// node treats it as metadata), so the stored command never lags the rule.
+func TestRelayQuickPauseResumeIssuesTheNewVersion(t *testing.T) {
+	f := newRelayV2Fixture(t)
+	f.ready(t)
+	var version int64
+	if err := f.app.Store.Update(func(s *State) error {
+		rule, _ := LoadDoc[UserRule](s, "user_rules", f.user.ID+":route")
+		rule.State = "paused"
+		relayResumeRule(&rule)
+		version = rule.Version
+		return SaveDoc(s, "user_rules", f.user.ID+":route", rule)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	out := f.sync(t, 1)
+	if len(out.Commands) != 1 || out.Commands[0].Action != "upsert" || out.Commands[0].Rule == nil || out.Commands[0].Rule.Version != version {
+		t.Fatalf("resumed version %d not issued: %+v", version, out.Commands)
+	}
+	f.sync(t, 1, v2Ready(out.Commands[0]))
+	if again := f.sync(t, 1); len(again.Commands) != 0 {
+		t.Fatalf("issued version reissued again: %+v", again.Commands)
+	}
+}

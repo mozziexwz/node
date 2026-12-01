@@ -239,6 +239,11 @@ func (a *App) prepareRelayRecovery(input RelayRecoveryRequest, now int64) (plan 
 			return errRelayRecovery
 		}
 		agent, _ := LoadDoc[RelayAgent](s, "relay_agents", input.Snapshot.AgentID)
+		// An archived node is retired: issuing it a new recovery token would
+		// bring it back without the explicit restore its archive requires.
+		if agent.Archived {
+			return errRelayRecovery
+		}
 		catalog, _ := LoadDoc[RelayV2Catalog](s, "relay_v2_catalogs", agent.ID)
 		revision := max(catalog.Revision, input.Snapshot.Revision)
 		if revision >= math.MaxInt64-int64(len(input.Decisions))-1 {
@@ -317,6 +322,22 @@ func (a *App) prepareRelayRecovery(input RelayRecoveryRequest, now int64) (plan 
 			}
 			plan.Decisions = append(plan.Decisions, d)
 		}
+		// A multi-hop rule runs on several nodes. Keeping it running on one
+		// while stopping it on another would leave a half chain: the same
+		// rule must get the same outcome in every unfinished plan.
+		for otherID, raw := range s.Docs["relay_v2_recovery_prepared"] {
+			var other relayRecoveryPrepared
+			if otherID == agent.ID || !backupPauseDecode(raw, &other) || other.FinalizedAt != 0 {
+				continue
+			}
+			for _, theirs := range other.Expected {
+				for _, mine := range prepared.Expected {
+					if mine.RuleID == theirs.RuleID && mine.State != theirs.State {
+						return errRelayRecovery
+					}
+				}
+			}
+		}
 		plan.Revision = revision
 		raw, err := json.Marshal(plan)
 		if err != nil {
@@ -369,9 +390,6 @@ func bindRelayRecoverySegment(s *State, command RelayV2Command) error {
 	return nil // an unknown post-snapshot rule stays reserved in the catalogue
 }
 
-// Called only after bearer authentication, ahead of ordinary command issuance.
-// A root-prepared plan accepts observations but never performs desired-state
-// reconciliation, resource cleanup or automatic financial settlement.
 // relayRecoveryAckMatches compares a reported ACK with the prepared
 // expectation field by field. The plan never fixes FirewallStatus, which is
 // local host evidence: it follows relayV2KnownAck, so a node whose host
@@ -391,6 +409,9 @@ func relayRecoveryAckMatches(want, got relayruntime.V2Ack) bool {
 	}
 }
 
+// Called only after bearer authentication, ahead of ordinary command issuance.
+// A root-prepared plan accepts observations but never performs desired-state
+// reconciliation, resource cleanup or automatic financial settlement.
 func relayRecoverySync(s *State, agent *RelayAgent, in relayruntime.V2SyncRequest, out *relayruntime.V2SyncResponse, now int64) (bool, error) {
 	raw, exists := s.Docs["relay_v2_recovery_prepared"][agent.ID]
 	if !exists {
@@ -436,7 +457,7 @@ func relayRecoverySync(s *State, agent *RelayAgent, in relayruntime.V2SyncReques
 	if matched && (prepared.InstanceID == "" || in.Sequence > prepared.Sequence) {
 		prepared.VerifiedAt, prepared.InstanceID, prepared.Sequence = now, in.AgentInstanceID, in.Sequence
 		agent.LastSeen, agent.BootID, agent.ControlStatus = now, in.AgentInstanceID, "online"
-		agent.AccountingDegraded = in.AccountingDegraded
+		agent.AccountingDegraded = agent.AccountingDegraded || in.AccountingDegraded
 		for _, ack := range in.Acks {
 			if err := relayV2ApplyAck(s, *agent, ack, now); err != nil {
 				return true, err
@@ -514,7 +535,13 @@ func (a *App) finalizeRelayRecovery(confirmation string, now int64) error {
 							continue
 						}
 						found = true
-						action, _ := relayV2Desired(s, agent, rule, now)
+						// The restore disabled every Agent for recovery, and a
+						// node in recovery cannot be re-enabled by hand; judge
+						// the adopted rule as it will run once that freeze
+						// lifts below, not by the freeze itself.
+						desired := agent
+						desired.Enabled = desired.Enabled || desired.RestoreFrozen
+						action, _ := relayV2Desired(s, desired, rule, now)
 						if action != "upsert" {
 							return errRelayRecovery
 						}
@@ -532,6 +559,11 @@ func (a *App) finalizeRelayRecovery(confirmation string, now int64) error {
 			p.FinalizedAt = now
 			agent.ReconcileState = "in_sync"
 			agent.KeepLastConfirmed = true
+			// The node now belongs to this control epoch.
+			agent.EnrollmentEpoch = control.Epoch
+			if agent.RestoreFrozen {
+				agent.Enabled, agent.RestoreFrozen = true, false
+			}
 			catalog.InstanceID, catalog.Sequence, catalog.ReconcileState = p.InstanceID, p.Sequence, "in_sync"
 			for _, save := range []struct {
 				collection, id string

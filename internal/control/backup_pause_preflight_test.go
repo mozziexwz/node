@@ -367,3 +367,16 @@ func TestBackupPausePreflightNoSecretsAndDeterministicBlockers(t *testing.T) {
 		}
 	}
 }
+
+// A v2 rule whose customer front is still being deployed holds its SSH
+// credentials only in a worker's memory; pausing the site would lose it.
+func TestBackupPausePreflightWaitsForFrontDeployment(t *testing.T) {
+	s, now, ruleKey := backupPauseFixture(t)
+	rule, _ := LoadDoc[UserRule](s, "user_rules", ruleKey)
+	rule.State = "awaiting_front"
+	backupPauseSave(t, s, "user_rules", ruleKey, rule)
+	report := backupPausePreflight(s, now)
+	if report.CanPauseControl || !backupPauseHasCode(report, "intent_unconfirmed") {
+		t.Fatalf("front deployment not waited for: %+v", report)
+	}
+}

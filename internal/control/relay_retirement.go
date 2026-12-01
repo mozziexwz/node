@@ -75,6 +75,13 @@ func relayRetirementEvidence(s *State, id string, now int64) (RelayV2Catalog, st
 			return catalog, "", "", "", errRelayRetirement
 		}
 		archive, found := archives[command.RuleID]
+		if !found && command.Reason == "root_recovery_stop" {
+			// A rule the node still ran but the restored state never knew,
+			// stopped by root recovery: there is no archived rule to match,
+			// and the confirmed stop above is its whole record.
+			commands[key] = command
+			continue
+		}
 		if !found || archive.State != "revoked" {
 			return catalog, "", "", "", errRelayRetirement
 		}
@@ -115,7 +122,13 @@ func relayRetirementEvidence(s *State, id string, now int64) (RelayV2Catalog, st
 	var snapshot *relayruntime.V2RecoverySnapshot
 	if raw, exists := s.Docs["relay_v2_recovery_prepared"][id]; exists {
 		var p relayRecoveryPrepared
-		if !backupPauseDecode(raw, &p) || p.AgentID != id || !p.AllDecided || p.FinalizedAt <= 0 || p.FinalizedAt > now || p.PlanSequence <= 0 || p.SealedPlan == "" || !relayV2Identifier(p.PlanID) || !relayV2Identifier(p.RecoveryID) || p.InstanceID != catalog.InstanceID || p.Sequence <= 0 || p.Sequence > catalog.Sequence || p.VerifiedAt <= 0 || p.VerifiedAt > p.FinalizedAt || p.Expected == nil {
+		decoded := backupPauseDecode(raw, &p)
+		// The node may have restarted since recovery: its recovered
+		// instance is then recorded as retired and the catalogue follows a
+		// new instance whose sequence starts again.
+		_, restarted := s.Docs["relay_v2_retired_instances"][id+":"+p.InstanceID]
+		sameInstance := p.InstanceID == catalog.InstanceID
+		if !decoded || p.AgentID != id || !p.AllDecided || p.FinalizedAt <= 0 || p.FinalizedAt > now || p.PlanSequence <= 0 || p.SealedPlan == "" || !relayV2Identifier(p.PlanID) || !relayV2Identifier(p.RecoveryID) || !sameInstance && !restarted || p.Sequence <= 0 || sameInstance && p.Sequence > catalog.Sequence || p.VerifiedAt <= 0 || p.VerifiedAt > p.FinalizedAt || p.Expected == nil {
 			return catalog, "", "", "", errRelayRetirement
 		}
 		prepared = &p

@@ -145,6 +145,73 @@ func TestRelayRecoveryReportPrepareAndExplicitFinalize(t *testing.T) {
 	}
 }
 
+// A restore disables every Agent for recovery, and a node in recovery cannot
+// be re-enabled by hand. Adopting its running rules must still finalize; the
+// node is enabled again and joins the current control epoch.
+func TestRelayRecoveryFinalizesRestoreFrozenAgents(t *testing.T) {
+	f, snapshots := recoveryFixture(t)
+	if err := f.app.Store.Update(func(s *State) error {
+		for _, agent := range ListDocs[RelayAgent](s, "relay_agents") {
+			agent.RestoreFrozen, agent.Enabled = agent.Enabled, false
+			agent.EnrollmentEpoch = "old-epoch"
+			if err := SaveDoc(s, "relay_agents", agent.ID, agent); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var plans []relayruntime.V2RecoveryPlan
+	for i, snapshot := range snapshots {
+		plan, err := f.app.prepareRelayRecovery(recoveryInput(snapshot, "adopt"), time.Now().UnixMilli())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if out := recoveryObserve(t, f, i, plan); out.Status != "ready" {
+			t.Fatalf("recovery not confirmed: %s", out.Status)
+		}
+		plans = append(plans, plan)
+	}
+	if err := f.app.finalizeRelayRecovery("OLD_CONTROL_ISOLATED_AND_FINANCES_REVIEWED "+plans[0].ControlEpoch, time.Now().UnixMilli()); err != nil {
+		t.Fatalf("restore-frozen recovery cannot finalize: %v", err)
+	}
+	_ = f.app.Store.View(func(s *State) error {
+		control, _ := LoadDoc[RelayV2Control](s, "relay_v2_control", "default")
+		for _, agent := range ListDocs[RelayAgent](s, "relay_agents") {
+			if !agent.Enabled || agent.RestoreFrozen || agent.EnrollmentEpoch != control.Epoch {
+				t.Errorf("finalized agent %s: enabled=%v frozen=%v epoch=%s", agent.ID, agent.Enabled, agent.RestoreFrozen, agent.EnrollmentEpoch)
+			}
+		}
+		return nil
+	})
+}
+
+// A multi-hop rule must not be adopted on one node and stopped on another,
+// and an archived node is never issued a recovery token.
+func TestRelayRecoveryRefusesHalfChainsAndArchivedNodes(t *testing.T) {
+	f, snapshots := recoveryFixture(t)
+	if _, err := f.app.prepareRelayRecovery(recoveryInput(snapshots[0], "adopt"), time.Now().UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.app.prepareRelayRecovery(recoveryInput(snapshots[1], "stop"), time.Now().UnixMilli()); err == nil {
+		t.Fatal("rule adopted on one hop and stopped on the next")
+	}
+	if _, err := f.app.prepareRelayRecovery(recoveryInput(snapshots[1], "adopt"), time.Now().UnixMilli()); err != nil {
+		t.Fatalf("consistent decision refused: %v", err)
+	}
+
+	g, others := recoveryFixture(t)
+	_ = g.app.Store.Update(func(s *State) error {
+		agent, _ := LoadDoc[RelayAgent](s, "relay_agents", g.agents[0].ID)
+		agent.Archived = true
+		return SaveDoc(s, "relay_agents", agent.ID, agent)
+	})
+	if _, err := g.app.prepareRelayRecovery(recoveryInput(others[0], "adopt"), time.Now().UnixMilli()); err == nil {
+		t.Fatal("archived node issued a recovery token")
+	}
+}
+
 // A node with a managed host firewall reports FirewallStatus on every ready
 // ACK. The prepared expectation never carries it, so recovery must compare the
 // identity fields and judge the firewall like an ordinary ACK.
