@@ -245,7 +245,10 @@ test('real server: browser permissions, admin pages, content and account flows',
     await expect(cleanup.getByRole('button',{name:'确认删除',exact:true})).toBeVisible();
     assert.equal(removals,0,'automatic preflight must not delete anything');
     await expect(cleanup.getByRole('table')).toHaveCount(0);
-    await expect(cleanup.getByText('/etc/msboost',{exact:true})).toHaveCount(0);
+    // The reviewed list is shown before the destructive click (v2.18.0).
+    await expect(cleanup.getByTestId('cleanup-items')).toContainText('确认后将删除以下 1 项');
+    await expect(cleanup.getByTestId('cleanup-items').getByText('/etc/msboost',{exact:true})).toBeVisible();
+    await expect(cleanup.getByTestId('cleanup-items').getByText('目录',{exact:true})).toBeVisible();
     await cleanup.getByLabel('服务器 IP 地址',{exact:true}).fill('203.0.113.11');
     await expect(cleanup.getByRole('button',{name:'确认删除',exact:true})).toHaveCount(0);
     await cleanup.getByRole('button',{name:'继续',exact:true}).click();

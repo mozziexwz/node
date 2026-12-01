@@ -146,6 +146,15 @@ export function Articles({ admin = false }: { admin?: boolean }) {
   }, [expanded]);
   const items = array(data, "articles"),
     current = items.find((x) => x.id === active) || items[0];
+  // A list change answers with the list (and the notice from this version
+  // on); keep the rest of what the page loaded, notably the notice editor.
+  function applyList(result: RecordData) {
+    setData((prev) => ({
+      ...(prev || {}),
+      ...result,
+      notice: result?.notice ?? prev?.notice,
+    }));
+  }
   function openEditor(article: RecordData | null) {
     editSession.current++;
     setEditorMessage("");
@@ -176,7 +185,7 @@ export function Articles({ admin = false }: { admin?: boolean }) {
       const result = await post(`/api/admin/articles/${id}/move`, {
         direction,
       });
-      setData(result);
+      applyList(result);
     } catch (e) {
       setMessage((e as Error).message);
     } finally {
@@ -197,7 +206,7 @@ export function Articles({ admin = false }: { admin?: boolean }) {
         `/api/admin/articles/${article.id}/visibility`,
         change,
       );
-      setData(result);
+      applyList(result);
     } catch (e) {
       setMessage((e as Error).message);
     } finally {
@@ -212,7 +221,7 @@ export function Articles({ admin = false }: { admin?: boolean }) {
       const result = await post(`/api/admin/articles/${article.id}/pin`, {
         pinned: !article.pinned,
       });
-      setData(result);
+      applyList(result);
     } catch (e) {
       setMessage((e as Error).message);
     } finally {

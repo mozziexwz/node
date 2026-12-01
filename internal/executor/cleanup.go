@@ -286,7 +286,9 @@ try:
             if not os.path.isdir(conf): reject()
             # Older releases have no marker; the complete unit and config layout
             # below must still prove this project's installation convention.
-            allowed={'config.json','guard.json','guard.py','managed-by','meta.json','paused','ufw-owned','firewalld-runtime-owned','firewalld-permanent-owned'}
+            # UDP markers are the exact names relay_script.go writes for a relay
+            # that also forwards UDP on the same public port.
+            allowed={'config.json','guard.json','guard.py','managed-by','meta.json','paused','ufw-owned','firewalld-runtime-owned','firewalld-permanent-owned','ufw-udp-owned','firewalld-runtime-udp-owned','firewalld-permanent-udp-owned'}
             if not set(os.listdir(conf)).issubset(allowed) or not os.path.isfile(conf+'/config.json'): reject()
             if os.path.exists(conf+'/managed-by') and read(conf+'/managed-by').strip()!='msboost-free-v1': reject()
             validate(unitpath)
@@ -307,7 +309,11 @@ try:
             validate(binary)
             if not os.path.isfile(binary): reject()
             document=json.loads(read(conf+'/config.json'))
-            if len(document.get('services',[]))!=1 or document['services'][0].get('name')!='msboost-free': reject()
+            services=document.get('services',[])
+            # Same shape relay_manage.go accepts: the TCP service, optionally one UDP service.
+            if type(services) is not list or not 1<=len(services)<=2 or services[0].get('name')!='msboost-free': reject()
+            udp_service=services[1] if len(services)==2 else None
+            if udp_service is not None and (udp_service.get('name')!='msboost-free-udp' or udp_service.get('handler',{}).get('type')!='udp' or udp_service.get('listener',{}).get('type')!='udp'): reject()
             if guarded:
                 guard_config=json.loads(read(conf+'/guard.json'))
                 if set(guard_config)!={'publicPort','backendPort'}: reject()
@@ -319,16 +325,18 @@ try:
                 port=str(port)
             else:
                 port=str(document['services'][0].get('addr','')).lstrip(':')
-            for mode in ['ufw','firewalld-runtime','firewalld-permanent']:
+            # The UDP service listens on the same public port as TCP.
+            if udp_service is not None and udp_service.get('addr')!=':'+port: reject()
+            for mode,protocol in [('ufw','tcp'),('firewalld-runtime','tcp'),('firewalld-permanent','tcp'),('ufw-udp','udp'),('firewalld-runtime-udp','udp'),('firewalld-permanent-udp','udp')]:
                 path=conf+'/'+mode+'-owned'
                 if os.path.exists(path):
                     fields=read(path).split()
-                    if mode=='ufw':
+                    if mode.startswith('ufw'):
                         if fields!=[port]: reject()
-                        firewall(port,'1','0','0','')
+                        firewall(port,'1','0','0','',protocol)
                     else:
                         if len(fields)!=2 or fields[1]!=port: reject()
-                        firewall(port,'0','1' if mode.endswith('runtime') else '0','1' if mode.endswith('permanent') else '0',fields[0])
+                        firewall(port,'0','1' if '-runtime' in mode else '0','1' if '-permanent' in mode else '0',fields[0],protocol)
             add(conf,'directory');add(unitpath,'file')
     for mode,zone,rule in firewalls: items.append({'path':mode+':'+zone+':'+rule,'kind':'firewall'})
     digest=hashlib.sha256(json.dumps([scope,records,firewalls],sort_keys=True,separators=(',',':')).encode()).hexdigest()

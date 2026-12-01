@@ -265,6 +265,18 @@ func TestContentArticleMoveAtomicAndStaleEditPreservesOrder(t *testing.T) {
 	if w.Code != 200 {
 		t.Fatal(w.Body.String())
 	}
+	// Every list change also answers with the notice, so the page that
+	// replaces its list with the answer keeps showing and editing it.
+	for _, call := range []struct{ path, body string }{{"/api/admin/articles/b/move", `{"direction":"down"}`}, {"/api/admin/articles/b/pin", `{"pinned":false}`}, {"/api/admin/articles/b/visibility", `{"published":true}`}} {
+		var body map[string]json.RawMessage
+		w := contentCall(t, mux, admin, "POST", call.path, json.RawMessage(call.body))
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &body) != nil || body["articles"] == nil || body["notice"] == nil {
+			t.Fatalf("%s answered without the notice: %d %s", call.path, w.Code, w.Body.String())
+		}
+	}
+	if w = contentCall(t, mux, admin, "POST", "/api/admin/articles/b/move", map[string]string{"direction": "up"}); w.Code != 200 {
+		t.Fatal(w.Body.String())
+	}
 	w = contentCall(t, mux, admin, "PUT", "/api/admin/articles/b", Article{Title: "updated title", Sort: 99, Published: true, Body: "new body"})
 	if w.Code != 200 {
 		t.Fatal(w.Body.String())

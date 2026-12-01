@@ -342,6 +342,17 @@ func resolvePublicTargetLike(ctx context.Context, host, like string) (string, er
 }
 
 func (e *Engine) relay(ctx context.Context, job Job, r Result) Result {
+	out := e.deployRelay(ctx, job, r)
+	if out.State != "succeeded" {
+		// The panel refuses a failed result that still carries an entry
+		// ("失败任务不能交付配置"); a rejected upload would hold both servers
+		// until the job deadline. An unfinished relay never hands one out.
+		out.Config, out.Hops = nil, nil
+	}
+	return out
+}
+
+func (e *Engine) deployRelay(ctx context.Context, job Job, r Result) Result {
 	// Only the new relay-code kind reports which server failed; older panels
 	// never issue it, so their strict result decoding never sees the field.
 	role := func(out Result, name string) Result {
@@ -382,6 +393,46 @@ func (e *Engine) relay(ctx context.Context, job Job, r Result) Result {
 	r.Hops = []Hop{{FromHost: job.Request.SSH.Host, FromPort: port, ToHost: info.TargetHost, ToPort: info.TargetPort, UDP: udp}}
 	entryHost, entryPort := job.Request.SSH.Host, port
 	relayUDP := udp
+	publicUDP := ""
+	if opts := job.Request.Verify; opts != nil {
+		reportPhase(ctx, "verify")
+		// The check proves where the relay leads, so it goes to the relay
+		// server itself: a customer front, often a domestic server with an
+		// allowlist or behind a congested border, would fail a working target.
+		// The relay port admits any source; the user's configuration still
+		// leads to the front. UDP is checked as far as the relay serves it.
+		// It runs before the customer's front is touched, so a refused target
+		// changes nothing on the user's own server.
+		checked, err := RewriteClientConfig(job.Request.ClientConfig, job.Request.SSH.Host, port)
+		if err == nil && relayUDP {
+			checked, err = WithUDPBinding(checked)
+		}
+		if err != nil {
+			return failed(r, "config", "入口配置生成失败")
+		}
+		report := e.verifier().Verify(ctx, checked, *opts)
+		if job.Request.Front == nil {
+			// Through a front the delivered entry is the front; UDP there is
+			// probed below on its own.
+			publicUDP = report.UDP
+		}
+		r.Verify = &report
+		if opts.Mode == "enforce" && (VerifyBlocks(report.Code) || report.Code == VerifyEntryUnreachable) {
+			// Nothing of a refused relay is left behind, and no entry leaves.
+			r.Config, r.Hops = nil, nil
+			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+			defer cancel()
+			if err := e.cleanupRelay(cleanupCtx, job.Request.SSH, job.ID+"r"); err != nil {
+				return role(failRemote(r, "cleanup", nil, diagnosticError("cleanup_failed")), "relay")
+			}
+			code := map[string]string{VerifyTunnelFailed: "verify_tunnel_failed", VerifyNotMSBOOST: "verify_not_msboost", VerifyEntryUnreachable: "verify_entry_unreachable"}[report.Code]
+			return role(failRemote(r, "verify", nil, diagnosticError(code)), "target")
+		}
+		if job.Request.Meta != nil {
+			// Best effort: the owner's server notes the check for its manager.
+			e.recordVerified(ctx, job.Request.SSH, job.ID+"r", report.Code)
+		}
+	}
 	if job.Request.Front != nil {
 		// The front belongs to the user. A relay code's private owner note is
 		// recorded only on the owner's server; the front keeps the user's remark.
@@ -422,52 +473,6 @@ func (e *Engine) relay(ctx context.Context, job Job, r Result) Result {
 			profile["profileName"] = job.Request.Remark
 			doc["activeProfile"] = job.Request.Remark
 			r.Config, _ = json.MarshalIndent(doc, "", "  ")
-		}
-	}
-	publicUDP := ""
-	if opts := job.Request.Verify; opts != nil {
-		reportPhase(ctx, "verify")
-		// The check proves where the relay leads, so it goes to the relay
-		// server itself: a customer front, often a domestic server with an
-		// allowlist or behind a congested border, would fail a working target.
-		// The relay port admits any source; the user's configuration still
-		// leads to the front. UDP is checked as far as the relay serves it.
-		checked := r.Config
-		if job.Request.Front != nil {
-			checked, err = RewriteClientConfig(job.Request.ClientConfig, job.Request.SSH.Host, port)
-			if err == nil && relayUDP {
-				checked, err = WithUDPBinding(checked)
-			}
-			if err != nil {
-				return failed(r, "config", "入口配置生成失败")
-			}
-		}
-		report := e.verifier().Verify(ctx, checked, *opts)
-		if job.Request.Front == nil {
-			// Through a front the delivered entry is the front; UDP there is
-			// probed below on its own.
-			publicUDP = report.UDP
-		}
-		r.Verify = &report
-		if opts.Mode == "enforce" && (VerifyBlocks(report.Code) || report.Code == VerifyEntryUnreachable) {
-			// Nothing of a refused relay is left behind on either server.
-			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
-			defer cancel()
-			if job.Request.Front != nil {
-				if err := e.cleanupRelay(cleanupCtx, *job.Request.Front, job.ID+"f"); err != nil {
-					return role(failRemote(r, "cleanup", nil, diagnosticError("cleanup_failed")), "front")
-				}
-			}
-			if err := e.cleanupRelay(cleanupCtx, job.Request.SSH, job.ID+"r"); err != nil {
-				return role(failRemote(r, "cleanup", nil, diagnosticError("cleanup_failed")), "relay")
-			}
-			r.Config, r.Hops = nil, nil
-			code := map[string]string{VerifyTunnelFailed: "verify_tunnel_failed", VerifyNotMSBOOST: "verify_not_msboost", VerifyEntryUnreachable: "verify_entry_unreachable"}[report.Code]
-			return role(failRemote(r, "verify", nil, diagnosticError(code)), "target")
-		}
-		if job.Request.Meta != nil {
-			// Best effort: the owner's server notes the check for its manager.
-			e.recordVerified(ctx, job.Request.SSH, job.ID+"r", report.Code)
 		}
 	}
 	r.State = "succeeded"

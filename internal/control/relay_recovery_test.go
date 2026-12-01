@@ -145,6 +145,50 @@ func TestRelayRecoveryReportPrepareAndExplicitFinalize(t *testing.T) {
 	}
 }
 
+// A node with a managed host firewall reports FirewallStatus on every ready
+// ACK. The prepared expectation never carries it, so recovery must compare the
+// identity fields and judge the firewall like an ordinary ACK.
+func TestRelayRecoveryAcceptsHostFirewallEvidence(t *testing.T) {
+	for _, firewall := range []string{"ready", "pending", "unknown"} {
+		t.Run(firewall, func(t *testing.T) {
+			f, snapshots := recoveryFixture(t)
+			var plans []relayruntime.V2RecoveryPlan
+			for i, snapshot := range snapshots {
+				plan, err := f.app.prepareRelayRecovery(recoveryInput(snapshot, "adopt"), time.Now().UnixMilli())
+				if err != nil {
+					t.Fatal(err)
+				}
+				in := f.requests[i]
+				in.Sequence += 100
+				in.ControlEpoch, in.AppliedRevision = plan.ControlEpoch, plan.Revision
+				in.Acks = []relayruntime.V2Ack{}
+				for _, d := range plan.Decisions {
+					if d.Command == nil {
+						continue
+					}
+					ack := v2Stopped(*d.Command)
+					if d.Command.Action == "upsert" {
+						ack = v2Ready(*d.Command)
+						ack.FirewallStatus = firewall
+					}
+					in.Acks = append(in.Acks, ack)
+				}
+				f.tokens[i] = plan.Token
+				f.requests[i] = in
+				out := f.send(t, i, in, 200)
+				if (out.Status == "ready") != (firewall == "ready") {
+					t.Fatalf("firewall %q gave recovery status %q", firewall, out.Status)
+				}
+				plans = append(plans, plan)
+			}
+			err := f.app.finalizeRelayRecovery("OLD_CONTROL_ISOLATED_AND_FINANCES_REVIEWED "+plans[0].ControlEpoch, time.Now().UnixMilli())
+			if (err == nil) != (firewall == "ready") {
+				t.Fatalf("firewall %q finalize error %v", firewall, err)
+			}
+		})
+	}
+}
+
 func TestRelayRecoveryFinalizeWaitsForUnissuedFrontSources(t *testing.T) {
 	// The node confirmed the ACL it ran before a front (entry) or hop
 	// (downstream) source change.

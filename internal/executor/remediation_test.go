@@ -125,7 +125,7 @@ func TestCleanupPythonIsolatedInventoryAndMutation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, scenario := range []string{"preview", "cleanup", "scoped-cleanup", "old-v030-cleanup", "legacy-cleanup", "credential-mismatch-load", "credential-mismatch-exec", "credential-other-name", "changed", "unknown", "symlink", "dropin", "stop-hook", "continued-hook", "propagated-stop", "also-unit", "failure-trigger", "new-section"} {
+	for _, scenario := range []string{"preview", "cleanup", "scoped-cleanup", "old-v030-cleanup", "legacy-cleanup", "credential-mismatch-load", "credential-mismatch-exec", "credential-other-name", "changed", "unknown", "symlink", "dropin", "stop-hook", "continued-hook", "propagated-stop", "also-unit", "failure-trigger", "new-section", "udp-cleanup", "udp-foreign-service"} {
 		t.Run(scenario, func(t *testing.T) {
 			root := t.TempDir()
 			write := func(path, data string) {
@@ -143,6 +143,17 @@ func TestCleanupPythonIsolatedInventoryAndMutation(t *testing.T) {
 			write(conf+"/guard.json", `{"publicPort":30001,"backendPort":30002}`)
 			write(conf+"/guard.py", freeRelayGuardPython)
 			write(conf+"/ufw-owned", "30001\n")
+			if strings.HasPrefix(scenario, "udp-") {
+				// A relay that also forwards UDP: one more service on the public
+				// port and the UDP firewall markers relay_script.go writes.
+				second := "msboost-free-udp"
+				if scenario == "udp-foreign-service" {
+					second = "other-app"
+				}
+				write(conf+"/config.json", `{"services":[{"name":"msboost-free","addr":"127.0.0.1:30002","admission":"guard"},{"name":"`+second+`","addr":":30001","handler":{"type":"udp"},"listener":{"type":"udp"}}],"admissions":[{"name":"guard","whitelist":true,"matchers":["127.0.0.1"]}]}`)
+				write(conf+"/ufw-udp-owned", "30001\n")
+				write(conf+"/firewalld-runtime-udp-owned", "public 30001\n")
+			}
 			unitText := cleanupUnitFixture(t, root, "relay")
 			if scenario == "old-v030-cleanup" || scenario == "legacy-cleanup" {
 				oldExec := "ExecStart=" + root + "/usr/local/libexec/msboost-free/gost-" + strings.Repeat("a", 64) + " -C ${CREDENTIALS_DIRECTORY}/config.json"
@@ -200,12 +211,22 @@ subprocess.run=fake_run
 				return cmd.CombinedOutput()
 			}
 			out, err := run("cleanup-preview", "")
+			if scenario == "udp-foreign-service" {
+				if err == nil || marker(out, "MSBOOST_ERROR_CODE") != "ownership_failed" {
+					t.Fatalf("foreign second service accepted: %s %v", out, err)
+				}
+				return
+			}
 			if err != nil {
 				t.Fatalf("preview: %s %v", out, err)
 			}
 			raw, _ := base64.StdEncoding.DecodeString(marker(out, "MSBOOST_CLEANUP"))
 			var report CleanupReport
-			if json.Unmarshal(raw, &report) != nil || len(report.Items) != 3 || report.Removed {
+			wantItems := 3
+			if scenario == "udp-cleanup" {
+				wantItems = 5 // directory, unit, TCP ufw, UDP ufw, UDP firewalld runtime
+			}
+			if json.Unmarshal(raw, &report) != nil || len(report.Items) != wantItems || report.Removed || !ValidCleanupReport(&report, "relay", false) {
 				t.Fatalf("invalid preview %s", out)
 			}
 			if _, err := os.Stat(filepath.Join(root, "calls")); !os.IsNotExist(err) {
@@ -262,9 +283,17 @@ subprocess.run=fake_run
 				write(unit, text)
 			}
 			out, err = run("cleanup", report.Digest)
-			if scenario == "cleanup" || scenario == "scoped-cleanup" || scenario == "old-v030-cleanup" || scenario == "legacy-cleanup" {
+			if scenario == "cleanup" || scenario == "scoped-cleanup" || scenario == "old-v030-cleanup" || scenario == "legacy-cleanup" || scenario == "udp-cleanup" {
 				if err != nil {
 					t.Fatalf("cleanup: %s %v", out, err)
+				}
+				if scenario == "udp-cleanup" {
+					calls, _ := os.ReadFile(filepath.Join(root, "calls"))
+					for _, want := range []string{`["ufw", "--force", "delete", "allow", "30001/tcp"]`, `["ufw", "--force", "delete", "allow", "30001/udp"]`, `["firewall-cmd", "--zone=public", "--remove-port=30001/udp"]`} {
+						if !strings.Contains(string(calls), want) {
+							t.Fatalf("UDP cleanup missing %s in %s", want, calls)
+						}
+					}
 				}
 				if _, err := os.Stat(filepath.Join(root, conf)); !os.IsNotExist(err) {
 					t.Fatal("owned directory remains")

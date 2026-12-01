@@ -372,6 +372,25 @@ func bindRelayRecoverySegment(s *State, command RelayV2Command) error {
 // Called only after bearer authentication, ahead of ordinary command issuance.
 // A root-prepared plan accepts observations but never performs desired-state
 // reconciliation, resource cleanup or automatic financial settlement.
+// relayRecoveryAckMatches compares a reported ACK with the prepared
+// expectation field by field. The plan never fixes FirewallStatus, which is
+// local host evidence: it follows relayV2KnownAck, so a node whose host
+// firewall reports "ready" can confirm recovery, while a ready rule whose
+// firewall is still pending or failing cannot.
+func relayRecoveryAckMatches(want, got relayruntime.V2Ack) bool {
+	if got.CommandID != want.CommandID || got.RuleID != want.RuleID || got.Generation != want.Generation || got.RuntimeHash != want.RuntimeHash || got.State != want.State {
+		return false
+	}
+	switch got.FirewallStatus {
+	case "", "ready":
+		return true
+	case "pending", "error":
+		return got.State != "ready"
+	default:
+		return false
+	}
+}
+
 func relayRecoverySync(s *State, agent *RelayAgent, in relayruntime.V2SyncRequest, out *relayruntime.V2SyncResponse, now int64) (bool, error) {
 	raw, exists := s.Docs["relay_v2_recovery_prepared"][agent.ID]
 	if !exists {
@@ -394,7 +413,7 @@ func relayRecoverySync(s *State, agent *RelayAgent, in relayruntime.V2SyncReques
 	}
 	for _, ack := range in.Acks {
 		want, ok := expected[ack.RuleID]
-		if !ok || want != ack {
+		if !ok || !relayRecoveryAckMatches(want, ack) {
 			matched = false
 		}
 		delete(expected, ack.RuleID)

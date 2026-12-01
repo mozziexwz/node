@@ -211,6 +211,7 @@ func (a *App) articleVisibility(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var out []Article
+	var notice NewsNotice
 	err = a.Store.Update(func(s *State) error {
 		v, ok := LoadDoc[Article](s, "articles", r.PathValue("id"))
 		if !ok {
@@ -229,6 +230,8 @@ func (a *App) articleVisibility(w http.ResponseWriter, r *http.Request) {
 		contentAudit(s, u.ID, "article.visibility", v.ID)
 		out = ListDocs[Article](s, "articles")
 		sortArticles(out)
+		// The page keeps showing and editing the notice after a list change.
+		notice = loadNewsNotice(s)
 		return nil
 	})
 	if err != nil {
@@ -236,7 +239,7 @@ func (a *App) articleVisibility(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	a.invalidatePublic()
-	WriteJSON(w, 200, map[string]any{"articles": out})
+	WriteJSON(w, 200, map[string]any{"articles": out, "notice": notice})
 }
 
 func sortArticles(articles []Article) {
@@ -285,6 +288,7 @@ func (a *App) moveArticle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var out []Article
+	var notice NewsNotice
 	err = a.Store.Update(func(s *State) error {
 		out = ListDocs[Article](s, "articles")
 		sortArticles(out)
@@ -321,6 +325,8 @@ func (a *App) moveArticle(w http.ResponseWriter, r *http.Request) {
 			return err
 		}
 		contentAudit(s, u.ID, "article.move."+in.Direction, r.PathValue("id"))
+		// The page keeps showing and editing the notice after a list change.
+		notice = loadNewsNotice(s)
 		return nil
 	})
 	if err != nil {
@@ -328,7 +334,7 @@ func (a *App) moveArticle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	a.invalidatePublic()
-	WriteJSON(w, 200, map[string]any{"articles": out})
+	WriteJSON(w, 200, map[string]any{"articles": out, "notice": notice})
 }
 
 // Shifting (rather than swapping endpoints) retains every other article's order.
@@ -356,6 +362,7 @@ func (a *App) pinArticle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var out []Article
+	var notice NewsNotice
 	err = a.Store.Update(func(s *State) error {
 		out = ListDocs[Article](s, "articles")
 		sortArticles(out)
@@ -387,6 +394,8 @@ func (a *App) pinArticle(w http.ResponseWriter, r *http.Request) {
 			return err
 		}
 		contentAudit(s, u.ID, "article.pin", r.PathValue("id"))
+		// The page keeps showing and editing the notice after a list change.
+		notice = loadNewsNotice(s)
 		return nil
 	})
 	if err != nil {
@@ -394,7 +403,7 @@ func (a *App) pinArticle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	a.invalidatePublic()
-	WriteJSON(w, 200, map[string]any{"articles": out})
+	WriteJSON(w, 200, map[string]any{"articles": out, "notice": notice})
 }
 func (a *App) deleteArticle(w http.ResponseWriter, r *http.Request) {
 	u, err := a.Admin(r)

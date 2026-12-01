@@ -1554,6 +1554,24 @@ export function ToolPage({
     </>
   );
 }
+// Each previewed item in words: what it is and exactly what goes. Firewall
+// entries are "ufw::PORT/PROTO" or "runtime|permanent:ZONE:PORT/PROTO".
+export function cleanupItemLabel(item: RecordData): [string, string] {
+  const path = String(item?.path || "");
+  if (item?.kind === "firewall") {
+    const [mode, zone, rule = ""] = path.split(":");
+    const [port, proto = ""] = rule.split("/");
+    const protocol = proto.toUpperCase();
+    if (mode === "ufw") return ["防火墙", `UFW 放行规则 ${port}/${protocol}`];
+    return [
+      "防火墙",
+      `firewalld ${mode === "permanent" ? "永久" : "运行时"}规则（区域 ${zone}）${port}/${protocol}`,
+    ];
+  }
+  if (item?.kind === "directory") return ["目录", path];
+  if (/\.service$/.test(path)) return ["服务", path];
+  return ["文件", path];
+}
 function CleanupPanel({
   scope,
   user,
@@ -1599,13 +1617,15 @@ function CleanupPanel({
   async function submit(remove: boolean) {
     if (checking || (remove && !ready)) return;
     const checkedPreview = preview;
-    // A final click consumes this UI confirmation, including an uncertain HTTP
-    // result. The server still enforces its single-use token, digest and host.
-    setPreview(null);
     setBusy(true);
     setError("");
     try {
+      // An SSH form error keeps the reviewed list on screen.
       const connection = await prepareSSH(ssh, setSSH);
+      // A request that is actually sent consumes this UI confirmation,
+      // including an uncertain HTTP result. The server still enforces its
+      // single-use token, digest and host.
+      setPreview(null);
       const result = await post(
         "/api/tasks",
         {
@@ -1692,6 +1712,26 @@ function CleanupPanel({
         preview.cleanup?.items?.length === 0 && (
           <p className="muted mt16">未发现需要卸载的组件。</p>
         )}
+      {ready && preview.cleanup.items.length > 0 && (
+        <div className="mt16" data-testid="cleanup-items">
+          <p>
+            确认后将删除以下 {preview.cleanup.items.length} 项（来自本次检查，未列出的不会改动）：
+          </p>
+          <ul className="cleanup-items">
+            {preview.cleanup.items.map((item: RecordData, i: number) => {
+              const [kind, detail] = cleanupItemLabel(item);
+              return (
+                <li key={i}>
+                  <Badge tone={item.kind === "firewall" ? "orange" : ""}>
+                    {kind}
+                  </Badge>{" "}
+                  <span className="mono">{detail}</span>
+                </li>
+              );
+            })}
+          </ul>
+        </div>
+      )}
       {preview &&
         ["failed", "unknown", "interrupted"].includes(preview.state) && (
           <ErrorNotice
