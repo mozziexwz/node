@@ -108,6 +108,15 @@ else
   [[ $(relay_state_location_at "$fresh_fixture/public" "$fresh_fixture/private") == "$fresh_fixture/private" ]] || test_fail 'private state selection failed'
 fi
 relay_fresh_state_manifest_at "$fresh_fixture/private" || test_fail 'real relay v2 state manifest rejected'
+# A running node also has in-flight atomic writes and, with a multi-hop TLS
+# rule, its TLS files; an in-place upgrade or fresh reset must accept them.
+printf '{}' > "$fresh_fixture/private/.relay-v2-1234567"
+printf '{}' > "$fresh_fixture/private/.msboost-7654321"
+printf 'test-only' > "$fresh_fixture/private/tls-2849163021"
+relay_fresh_state_manifest_at "$fresh_fixture/private" || test_fail 'running multi-hop TLS state manifest rejected'
+printf 'x' > "$fresh_fixture/private/tls-key.pem"
+reject relay_fresh_state_manifest_at "$fresh_fixture/private"
+command rm -- "$fresh_fixture/private/tls-key.pem" "$fresh_fixture/private/.relay-v2-1234567" "$fresh_fixture/private/.msboost-7654321" "$fresh_fixture/private/tls-2849163021"
 reject relay_fresh_reset_preflight_at "$fresh_fixture/public" "$fresh_fixture/private" "$fresh_fixture/unit" "$fresh_fixture/managed/managed-v1" 0
 # A legacy lease node has a relay-token.json but no v2 state; preserve the
 # existing explicit lease-to-keep_last migration path. A keep_last unit with a

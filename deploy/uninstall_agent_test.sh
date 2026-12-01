@@ -14,7 +14,12 @@ printf '%s\n' '{}' > "$state/relay-health.json"
 printf '%s\n' '{}' > "$state/relay-enrollment.json"
 printf '%s\n' '{}' > "$state/.msboost-1234567"
 printf '%s\n' '{}' > "$state/.relay-v2-1234567"
+# A running multi-hop TLS rule keeps its certificate, key and CA files here.
+printf '%s\n' 'test-only' > "$state/tls-2849163021"
 relay_uninstall_state_manifest "$state"
+printf '%s\n' foreign > "$state/tls-notdigits"
+if relay_uninstall_state_manifest "$state"; then echo 'accepted non-runtime tls- name' >&2; exit 1; fi
+rm -f -- "$state/tls-notdigits"
 unit=$work/relay.service
 printf '%s\n' \
   '[Unit]' 'Description=MSBOOST relay Agent' \

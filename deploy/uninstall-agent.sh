@@ -37,6 +37,9 @@ relay_uninstall_state_manifest() (
         relay_uninstall_regular "$entry" || return 1 ;;
       .msboost-*|.relay-v2-*)
         [[ $name =~ ^\.(msboost|relay-v2)-[0-9]+$ ]] && relay_uninstall_regular "$entry" || return 1 ;;
+      tls-*)
+        # TLS files of a running multi-hop TLS rule (relayruntime tls.go).
+        [[ $name =~ ^tls-[0-9]+$ ]] && relay_uninstall_regular "$entry" || return 1 ;;
       recovery.sock) [[ -S $entry ]] || return 1 ;;
       rule-*.json)
         [[ $name =~ ^rule-[a-f0-9]{48}\.json$ ]] && relay_uninstall_regular "$entry" || return 1 ;;

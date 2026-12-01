@@ -172,6 +172,12 @@ relay_fresh_state_manifest_at() (
       rule-*.json)
         # relayruntime.randomID is 24 random bytes encoded as 48 hex chars.
         [[ $name =~ ^rule-[a-f0-9]{48}\.json$ && -f $entry && $(stat -c %h -- "$entry") == 1 ]] || return 1 ;;
+      .msboost-*|.relay-v2-*)
+        # In-flight atomic writes (os.CreateTemp) of a running agent.
+        [[ $name =~ ^\.(msboost|relay-v2)-[0-9]+$ && -f $entry && $(stat -c %h -- "$entry") == 1 ]] || return 1 ;;
+      tls-*)
+        # Certificate, key and pinned CA files of a running multi-hop TLS rule.
+        [[ $name =~ ^tls-[0-9]+$ && -f $entry && $(stat -c %h -- "$entry") == 1 ]] || return 1 ;;
       *) return 1 ;;
     esac
   done
