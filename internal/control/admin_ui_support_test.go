@@ -206,6 +206,76 @@ func TestAdminSearchBoundsAndSecurity(t *testing.T) {
 	}
 }
 
+func TestUserRulesIncludesTrafficSummaryAndSinglePassLegacyCounts(t *testing.T) {
+	app, mux, admin, member := newTestControlServer(t)
+	now := time.Now().UnixMilli()
+	if err := app.Store.Update(func(s *State) error {
+		s.Settings["monitor"] = false
+		s.Users[member.ID].TrafficUsed = 6 * 1e9
+		s.Users[member.ID].TrafficTotal = 20 * 1e9
+		_ = SaveDoc(s, "routes", "rt-multi-1", Route{
+			ID: "rt-multi-1", Name: "Multi 1", Type: "tunnel", EntryAgentID: "ag-e1",
+			Exit: RouteStage{AgentIDs: []string{"ag-x1"}, Protocol: "tcp", Strategy: "round"},
+			Enabled: true,
+		})
+		_ = SaveDoc(s, "routes", "rt-multi-2", Route{
+			ID: "rt-multi-2", Name: "Multi 2", Type: "tunnel", EntryAgentID: "ag-e2",
+			Exit: RouteStage{AgentIDs: []string{"ag-x2"}, Protocol: "tcp", Strategy: "round"},
+			Enabled: true,
+		})
+		_ = SaveDoc(s, "user_rules", member.ID+":rt-multi-1", UserRule{
+			ID: "rule-legacy-1", UserID: member.ID, RouteID: "rt-multi-1", State: "active", CreatedAt: now,
+			Segments: []RelaySegment{
+				{AgentID: "ag-e1", Runtime: relayruntime.Rule{ID: "rule-legacy-1", Billing: true}},
+				{AgentID: "ag-x1", Runtime: relayruntime.Rule{ID: "rule-legacy-1", Billing: false}},
+			},
+		})
+		_ = SaveDoc(s, "user_rules", member.ID+":rt-multi-2", UserRule{
+			ID: "rule-exit-2", UserID: member.ID, RouteID: "rt-multi-2", State: "active", CreatedAt: now,
+			Segments: []RelaySegment{
+				{AgentID: "ag-e2", Runtime: relayruntime.Rule{ID: "rule-exit-2", Billing: false}},
+				{AgentID: "ag-x2", Runtime: relayruntime.Rule{ID: "rule-exit-2", Billing: true}},
+			},
+		})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Member /api/user/rules returns traffic summary even when monitor is off.
+	rec := authedRequest(t, mux, app, member, http.MethodGet, "/api/user/rules", "")
+	if rec.Code != 200 {
+		t.Fatalf("user rules status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var rulesResp struct {
+		UserTrafficUsed  int64 `json:"userTrafficUsed"`
+		UserTrafficTotal int64 `json:"userTrafficTotal"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &rulesResp); err != nil {
+		t.Fatal(err)
+	}
+	if rulesResp.UserTrafficUsed != 6*1e9 || rulesResp.UserTrafficTotal != 20*1e9 {
+		t.Fatalf("unexpected traffic summary: %+v", rulesResp)
+	}
+	// Single-pass legacy billing counts agree across overview and admin routes.
+	routesRec := authedRequest(t, mux, app, admin, http.MethodGet, "/api/admin/routes", "")
+	if routesRec.Code != 200 {
+		t.Fatalf("admin routes status=%d", routesRec.Code)
+	}
+	var routesResp struct {
+		Routes []Route `json:"routes"`
+	}
+	if err := json.Unmarshal(routesRec.Body.Bytes(), &routesResp); err != nil {
+		t.Fatal(err)
+	}
+	counts := map[string]int{}
+	for _, r := range routesResp.Routes {
+		counts[r.ID] = r.LegacyEntryBillingRuleCount
+	}
+	if counts["rt-multi-1"] != 1 || counts["rt-multi-2"] != 0 {
+		t.Fatalf("unexpected legacy counts: %+v", counts)
+	}
+}
+
 func newTestControlServer(t *testing.T) (*App, *http.ServeMux, *User, *User) {
 	t.Helper()
 	app, err := New(Config{DataDir: t.TempDir(), PublicURL: "https://panel.example.test", AdminEmail: "10000001@qq.com", AdminPassword: "TestPassword!#99"})

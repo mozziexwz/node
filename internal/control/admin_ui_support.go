@@ -40,17 +40,30 @@ func relayRuleLegacyEntryBilling(rule UserRule, route Route) bool {
 	return rule.Segments[0].Runtime.Billing && !rule.Segments[len(rule.Segments)-1].Runtime.Billing
 }
 
-func relayRouteLegacyBillingCount(s *State, route Route) int {
-	if len(relayRouteStages(route)) <= 1 {
-		return 0
-	}
-	count := 0
-	for _, rule := range ListDocs[UserRule](s, "user_rules") {
-		if rule.RouteID == route.ID && relayRuleLegacyEntryBilling(rule, route) {
-			count++
+// relayLegacyBillingCountsByRoute counts non-revoking legacy entry-billed
+// multi-hop rules per route in a single scan of user_rules.
+func relayLegacyBillingCountsByRoute(s *State, routes []Route) map[string]int {
+	multiHop := make(map[string]Route, len(routes))
+	for _, route := range routes {
+		if len(relayRouteStages(route)) > 1 {
+			multiHop[route.ID] = route
 		}
 	}
-	return count
+	counts := make(map[string]int, len(multiHop))
+	if len(multiHop) == 0 {
+		return counts
+	}
+	for _, rule := range ListDocs[UserRule](s, "user_rules") {
+		route, ok := multiHop[rule.RouteID]
+		if ok && relayRuleLegacyEntryBilling(rule, route) {
+			counts[route.ID]++
+		}
+	}
+	return counts
+}
+
+func relayRouteLegacyBillingCount(s *State, route Route) int {
+	return relayLegacyBillingCountsByRoute(s, []Route{route})[route.ID]
 }
 
 func relaySegmentStageRole(rule UserRule, route Route, index int) string {
