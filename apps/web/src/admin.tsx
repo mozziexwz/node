@@ -2308,8 +2308,10 @@ export function AdminRules() {
                       )}
                     </div>,
                     seg.allowedSourcesSummary || "—",
-                    seg.runtime.listenPort,
-                    `${seg.runtime.rateMbps} Mbps`,
+                    seg.runtime?.listenPort ?? "—",
+                    seg.runtime?.rateMbps != null
+                      ? `${seg.runtime.rateMbps} Mbps`
+                      : "—",
                     (
                       {
                         ready: "已确认",
