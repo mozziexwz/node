@@ -31,7 +31,7 @@ for arch in amd64 arm64; do
   }
 done
 # A bundle of an earlier version left here would be published with this one.
-rm -f -- "$out"/msboost-deploy-*.tar.gz "$out/SHA256SUMS" "$out/SHA256SUMS.tmp"
+rm -f -- "$out"/msboost-deploy-*.tar.gz "$out/SHA256SUMS" "$out/SHA256SUMS.tmp" "$out/SHA256SUMS.sig" "$out/SHA256SUMS.sig.tmp"
 # Only reviewed, committed sources enter the bundle; no local .env, data or tools.
 git archive --format=tar HEAD | gzip -n > "$out/msboost-deploy-${version}.tar.gz"
 cp deploy/install-agent.sh "$out/install-agent.sh"
@@ -46,3 +46,11 @@ done
   sha256sum "msboost-deploy-${version}.tar.gz" install-agent.sh msboost-agent-linux-amd64 msboost-agent-linux-arm64 msboost-restore-linux-amd64 msboost-restore-linux-arm64 msboost-image-linux-amd64.tar.gz msboost-image-linux-arm64.tar.gz > SHA256SUMS.tmp
   mv -f -- SHA256SUMS.tmp SHA256SUMS
 )
+if [[ -n ${MSBOOST_RELEASE_SIGNING_KEY:-} ]]; then
+  go run ./cmd/release-sign sign --version "$version" --sums "$out/SHA256SUMS" --out "$out/SHA256SUMS.sig.tmp"
+  mv -f -- "$out/SHA256SUMS.sig.tmp" "$out/SHA256SUMS.sig"
+  go run ./cmd/release-sign verify --version "$version" --sums "$out/SHA256SUMS" --sig "$out/SHA256SUMS.sig"
+elif [[ ${MSBOOST_REQUIRE_RELEASE_SIGNATURE:-0} == 1 ]]; then
+  printf 'Missing MSBOOST_RELEASE_SIGNING_KEY for signed release publication.\n' >&2
+  exit 1
+fi
