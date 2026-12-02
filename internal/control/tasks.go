@@ -1726,6 +1726,7 @@ func (t *TaskService) listExecutors(w http.ResponseWriter, r *http.Request) {
 	now := time.Now().UnixMilli()
 	var rows []ExecutorRecord
 	out := []executorAdminView{}
+	var upgradeMeta map[string]any
 	_ = t.app.Store.View(func(s *State) error {
 		rows = ListDocs[ExecutorRecord](s, "executors")
 		t.mu.Lock()
@@ -1746,9 +1747,10 @@ func (t *TaskService) listExecutors(w http.ResponseWriter, r *http.Request) {
 				LatestUpgrade:    latest,
 			})
 		}
+		upgradeMeta = t.app.agentUpgradeListMetaLocked(s, "executor")
 		return nil
 	})
-	WriteJSON(w, 200, map[string]any{"executors": out})
+	WriteJSON(w, 200, map[string]any{"executors": out, "agentUpgrade": upgradeMeta})
 }
 func (t *TaskService) addExecutor(w http.ResponseWriter, r *http.Request) {
 	if _, err := t.app.Admin(r); err != nil {
