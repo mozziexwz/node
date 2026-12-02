@@ -352,12 +352,12 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 
 // validateVersionTransition distinguishes on-disk binary version from the
 // caller's running version:
-// - When the caller is executing the current on-disk binary (!peer.ExeReplaced),
-//   the on-disk version IS the caller's version; target must be strictly greater.
-// - When the other role on a dual-role host already replaced the shared binary
-//   (peer.ExeReplaced), the caller is still running an older unlinked inode;
-//   allow targetVersion > runningVersion AND targetVersion >= diskVersion so the
-//   second role can catch up without ever downgrading the shared disk binary.
+//   - When the caller is executing the current on-disk binary (!peer.ExeReplaced),
+//     the on-disk version IS the caller's version; target must be strictly greater.
+//   - When the other role on a dual-role host already replaced the shared binary
+//     (peer.ExeReplaced), the caller is still running an older unlinked inode;
+//     allow targetVersion > runningVersion AND targetVersion >= diskVersion so the
+//     second role can catch up without ever downgrading the shared disk binary.
 func (s *Server) validateVersionTransition(ctx context.Context, peer PeerIdentity, req TriggerRequest) (fromVersion, errCode, errMsg string) {
 	diskVer, err := s.cfg.DiskVersion(ctx)
 	if err != nil {

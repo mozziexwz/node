@@ -76,3 +76,10 @@ Relay 只支持 `keep_last`：面板离线时保留最后确认配置。新版�
 - 运行中的多级 TLS 中转会在状态目录保留 `tls-<数字>` 证书文件，并在原子写入时产生 `.msboost-<数字>`、`.relay-v2-<数字>` 临时文件。原地升级、全新重置、清理和卸载现在都接受这些文件（必须是单链接普通文件）。**多级 TLS 节点请先使用 v2.18.0 的 `install-agent.sh` 再原地升级。**
 - 首次安装失败时可以正常回滚：只有安装前已有的 v2 证据，或新 Agent 已写入的 v2 状态，才会阻止回滚；本次安装自己写入的 keep_last 单元不算。防火墙维护组件随 Agent 一起恢复或删除。
 - 防火墙维护单元已删除、只剩程序时，卸载和清理仍会先用该程序清理本项目规则，再删除程序。
+
+## v2.20.0 补充：执行机原地升级与面板一键升级
+
+- **执行机原地升级与诊断**：已部署执行机不再需要重新生成令牌重装，可直接在执行机 VPS 上运行后台提供的保留配置升级命令（`--capability executor --upgrade-in-place`，仅支持 `>= v2.20.0`）和只读诊断命令（`--capability executor --diagnose`）。安装器使用同目录临时文件原子替换 `/usr/local/bin/msboost-agent`，避免同机双角色并发 `ETXTBSY`，并在重启后 30 秒内通过 `--capability executor-health` 校验当前进程心跳状态，失败自动回滚。
+- **本机受限更新器**：`install-agent.sh` 在安装或原地升级任一角色时自动部署 `msboost-agent-updater.socket`、`msboost-agent-updater.service` 与 `/usr/local/libexec/msboost-agent/agent-updater`，在任何变更前先执行 `--capability agent-updater --self-test`，并将本机只读状态写入 `/var/lib/msboost-agent-updater/status-<role>.json`。业务服务 `msboost-executor` 与 `msboost-relay` 的 `DynamicUser=true`、`ProtectSystem=strict` 沙箱保持不变。
+- **旧节点一次性迁移**：低于 v2.20.0 的存量执行机与中转节点需先通过 SSH 执行一次原地升级装好本机更新器；之后若管理员在「系统设置 → 节点维护 → Agent 一键升级」开启开关（默认关闭），即可在后台点击「一键升级」或开启「批量顺序升级」（每次仅升一台，遇错自动暂停）。
+- **兼容接口与清理**：本机更新器通过固定接口 `install-agent.sh --updater-upgrade --capability <role> --agent <path> --agent-sha256 <sha>` 调用目标版本安装脚本，不再硬编码 GOST 版本或覆盖本机控制面地址。卸载或清理单个角色时，仅当本机不再剩余另一个受管角色时才移除 `msboost-agent-updater` 单元、程序与状态目录。

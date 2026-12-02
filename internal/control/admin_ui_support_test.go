@@ -215,12 +215,12 @@ func TestUserRulesIncludesTrafficSummaryAndSinglePassLegacyCounts(t *testing.T) 
 		s.Users[member.ID].TrafficTotal = 20 * 1e9
 		_ = SaveDoc(s, "routes", "rt-multi-1", Route{
 			ID: "rt-multi-1", Name: "Multi 1", Type: "tunnel", EntryAgentID: "ag-e1",
-			Exit: RouteStage{AgentIDs: []string{"ag-x1"}, Protocol: "tcp", Strategy: "round"},
+			Exit:    RouteStage{AgentIDs: []string{"ag-x1"}, Protocol: "tcp", Strategy: "round"},
 			Enabled: true,
 		})
 		_ = SaveDoc(s, "routes", "rt-multi-2", Route{
 			ID: "rt-multi-2", Name: "Multi 2", Type: "tunnel", EntryAgentID: "ag-e2",
-			Exit: RouteStage{AgentIDs: []string{"ag-x2"}, Protocol: "tcp", Strategy: "round"},
+			Exit:    RouteStage{AgentIDs: []string{"ag-x2"}, Protocol: "tcp", Strategy: "round"},
 			Enabled: true,
 		})
 		_ = SaveDoc(s, "user_rules", member.ID+":rt-multi-1", UserRule{

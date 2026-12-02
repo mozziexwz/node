@@ -103,3 +103,10 @@ v0.2.4 的历史安装行为是显式选择 keep_last；当前新装默认 keep_
 - 节点规则目录满时只跳过新规则，已有规则的停止命令照常执行。
 - 节点对未放行来源的拒绝按规则和协议限频记录日志（每 30 秒最多一行，含累计次数和最近来源），不上报控制面。
 - 快速暂停后恢复时，即使运行配置哈希不变，也会重新下发新版本号（`issuedVersion`），节点按元数据更新处理，不重启连接。v2.17.0 及更早下发的规则段没有 `issuedVersion`（为 0），视为版本未知：升级后节点第一次同步时，运行中的存量规则各补发一次当前版本，之后记录版本、不再重复下发。
+
+## v2.20.0 补充：面板一键升级协商与门禁
+
+- 中转节点仅在本机受限更新器套接字存在时于 `/api/relay-agent/v2/sync` 上报 `agent_upgrade_v1` 能力。面板仅在 HTTP 响应头返回 `X-MSBOOST-Agent-Upgrade: 1`，**不改动 `V2SyncResponse` JSON 结构**，确保旧版或新版 `strictV2JSON` 严格解码完全兼容。
+- 升级控制走独立通道 `POST /api/relay-agent/v2/upgrade-sync`（需 Bearer 令牌且核验 `agentId` 归属）。处于 `recovery_required` 或 `accounting_degraded` 的节点严禁批准一键升级（`installApproved` 恒为 `false`，但仍允许回报本地状态文件）。
+- 发起单台或批量中转节点升级必须显式传 `acknowledgeRestart: true`；升级重启会短暂中断现有连接（约 2–5 秒），验收失败自动回滚。
+- 整站停站备份预检（`backupPausePreflight`）新增 `agent_upgrade_in_progress` 阻断项：只要任意执行机或中转节点存在 `queued`/`draining`/`downloading`/`installing`/`timeout_unknown` 升级任务，一律拒绝停站备份，直至升级终结或人工核实解除。
