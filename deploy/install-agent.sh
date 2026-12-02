@@ -28,14 +28,16 @@ HELP
 }
 fail() { printf '错误：%s\n' "$*" >&2; exit 1; }
 step() { printf '\n  → %s\n' "$*" >&2; }
+DEFAULT_GOST_VERSION=3.3.0
 install_agent_parse_args() {
-capability=''; server=''; agent_file=''; agent_sha=''; token_file=''; gost_version=''; offline_policy=''; offline_policy_set=0; acknowledge_restart=0; fresh_reset=0; upgrade_in_place=0
+capability=''; server=''; agent_file=''; agent_sha=''; token_file=''; gost_version=''; offline_policy=''; offline_policy_set=0; acknowledge_restart=0; fresh_reset=0; upgrade_in_place=0; updater_upgrade=0
 while (( $# )); do
   case "$1" in
     --help|-h) usage; exit 0 ;;
     --acknowledge-relay-restart) acknowledge_restart=1; shift ;;
     --fresh-reset) fresh_reset=1; shift ;;
     --upgrade-in-place) upgrade_in_place=1; shift ;;
+    --updater-upgrade) updater_upgrade=1; upgrade_in_place=1; shift ;;
     --capability|--server|--agent|--agent-sha256|--token-file|--gost-version|--offline-policy)
       (( $# >= 2 )) || fail "缺少 $1 参数"
       case "$1" in
@@ -52,13 +54,24 @@ while (( $# )); do
   esac
 done
 [[ "$capability" == executor || "$capability" == relay ]] || fail '请选择 executor（控制执行机）或 relay（中转节点）。'
+if (( updater_upgrade )); then
+  [[ $fresh_reset == 0 && -z $token_file ]] || fail '--updater-upgrade 不接受 --token-file 或 --fresh-reset。'
+  [[ -n $gost_version ]] || gost_version=$DEFAULT_GOST_VERSION
+  if [[ $capability == relay ]]; then
+    [[ -n $offline_policy ]] || offline_policy=keep_last
+    acknowledge_restart=1
+  else
+    [[ $offline_policy_set == 0 && $acknowledge_restart == 0 ]] || fail '执行机 --updater-upgrade 不接受中转参数。'
+  fi
+fi
 if [[ $capability == relay ]]; then
   [[ -n $offline_policy ]] || offline_policy=keep_last
   [[ $offline_policy == keep_last ]] || fail '新版中转仅支持 keep_last，请先迁移旧节点。'
   [[ $fresh_reset == 0 || ( $offline_policy == keep_last && $acknowledge_restart == 1 ) ]] || fail '全新重置中转节点需要 keep_last，并同时传 --acknowledge-relay-restart 明确确认旧连接将断开。'
   [[ $upgrade_in_place == 0 || ( $fresh_reset == 0 && $offline_policy == keep_last && $acknowledge_restart == 1 && -z $token_file ) ]] || fail '原地升级仅用于已有 keep_last 中转节点：须传 --acknowledge-relay-restart，且不得传新注册令牌、--fresh-reset 或 lease。'
 else
-  [[ $offline_policy_set == 0 && $acknowledge_restart == 0 && $fresh_reset == 0 && $upgrade_in_place == 0 ]] || fail '中转离线策略、重启确认、原地升级和全新重置只适用于 relay。'
+  [[ $offline_policy_set == 0 && $acknowledge_restart == 0 && $fresh_reset == 0 ]] || fail '中转离线策略、重启确认和全新重置只适用于 relay。'
+  [[ $upgrade_in_place == 0 || -z $token_file ]] || fail '执行机原地升级保留原令牌，不得同时传 --token-file。'
   offline_policy=lease
 fi
 [[ $offline_policy == lease || $offline_policy == keep_last ]] || fail 'offline-policy 仅允许 lease 或 keep_last。'
@@ -264,6 +277,93 @@ relay_in_place_upgrade_preflight_at() {
   relay_upgrade_identity=$state_id
 }
 
+relay_env_server_url_at() {
+  local old_env=$1 line found='' count=0
+  [[ -f $old_env && ! -L $old_env && $(stat -c '%u:%a:%h' -- "$old_env") == 0:600:1 ]] || fail '旧 Relay 环境文件权限或所有权不可信，拒绝自动升级。'
+  while IFS= read -r line || [[ -n $line ]]; do
+    case "$line" in
+      MSBOOST_SERVER_URL=*)
+        found=${line#MSBOOST_SERVER_URL=}
+        [[ $found =~ ^https://[A-Za-z0-9][A-Za-z0-9.-]*(:[0-9]{1,5})?$ ]] || fail '旧 Relay 环境文件面板地址无效，拒绝自动升级。'
+        ((count+=1)) ;;
+    esac
+  done < "$old_env"
+  [[ $count == 1 ]] || fail '旧 Relay 环境文件缺少唯一面板地址，拒绝自动升级。'
+  printf '%s\n' "$found"
+}
+
+executor_unit_is_managed() {
+  local line section='' count=0 role=0 state_path=0 gost_path=0 dynamic=0 env_ok=0 i
+  local -a words=()
+  [[ -f $1 && ! -L $1 ]] || return 1
+  while IFS= read -r line || [[ -n $line ]]; do
+    [[ $line != *$'\r'* && $line != *\\ ]] || return 1
+    [[ $line != \#* && $line != \;* && -n $line ]] || continue
+    if [[ $line == \[*\] ]]; then section=$line; continue; fi
+    if [[ $line =~ ^[[:space:]]*ExecStart[[:space:]]*= && $line != ExecStart=* ]]; then return 1; fi
+    if [[ $section == '[Service]' ]]; then
+      case "$line" in
+        DynamicUser=true) dynamic=1 ;;
+        EnvironmentFile=/etc/msboost-executor.env) env_ok=1 ;;
+        ExecStart=*)
+          ((count+=1)); [[ $count == 1 ]] || return 1
+          read -r -a words <<< "${line#ExecStart=}"
+          [[ ${words[0]:-} == /usr/local/bin/msboost-agent ]] || return 1
+          for ((i=1; i<${#words[@]}; i+=2)); do
+            (( i+1 < ${#words[@]} )) || return 1
+            case ${words[i]} in
+              --capability) [[ ${words[i+1]} == executor && $role == 0 ]] || return 1; role=1 ;;
+              --state-dir) [[ $state_path == 0 && ${words[i+1]} == /var/lib/msboost-relay ]] || return 1; state_path=1 ;;
+              --gost-binary) [[ $gost_path == 0 && ${words[i+1]} == /usr/local/libexec/msboost-agent/gost-v3.3.0 ]] || return 1; gost_path=1 ;;
+              *) return 1 ;;
+            esac
+          done ;;
+      esac
+    fi
+  done < "$1"
+  [[ $count == 1 && $role == 1 && $state_path == 1 && $gost_path == 1 && $dynamic == 1 && $env_ok == 1 ]]
+}
+
+# In-place executor upgrade preserves the existing registered token and slots
+# from /etc/msboost-executor.env without requiring a new token file.
+executor_in_place_upgrade_preflight_at() {
+  local old_unit=$1 marker=$2 old_env=$3 expected_server=$4
+  local line origin_count=0 token_count=0 found_server='' found_token=''
+  executor_upgrade_server=''; executor_upgrade_token=''
+  [[ -f $marker && ! -L $marker && $(< "$marker") == MSBOOST_AGENT_MANAGED_V1 && $(stat -c '%u:%h' -- "$marker") == 0:1 ]] || fail '旧 Agent 无可信受管标记，拒绝原地升级。'
+  [[ -f $old_unit && ! -L $old_unit && $(stat -c '%u:%h' -- "$old_unit") == 0:1 ]] || fail '旧执行机单元所有权不可信，拒绝原地升级。'
+  executor_unit_is_managed "$old_unit" || fail '旧执行机单元不是受管形态，拒绝原地升级。'
+  [[ -f $old_env && ! -L $old_env && $(stat -c '%u:%a:%h' -- "$old_env") == 0:600:1 ]] || fail '旧执行机环境文件权限或所有权不可信，拒绝原地升级。'
+  while IFS= read -r line || [[ -n $line ]]; do
+    case "$line" in
+      MSBOOST_SERVER_URL=*)
+        found_server=${line#MSBOOST_SERVER_URL=}
+        [[ $found_server =~ ^https://[A-Za-z0-9][A-Za-z0-9.-]*(:[0-9]{1,5})?$ ]] || fail '旧执行机环境文件面板地址无效，拒绝原地升级。'
+        ((origin_count+=1)) ;;
+      MSBOOST_EXECUTOR_TOKEN=*)
+        found_token=${line#MSBOOST_EXECUTOR_TOKEN=}
+        (( ${#found_token} >= 32 && ${#found_token} <= 256 )) && [[ $found_token =~ ^[A-Za-z0-9_-]+$ ]] || fail '旧执行机环境文件令牌格式异常，拒绝原地升级。'
+        ((token_count+=1)) ;;
+      MSBOOST_EXECUTOR_SLOTS=[1-8]) ;;
+      GOST_AMD64_URL=*|GOST_AMD64_SHA256=*|GOST_ARM64_URL=*|GOST_ARM64_SHA256=*|GOST_AMD64_BIN_SHA256=*|GOST_ARM64_BIN_SHA256=*) ;;
+      *) fail '旧执行机环境文件含未识别字段，拒绝原地升级。' ;;
+    esac
+  done < "$old_env"
+  [[ $origin_count == 1 && $token_count == 1 ]] || fail '旧执行机环境文件缺少面板地址或执行机令牌，拒绝原地升级。'
+  if [[ -n $expected_server && $found_server != "$expected_server" ]]; then
+    fail '旧执行机环境文件的控制面地址与请求不一致，拒绝原地升级。'
+  fi
+  executor_upgrade_server=$found_server
+  executor_upgrade_token=$found_token
+}
+
+atomic_install_file() {
+  local mode=$1 src=$2 dst=$3 tmp
+  tmp="${dst}.msboost-tmp.$$"
+  install -m "$mode" "$src" "$tmp"
+  mv -f -- "$tmp" "$dst"
+}
+
 relay_migration_preflight() {
   local role=$1 policy=$2 active=$3 acknowledged=$4 candidate=$5 evidence=0
   relay_v2_evidence && evidence=1 || true
@@ -333,7 +433,15 @@ install_agent_cleanup() {
     local key destination
     for key in binary environment unit; do
       case "$key" in binary) destination=$binary ;; environment) destination=$envfile ;; unit) destination=$unitfile ;; esac
-      if [[ -f "$backup/$key" ]]; then cp -p -- "$backup/$key" "$destination"; else rm -f -- "$destination"; fi
+      if [[ -f "$backup/$key" ]]; then
+        if [[ $key == binary ]]; then
+          cp -p -- "$backup/$key" "${destination}.msboost-rollback.$$" && mv -f -- "${destination}.msboost-rollback.$$" "$destination"
+        else
+          cp -p -- "$backup/$key" "$destination"
+        fi
+      else
+        rm -f -- "$destination"
+      fi
     done
     systemctl daemon-reload >/dev/null 2>&1 || true
     case "$previous_enable_state" in
@@ -384,9 +492,11 @@ export LC_ALL=C
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 install_agent_parse_args "$@"
 step '检查参数、系统与私有令牌文件'
-[[ "$server" =~ ^https://[A-Za-z0-9][A-Za-z0-9.-]*(:[0-9]{1,5})?$ ]] || fail '请填写 HTTPS 域名地址，不要包含凭据、路径或查询参数。'
+if (( ! updater_upgrade )) || [[ -n $server ]]; then
+  [[ "$server" =~ ^https://[A-Za-z0-9][A-Za-z0-9.-]*(:[0-9]{1,5})?$ ]] || fail '请填写 HTTPS 域名地址，不要包含凭据、路径或查询参数。'
+fi
 [[ "$agent_sha" =~ ^[a-fA-F0-9]{64}$ ]] || fail '必须通过 --agent-sha256 指定校验值。'
-[[ "$gost_version" == 3.3.0 ]] || fail '必须指定 --gost-version 3.3.0；不使用 latest。'
+[[ "$gost_version" == "$DEFAULT_GOST_VERSION" ]] || fail "必须指定 --gost-version ${DEFAULT_GOST_VERSION}；不使用 latest。"
 [[ -f "$agent_file" && ! -L "$agent_file" ]] || fail 'Agent 程序必须是普通文件，不能是符号链接。'
 if (( ! upgrade_in_place )); then
   [[ -f "$token_file" && ! -L "$token_file" ]] || fail '请提供私有的普通 --token-file 文件。'
@@ -432,10 +542,17 @@ fi
 relay_reset_state=''; relay_reset_moved=0
 if [[ $capability == relay ]]; then
   if (( upgrade_in_place )); then
+    if (( updater_upgrade )) && [[ -z $server ]]; then
+      server=$(relay_env_server_url_at "$envfile")
+    fi
     relay_in_place_upgrade_preflight_at /var/lib/msboost-relay /var/lib/private/msboost-relay "$unitfile" "$managed/managed-v1" "$envfile" "$server"
   else
     relay_fresh_reset_preflight_at /var/lib/msboost-relay /var/lib/private/msboost-relay "$unitfile" "$managed/managed-v1" "$fresh_reset"
   fi
+elif (( upgrade_in_place )); then
+  executor_in_place_upgrade_preflight_at "$unitfile" "$managed/managed-v1" "$envfile" "$server"
+  server=$executor_upgrade_server
+  token=$executor_upgrade_token
 fi
 backup=''; mutation=0; committed=0; was_active=0
 firewall_mutation=0; firewall_was_active=0; firewall_was_enabled=0
@@ -537,7 +654,12 @@ EOF
 if [[ "$capability" == executor ]]; then
   # ProtectSystem=strict leaves no writable path for the GOST push cache;
   # systemd creates this private directory and passes CACHE_DIRECTORY.
-  printf '%s\n' 'CacheDirectory=msboost-executor' 'CacheDirectoryMode=0700' >> "$stage/unit"
+  printf '%s\n' \
+    'CacheDirectory=msboost-executor' \
+    'CacheDirectoryMode=0700' \
+    'RuntimeDirectory=msboost-executor' \
+    'RuntimeDirectoryMode=0700' \
+    'Environment=MSBOOST_EXECUTOR_HEALTH=/run/msboost-executor/executor-health.json' >> "$stage/unit"
 fi
 if [[ "$capability" == relay ]]; then
   cat > "$stage/firewall-unit" <<'FIREWALL'
@@ -605,6 +727,8 @@ if [[ $capability == relay ]]; then
   else
     relay_fresh_reset_preflight_at /var/lib/msboost-relay /var/lib/private/msboost-relay "$unitfile" "$managed/managed-v1" "$fresh_reset"
   fi
+elif (( upgrade_in_place )); then
+  executor_in_place_upgrade_preflight_at "$unitfile" "$managed/managed-v1" "$envfile" "$server"
 fi
 if [[ -n $relay_reset_state ]]; then
   [[ $relay_reset_state == /var/lib/msboost-relay || $relay_reset_state == /var/lib/private/msboost-relay ]] || fail '拒绝移动非受管状态路径。'
@@ -631,13 +755,13 @@ else
 fi
 install -d -m 0755 "$managed"
 printf 'MSBOOST_AGENT_MANAGED_V1\n' > "$managed/managed-v1"
-if [[ "$capability" == relay ]]; then install -m 0755 "$stage/gost" "$managed/gost-v3.3.0"; fi
-install -m 0755 "$stage/msboost-agent" "$binary"
+if [[ "$capability" == relay ]]; then atomic_install_file 0755 "$stage/gost" "$managed/gost-v3.3.0"; fi
+atomic_install_file 0755 "$stage/msboost-agent" "$binary"
 install -m 0600 "$stage/environment" "$envfile"
 install -m 0644 "$stage/unit" "$unitfile"
 if [[ $capability == relay ]]; then
   firewall_mutation=1
-  install -m 0755 "$stage/msboost-agent" "$managed/relay-firewall"
+  atomic_install_file 0755 "$stage/msboost-agent" "$managed/relay-firewall"
   install -m 0644 "$stage/firewall-unit" "$firewall_unit"
 fi
 systemctl daemon-reload
@@ -667,6 +791,18 @@ if [[ $capability == relay ]]; then
   if (( upgrade_in_place )); then
     upgraded_id=$(grep -oE '"agentId":"[A-Za-z0-9_.:-]+"' "$relay_upgrade_state/relay-v2-state.json" | head -n 1) || true
     [[ -n $upgraded_id && $upgraded_id == "$relay_upgrade_identity" ]] || fail '原地升级后 Relay 身份发生变化；已停止新服务并尝试回滚，请检查私有备份和后台状态。'
+  fi
+else
+  exec_healthy=0
+  for attempt in $(seq 1 30); do
+    systemctl is-active --quiet "$unit" || fail '执行机 Agent 在启动验收期间退出，将尝试回滚。'
+    exec_current_invocation=$(systemctl show "$unit" -p InvocationID --value)
+    if "$binary" --capability executor-health --state-dir /run/msboost-executor --server "$server" --health-invocation "$exec_current_invocation" 2> "$stage/health-error"; then exec_healthy=1; break; fi
+    sleep 1
+  done
+  if (( ! exec_healthy )); then
+    "$binary" --capability executor-health --state-dir /run/msboost-executor --server "$server" --health-invocation "$exec_current_invocation" || true
+    fail '本次执行机进程未完成认证心跳验收，已尝试回滚到原版本；请检查令牌与面板连通性。'
   fi
 fi
 committed=1

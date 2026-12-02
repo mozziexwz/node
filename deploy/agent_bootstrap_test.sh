@@ -51,6 +51,14 @@ grep -qx -- '--offline-policy' "$AGENT_TEST_TRACE" || fail 'offline policy optio
 grep -qx keep_last "$AGENT_TEST_TRACE" || fail 'keep_last not forwarded'
 grep -qx -- '--acknowledge-relay-restart' "$AGENT_TEST_TRACE" || fail 'maintenance acknowledgement missing'
 rm -- "$AGENT_TEST_TRACE"
+bash "$TEST_REPO/agent.sh" --capability executor --server https://panel.example.com --version v9.8.7 --upgrade-in-place > "$TEST_WORK/executor-upgrade.log" 2>&1 || fail 'executor in-place upgrade forwarding failed'
+grep -qx executor "$AGENT_TEST_TRACE" || fail 'executor in-place capability missing'
+grep -qx -- '--upgrade-in-place' "$AGENT_TEST_TRACE" || fail 'executor in-place flag missing'
+! grep -qx -- '--token-file' "$AGENT_TEST_TRACE" || fail 'executor in-place forwarded token file'
+rm -- "$AGENT_TEST_TRACE"
+if AGENT_TEST_RELEASE=v2.19.0 bash "$TEST_REPO/agent.sh" --capability executor --server https://panel.example.com --version v2.19.0 --upgrade-in-place > "$TEST_WORK/executor-old-upgrade.log" 2>&1; then fail 'executor in-place upgrade accepted pre-v2.20.0'; fi
+grep -Fq '仅支持 v2.20.0 或更新版本' "$TEST_WORK/executor-old-upgrade.log" || fail 'executor old in-place upgrade hit wrong guard'
+[[ ! -f $AGENT_TEST_TRACE ]] || fail 'executor old in-place upgrade ran installer'
 if bash "$TEST_REPO/agent.sh" --capability executor --offline-policy keep_last > "$TEST_WORK/wrong-role.log" 2>&1; then fail 'executor accepted relay policy'; fi
 if bash "$TEST_REPO/agent.sh" --capability relay --offline-policy unknown > "$TEST_WORK/wrong-policy.log" 2>&1; then fail 'unknown policy accepted'; fi
 [[ ! -f $AGENT_TEST_TRACE ]] || fail 'invalid policy ran installer'

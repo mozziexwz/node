@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -47,6 +48,9 @@ func ParseExecutorSlots(value string) (int, error) {
 type RunOptions struct {
 	// Slots is the number of normal work loops (1–MaxExecutorSlots).
 	Slots int
+	// HealthPath, when set, receives an atomic JSON checkpoint after each
+	// heartbeat attempt for local install/upgrade health verification.
+	HealthPath string
 }
 
 // Sent on every authenticated poll/heartbeat, not inferred from a release
@@ -118,12 +122,13 @@ func RunWithOptions(ctx context.Context, serverURL, token string, engine *Engine
 		engine = NewEngine()
 	}
 	c := &executorClient{
-		client:  &http.Client{Timeout: 35 * time.Second, CheckRedirect: func(req *http.Request, via []*http.Request) error { return http.ErrUseLastResponse }},
-		base:    strings.TrimRight(serverURL, "/"),
-		token:   token,
-		engine:  engine,
-		slots:   opts.Slots,
-		pending: map[string]string{},
+		client:     &http.Client{Timeout: 35 * time.Second, CheckRedirect: func(req *http.Request, via []*http.Request) error { return http.ErrUseLastResponse }},
+		base:       strings.TrimRight(serverURL, "/"),
+		token:      token,
+		engine:     engine,
+		slots:      opts.Slots,
+		healthPath: opts.HealthPath,
+		pending:    map[string]string{},
 	}
 	// Claims and heartbeats stop on revocation; executing jobs and result
 	// deliveries keep the parent context so nothing in flight is cut off.
@@ -152,6 +157,7 @@ type executorClient struct {
 	token      string
 	engine     *Engine
 	slots      int
+	healthPath string
 	stopClaims context.CancelFunc
 	revoked    atomic.Bool
 	// quick is true while the panel's last response offered the quick lane.
@@ -196,14 +202,39 @@ func (c *executorClient) revoke() {
 // heartbeats sends one at start, so the quick lane is known within a second,
 // then every 20 seconds: one empty heartbeat, or one per result awaiting ACK.
 func (c *executorClient) heartbeats(ctx context.Context) {
-	send := func(status map[string]any) {
+	recordHealth := func(status string) {
+		if c.healthPath == "" {
+			return
+		}
+		_ = writeExecutorHealth(c.healthPath, ExecutorHealth{
+			InvocationID: os.Getenv("INVOCATION_ID"),
+			ServerURL:    c.base,
+			Version:      buildinfo.Version,
+			Status:       status,
+			ObservedAt:   time.Now().UnixMilli(),
+		})
+	}
+	send := func(status map[string]any) bool {
 		body, _ := json.Marshal(status)
 		response, err := c.client.Do(c.request(ctx, http.MethodPost, "/api/executor/heartbeat", body))
 		if err != nil {
-			return
+			recordHealth("sync_error")
+			return false
 		}
 		c.observeLanes(response)
+		code := response.StatusCode
 		response.Body.Close()
+		switch code {
+		case http.StatusOK, http.StatusNoContent:
+			recordHealth("online")
+			return true
+		case http.StatusUnauthorized, http.StatusForbidden, http.StatusConflict:
+			recordHealth("auth_error")
+			return false
+		default:
+			recordHealth("sync_error")
+			return false
+		}
 	}
 	for {
 		c.mu.Lock()
@@ -212,13 +243,20 @@ func (c *executorClient) heartbeats(ctx context.Context) {
 			waiting[id] = lease
 		}
 		c.mu.Unlock()
+		ok := true
 		if len(waiting) == 0 {
-			send(map[string]any{})
+			ok = send(map[string]any{})
 		}
 		for id, lease := range waiting {
-			send(map[string]any{"taskId": id, "lease": lease, "waitingResult": true})
+			if !send(map[string]any{"taskId": id, "lease": lease, "waitingResult": true}) {
+				ok = false
+			}
 		}
-		if !waitContext(ctx, 20*time.Second) {
+		wait := 20 * time.Second
+		if !ok {
+			wait = 5 * time.Second
+		}
+		if !waitContext(ctx, wait) {
 			return
 		}
 	}
