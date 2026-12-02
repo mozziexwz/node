@@ -28,6 +28,7 @@ import {
   Laptop,
   Mail,
   Radar,
+  Search,
 } from "lucide-react";
 import { api, APIError, post, RecordData } from "./api";
 import {
@@ -35,9 +36,11 @@ import {
   Header,
   Button,
   Notice,
+  Modal,
   Loading,
   Empty,
   useData,
+  useVisibleInterval,
   ErrorNotice,
   date,
 } from "./ui";
@@ -62,12 +65,15 @@ import { AuditLog } from "./audit-log";
 import { UsersPage } from "./users";
 import { RouteBuilder } from "./tunnels";
 import { Backups } from "./backups";
-import { freeTools, navigationGroups } from "./navigation";
+import { freeTools, navigationGroups, setPageFilter } from "./navigation";
 import { LauncherPage } from "./launcher";
 import { LocalAppPage } from "./local-app";
 import { Guide } from "./guide";
 import { ProbePage } from "./probe";
-import { paymentReturnOrder } from "./payment-return";
+import {
+  clearPaymentReturnQuery,
+  paymentReturnOrder,
+} from "./payment-return";
 import { SiteSwitcher } from "./site-switcher";
 const labels: Record<string, [string, typeof Server]> = {
   tutorials: ["公告/教程", BookOpen],
@@ -123,9 +129,22 @@ const backupStatusLabels: Record<string, string> = {
   exceeded: "超过 100 MiB 硬上限",
 };
 
-export function Overview({ navigate }: { navigate: (v: string) => void }) {
-  const { data, error } = useData("/api/admin/overview");
+export function Overview({
+  navigate,
+  sharedOverview,
+}: {
+  navigate: (v: string) => void;
+  sharedOverview?: { data: RecordData | null; error: string };
+}) {
+  const own = useData(sharedOverview ? "" : "/api/admin/overview");
+  const data = sharedOverview ? sharedOverview.data : own.data;
+  const error = sharedOverview ? sharedOverview.error : own.error;
   const attention = overviewAttention(data);
+  const abnormalAgents = Number(data?.abnormalAgents) || 0;
+  const legacyTunnels = Number(data?.legacyBillingTunnels) || 0;
+  const unreadTickets = Number(data?.unreadTickets) || 0;
+  const hasOpsAlerts =
+    abnormalAgents > 0 || legacyTunnels > 0 || unreadTickets > 0;
   return (
     <>
       <Header title="运营概览" sub="查看免费工具、线路和系统的运行情况。" />
@@ -134,36 +153,76 @@ export function Overview({ navigate }: { navigate: (v: string) => void }) {
         <div className="mb16">
           <Notice tone="red">
             有异常付款需要处理：{attention}。{" "}
-            <a href="#orders" onClick={() => navigate("orders")}>
+            <a
+              href="#orders"
+              onClick={(e) => {
+                e.preventDefault();
+                navigate("orders");
+              }}
+            >
               前往兑换记录管理
             </a>
           </Notice>
         </div>
       )}
+      {hasOpsAlerts && (
+        <div className="mb16">
+          <Notice tone="orange">
+            <div className="flex wrap gap8">
+              <span>运行待关注：</span>
+              {abnormalAgents > 0 && (
+                <Button className="small" onClick={() => navigate("agents")}>
+                  {abnormalAgents} 台异常节点
+                </Button>
+              )}
+              {legacyTunnels > 0 && (
+                <Button className="small" onClick={() => navigate("routes")}>
+                  {legacyTunnels} 条隧道含旧入口计费规则
+                </Button>
+              )}
+              {unreadTickets > 0 && (
+                <Button className="small" onClick={() => navigate("tickets")}>
+                  {unreadTickets} 个未读工单
+                </Button>
+              )}
+            </div>
+          </Notice>
+        </div>
+      )}
       <div className="grid4">
         {[
-          ["users", "注册用户", "人"],
-          ["tasks", "任务", "次"],
-          ["routes", "隧道", "条"],
-          ["orders", "兑换记录", "笔"],
-        ].map(([k, n, u]) => (
-          <div className="card stat" key={k}>
+          ["users", "注册用户", "人", "users"],
+          ["tasks", "任务", "次", "tasks"],
+          ["routes", "隧道", "条", "routes"],
+          ["orders", "兑换记录", "笔", "orders"],
+        ].map(([k, n, u, dest]) => (
+          <button
+            type="button"
+            className="card stat clickable"
+            key={k}
+            onClick={() => navigate(dest)}
+          >
             <div className="stat-top">{n}</div>
             <div className="stat-value">
               {data?.[k] ?? "—"}
               <span>{u}</span>
             </div>
-          </div>
+          </button>
         ))}
       </div>
       <div className="grid4 mt24">
         {[
-          ["activeMembers", "有效会员", "人"],
-          ["openTickets", "未关闭工单", "个"],
-          ["monthPaidOrders", "本月完成兑换", "笔"],
-          ["monthPaidCents", "本月兑换枫叶", "个"],
-        ].map(([k, n, u]) => (
-          <div className="card stat" key={k}>
+          ["activeMembers", "有效会员", "人", "users"],
+          ["openTickets", "未关闭工单", "个", "tickets"],
+          ["monthPaidOrders", "本月完成兑换", "笔", "orders"],
+          ["monthPaidCents", "本月兑换枫叶", "个", "orders"],
+        ].map(([k, n, u, dest]) => (
+          <button
+            type="button"
+            className="card stat clickable"
+            key={k}
+            onClick={() => navigate(dest)}
+          >
             <div className="stat-top">{n}</div>
             <div className="stat-value">
               {data?.[k] == null
@@ -173,28 +232,44 @@ export function Overview({ navigate }: { navigate: (v: string) => void }) {
                   : data[k]}
               <span>{u}</span>
             </div>
-            {k === "openTickets" && Number(data?.unreadTickets) > 0 && (
-              <small>{data?.unreadTickets} 个有未读回复</small>
+            {k === "openTickets" && unreadTickets > 0 && (
+              <small>{unreadTickets} 个有未读回复</small>
             )}
-          </div>
+          </button>
         ))}
       </div>
       <div className="grid3 mt24">
-        <div className="card stat">
+        <button
+          type="button"
+          className="card stat clickable"
+          onClick={() => navigate("agents")}
+        >
           <div className="stat-top">节点在线</div>
           <div className="stat-value">
             {data ? `${data.onlineAgents ?? 0} / ${data.totalAgents ?? 0}` : "—"}
           </div>
-        </div>
-        <div className="card stat">
+          {abnormalAgents > 0 && (
+            <small className="red">{abnormalAgents} 台异常或计量降级</small>
+          )}
+        </button>
+        <button
+          type="button"
+          className="card stat clickable"
+          onClick={() => navigate("executors")}
+        >
           <div className="stat-top">执行机在线</div>
           <div className="stat-value">
             {data
               ? `${data.onlineExecutors ?? 0} / ${data.totalExecutors ?? 0}`
               : "—"}
           </div>
-        </div>
-        <div className="card stat" aria-label="备份容量">
+        </button>
+        <button
+          type="button"
+          className="card stat clickable"
+          aria-label="备份容量"
+          onClick={() => navigate("backups")}
+        >
           <div className="stat-top">可恢复备份容量</div>
           <div className="stat-value">
             {data?.backupStatus ? `${data.backupUsedPercent}%` : "—"}
@@ -207,7 +282,7 @@ export function Overview({ navigate }: { navigate: (v: string) => void }) {
           ) : (
             <small>每小时统计一次，尚未统计</small>
           )}
-        </div>
+        </button>
       </div>
       {data?.backupStatus && data.backupStatus !== "normal" && (
         <div className="mt16">
@@ -291,7 +366,14 @@ export default function App() {
     [error, setError] = useState(""),
     [view, setView] = useState(currentView),
     [drawer, setDrawer] = useState(false),
-    [localApp, setLocalApp] = useState(false);
+    [localApp, setLocalApp] = useState(false),
+    [cmdkOpen, setCmdkOpen] = useState(false),
+    [ticketUnread, setTicketUnread] = useState(0),
+    [overviewData, setOverviewData] = useState<RecordData | null>(null),
+    [overviewError, setOverviewError] = useState(""),
+    [returnOrderID, setReturnOrderID] = useState<string | null>(() =>
+      paymentReturnOrder(),
+    );
   async function refresh() {
     try {
       const [st, me, downloads] = await Promise.all([
@@ -313,6 +395,20 @@ export default function App() {
       setLoading(false);
     }
   }
+  const admin = user?.role === "admin";
+  function loadAdminOverview() {
+    if (!admin) return;
+    api("/api/admin/overview")
+      .then((d) => {
+        setOverviewData(d);
+        setOverviewError("");
+      })
+      .catch((e) => {
+        if (e instanceof APIError && (e.status === 401 || e.status === 403))
+          return;
+        setOverviewError((e as Error).message);
+      });
+  }
   useEffect(() => {
     void refresh();
     const h = () => setView(currentView());
@@ -320,19 +416,57 @@ export default function App() {
     return () => removeEventListener("hashchange", h);
   }, []);
   useEffect(() => {
-    const close = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setDrawer(false);
+    if (admin) loadAdminOverview();
+    else {
+      setOverviewData(null);
+      setOverviewError("");
+    }
+  }, [admin]);
+  useEffect(() => {
+    if (!user) return;
+    try {
+      sessionStorage.setItem("msboost.lastView", view);
+    } catch {
+      // Ignore storage access errors in restricted contexts.
+    }
+  }, [user, view]);
+  useVisibleInterval(loadAdminOverview, admin ? 60000 : null);
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setDrawer(false);
+        return;
+      }
+      if (admin && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+        const target = e.target as HTMLElement | null;
+        const tag = target?.tagName || "";
+        if (
+          tag === "INPUT" ||
+          tag === "TEXTAREA" ||
+          tag === "SELECT" ||
+          target?.isContentEditable
+        )
+          return;
+        e.preventDefault();
+        setCmdkOpen((open) => !open);
+      }
     };
-    addEventListener("keydown", close);
-    return () => removeEventListener("keydown", close);
-  }, []);
+    addEventListener("keydown", onKey);
+    return () => removeEventListener("keydown", onKey);
+  }, [admin]);
   function navigate(v: string) {
+    if (v !== "orders") {
+      clearPaymentReturnQuery();
+      setReturnOrderID(null);
+    } else {
+      const fromURL = paymentReturnOrder();
+      if (fromURL) setReturnOrderID(fromURL);
+    }
     location.hash = v;
     setView(v);
     setDrawer(false);
     scrollTo(0, 0);
   }
-  const admin = user?.role === "admin";
   const nav = navigationGroups(
     admin,
     !!user && user.expiresAt > Date.now(),
@@ -356,15 +490,27 @@ export default function App() {
       <AuthPage
         settings={settings}
         onLogin={() => {
-          // A shared relay-code link opens the relay page after signing in;
-          // a homepage link to a free tool, such as /#deploy, keeps its page.
+          // Preserve a valid console hash across session-expiry re-login or
+          // deep links; a fresh unauthenticated visit to #home still lands on
+          // tutorials as before, and shared relay-code / payment-return links
+          // take precedence.
           const requested = location.hash.slice(1);
+          let lastView = "";
+          try {
+            lastView = sessionStorage.getItem("msboost.lastView") || "";
+          } catch {
+            lastView = "";
+          }
+          const keepRequested =
+            !!requested &&
+            (!!labels[requested] || freeTools.includes(requested)) &&
+            (requested !== "home" || lastView === "home");
           navigate(
             relayCodeFromURL()
               ? "relay"
               : paymentReturnOrder()
                 ? "orders"
-                : freeTools.includes(requested)
+                : keepRequested
                   ? requested
                   : "tutorials",
           );
@@ -376,7 +522,10 @@ export default function App() {
   switch (view) {
     case "home":
       page = admin ? (
-        <Overview navigate={navigate} />
+        <Overview
+          navigate={navigate}
+          sharedOverview={{ data: overviewData, error: overviewError }}
+        />
       ) : (
         <Guide navigate={navigate} />
       );
@@ -429,20 +578,30 @@ export default function App() {
       break;
     case "plans":
       page = admin ? (
-        <ResourcePage kind="plans" />
+        <ResourcePage kind="plans" onNavigate={navigate} />
       ) : (
-        <Plans user={user} onRefresh={() => void refresh()} />
+        <Plans
+          user={user}
+          onRefresh={() => void refresh()}
+          onNavigate={navigate}
+        />
       );
       break;
     case "wallet":
-      page = <Wallet onRefresh={() => void refresh()} />;
+      page = (
+        <Wallet onRefresh={() => void refresh()} onNavigate={navigate} />
+      );
       break;
     case "orders":
       page = (
         <Orders
           admin={admin}
-          returnOrderID={paymentReturnOrder()}
+          returnOrderID={returnOrderID}
           onPaid={() => void refresh()}
+          onDismissReturn={() => {
+            clearPaymentReturnQuery();
+            setReturnOrderID(null);
+          }}
         />
       );
       break;
@@ -450,7 +609,11 @@ export default function App() {
       page = <Tickets admin={admin} />;
       break;
     case "routes":
-      page = admin ? <RouteBuilder /> : <Routes user={user} />;
+      page = admin ? (
+        <RouteBuilder />
+      ) : (
+        <Routes user={user} onNavigate={navigate} onRefresh={() => void refresh()} />
+      );
       break;
     case "traffic":
     case "status":
@@ -460,13 +623,17 @@ export default function App() {
       page = <ProbePage onNavigate={navigate} />;
       break;
     case "users":
-      page = admin ? <UsersPage onRefresh={() => void refresh()} /> : <Empty />;
+      page = admin ? (
+        <UsersPage onRefresh={() => void refresh()} onNavigate={navigate} />
+      ) : (
+        <Empty />
+      );
       break;
     case "executors":
     case "agents":
     case "payments":
       page = admin ? (
-        <ResourcePage key={view} kind={view} />
+        <ResourcePage key={view} kind={view} onNavigate={navigate} />
       ) : (
         <Empty>此页面仅管理员可访问</Empty>
       );
@@ -557,6 +724,41 @@ export default function App() {
                           : admin && k === "orders"
                             ? "兑换记录管理"
                             : n;
+                const navBadge = (() => {
+                  if (k === "tickets" && ticketUnread > 0)
+                    return {
+                      text: ticketUnread > 99 ? "99+" : String(ticketUnread),
+                      aria: `${ticketUnread} 条未读工单`,
+                      cls: "solid",
+                    };
+                  if (!admin || !overviewData) return null;
+                  if (k === "agents" && Number(overviewData.abnormalAgents) > 0)
+                    return {
+                      text: `${overviewData.abnormalAgents} 异常`,
+                      aria: `${overviewData.abnormalAgents} 台异常节点`,
+                      cls: "danger",
+                    };
+                  if (
+                    k === "routes" &&
+                    Number(overviewData.legacyBillingTunnels) > 0
+                  )
+                    return {
+                      text: `${overviewData.legacyBillingTunnels} 旧规则`,
+                      aria: `${overviewData.legacyBillingTunnels} 条隧道含旧入口计费规则`,
+                      cls: "",
+                    };
+                  const pendingOrders =
+                    (Number(overviewData.paidReviewOrders) || 0) +
+                    (Number(overviewData.openPaymentConflicts) || 0) +
+                    (Number(overviewData.refundPendingOrders) || 0);
+                  if (k === "orders" && pendingOrders > 0)
+                    return {
+                      text: `${pendingOrders} 待核对`,
+                      aria: `${pendingOrders} 条待处理异常兑换记录`,
+                      cls: "danger",
+                    };
+                  return null;
+                })();
                 return (
                   <button
                     key={k}
@@ -566,6 +768,14 @@ export default function App() {
                   >
                     <I size={18} />
                     {name}
+                    {navBadge && (
+                      <span
+                        className={`nav-badge ${navBadge.cls}`.trim()}
+                        aria-label={navBadge.aria}
+                      >
+                        {navBadge.text}
+                      </span>
+                    )}
                   </button>
                 );
               })}
@@ -578,6 +788,9 @@ export default function App() {
             onClick={async () => {
               try {
                 await post("/api/auth/logout", {});
+                try {
+                  sessionStorage.removeItem("msboost.lastView");
+                } catch {}
                 setUser(null);
               } catch (e) {
                 setError((e as Error).message);
@@ -604,14 +817,56 @@ export default function App() {
             </div>
           </div>
           <div className="top-right">
+            {admin && (
+              <button
+                type="button"
+                className="cmdk-trigger"
+                aria-label="全局快捷搜索"
+                title="快速定位用户、订单、规则、节点、隧道或工单 (Ctrl+K)"
+                onClick={() => setCmdkOpen(true)}
+              >
+                <Search size={14} />
+                <span>速搜…</span>
+                <kbd>Ctrl+K</kbd>
+              </button>
+            )}
             <SiteSwitcher current="console" />
-            <TicketBell navigate={navigate} />
+            <TicketBell navigate={navigate} onCount={setTicketUnread} />
             <BadgeLabel user={user} />
             <button className="user-name" onClick={() => navigate("account")}>
               {user.email}
             </button>
           </div>
         </header>
+        <div className="mobile-quickbar" aria-label="快捷切换">
+          {(admin
+            ? [
+                ["home", "概览"],
+                ["agents", "节点"],
+                ["routes", "隧道"],
+                ["rules", "中转"],
+                ["orders", "订单"],
+                ["users", "用户"],
+                ["tickets", "工单"],
+              ]
+            : [
+                ["home", "指南"],
+                ...(user.expiresAt > Date.now() ? [["routes", "中转线路"]] : []),
+                ["deploy", "部署"],
+                ["relay", "自备中转"],
+                ["tickets", "工单"],
+              ]
+          ).map(([k, label]) => (
+            <Button
+              key={k}
+              className="small"
+              primary={view === k}
+              onClick={() => navigate(k)}
+            >
+              {label}
+            </Button>
+          ))}
+        </div>
         <main className="content">
           {!window.isSecureContext && (
             <Notice tone="orange">
@@ -635,17 +890,171 @@ export default function App() {
           </footer>
         </main>
       </div>
+      {admin && cmdkOpen && (
+        <AdminCommandPalette
+          onClose={() => setCmdkOpen(false)}
+          onSelect={(item) => {
+            setCmdkOpen(false);
+            if (item.query) setPageFilter(item.view, { q: item.query });
+            navigate(item.view);
+          }}
+        />
+      )}
     </>
   );
 }
-function TicketBell({ navigate }: { navigate: (view: string) => void }) {
+const searchGroupLabels: [string, string][] = [
+  ["users", "用户"],
+  ["orders", "兑换记录"],
+  ["rules", "用户中转"],
+  ["agents", "节点"],
+  ["routes", "隧道"],
+  ["tickets", "工单"],
+];
+export function AdminCommandPalette({
+  onClose,
+  onSelect,
+}: {
+  onClose: () => void;
+  onSelect: (item: RecordData) => void;
+}) {
+  const [query, setQuery] = useState(""),
+    [groups, setGroups] = useState<Record<string, RecordData[]>>({}),
+    [loading, setLoading] = useState(false),
+    [error, setError] = useState(""),
+    [activeIndex, setActiveIndex] = useState(0);
+  const flatItems: RecordData[] = searchGroupLabels.flatMap(([k, title]) =>
+    (groups[k] || []).map((item: RecordData) => ({
+      ...item,
+      groupTitle: title,
+    })),
+  );
+  useEffect(() => {
+    const trimmed = query.trim();
+    if (trimmed.length < 2) {
+      setGroups({});
+      setError("");
+      setLoading(false);
+      return;
+    }
+    const controller = new AbortController();
+    const timer = window.setTimeout(async () => {
+      setLoading(true);
+      setError("");
+      try {
+        const res = await api<RecordData>(
+          `/api/admin/search?q=${encodeURIComponent(trimmed)}`,
+          { signal: controller.signal },
+        );
+        if (!controller.signal.aborted) {
+          setGroups(res.groups || {});
+          setActiveIndex(0);
+        }
+      } catch (e) {
+        if (!controller.signal.aborted) setError((e as Error).message);
+      } finally {
+        if (!controller.signal.aborted) setLoading(false);
+      }
+    }, 250);
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [query]);
+  return (
+    <Modal title="全局快捷搜索" onClose={onClose}>
+      <input
+        className="cmdk-input"
+        type="search"
+        aria-label="全局搜索关键词"
+        placeholder="输入至少 2 个字符：邮箱 / 订单号 / 规则 ID / 节点名 / 隧道 / 工单…"
+        value={query}
+        autoFocus
+        onChange={(e) => setQuery(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key === "ArrowDown") {
+            e.preventDefault();
+            setActiveIndex((i) =>
+              flatItems.length ? (i + 1) % flatItems.length : 0,
+            );
+          } else if (e.key === "ArrowUp") {
+            e.preventDefault();
+            setActiveIndex((i) =>
+              flatItems.length
+                ? (i - 1 + flatItems.length) % flatItems.length
+                : 0,
+            );
+          } else if (e.key === "Enter" && flatItems[activeIndex]) {
+            e.preventDefault();
+            onSelect(flatItems[activeIndex]);
+          }
+        }}
+      />
+      <ErrorNotice error={error} />
+      <div className="cmdk-list" role="listbox" aria-label="快捷搜索结果">
+        {query.trim().length < 2 ? (
+          <p className="muted mt8">
+            输入至少 2 个字符开始检索（每类最多显示 5 条，支持上下键与回车直达）。
+          </p>
+        ) : loading ? (
+          <p className="muted mt8">正在搜索…</p>
+        ) : !flatItems.length ? (
+          <p className="muted mt8">未找到匹配记录。</p>
+        ) : (
+          searchGroupLabels.map(([k, title]) => {
+            const list = groups[k] || [];
+            if (!list.length) return null;
+            return (
+              <div key={k}>
+                <div className="cmdk-group-title">{title}</div>
+                {list.map((item) => {
+                  const idx = flatItems.findIndex(
+                    (f) => f.kind === item.kind && f.id === item.id,
+                  );
+                  return (
+                    <button
+                      type="button"
+                      key={`${item.kind}:${item.id}`}
+                      role="option"
+                      aria-selected={idx === activeIndex}
+                      className={`cmdk-item ${idx === activeIndex ? "active" : ""}`}
+                      onMouseEnter={() => setActiveIndex(idx)}
+                      onClick={() => onSelect(item)}
+                    >
+                      <div>
+                        <strong>{item.label}</strong>
+                        <small>{item.sub}</small>
+                      </div>
+                      <span className="muted">直达 →</span>
+                    </button>
+                  );
+                })}
+              </div>
+            );
+          })
+        )}
+      </div>
+    </Modal>
+  );
+}
+function TicketBell({
+  navigate,
+  onCount,
+}: {
+  navigate: (view: string) => void;
+  onCount?: (n: number) => void;
+}) {
   const [unread, setUnread] = useState(0);
   useEffect(() => {
     let stopped = false;
     const load = () => {
       api("/api/tickets")
         .then((d) => {
-          if (!stopped) setUnread(Math.max(0, Number(d?.unreadCount) || 0));
+          if (!stopped) {
+            const count = Math.max(0, Number(d?.unreadCount) || 0);
+            setUnread(count);
+            onCount?.(count);
+          }
         })
         .catch((e) => {
           // A signed-out session stays signed out: stop asking every 15

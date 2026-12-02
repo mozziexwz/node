@@ -339,6 +339,7 @@ test(
             ],
           },
           "/api/admin/settings": { register: true, limits: {} },
+          ...(admin ? { "/api/admin/overview": {} } : {}),
           "/api/health": { status: "ok" },
           "/api/public/launcher": { launcher: {}, localApp: {} },
         }[url.pathname];

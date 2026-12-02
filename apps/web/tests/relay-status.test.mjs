@@ -341,6 +341,12 @@ test(
           url.pathname === "/api/admin/user-rules"
         )
           return route.fulfill({ json: { rules, userRateMbps: 5 } });
+        if (url.pathname === "/api/user/traffic")
+          return route.fulfill({
+            json: { trafficUsed: 0, trafficTotal: 1e10, months: {} },
+          });
+        if (url.pathname === "/api/admin/routes")
+          return route.fulfill({ json: { routes: [] } });
         if (url.pathname === "/api/admin/relay-accounting")
           return route.fulfill({
             json: {

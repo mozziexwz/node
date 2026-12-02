@@ -243,14 +243,14 @@ function CopyButton({
         try {
           await copyText(value);
           setDone(true);
-          setTimeout(() => setDone(false), 1500);
+          setTimeout(() => setDone(false), 2000);
         } catch {
           setDone(false);
         }
       }}
     >
       <Icon size={14} />
-      {done ? "已复制" : label}
+      {done ? "已复制 ✓" : label}
     </Button>
   );
 }
@@ -269,6 +269,12 @@ export function RelayPage({
   // Initializers stay pure (StrictMode may run them twice); the hand-off
   // from another page is cleared once this page has mounted.
   const [mode, setMode] = useState<Mode>(() => requestedMode || "use");
+  // Keep each sub-tab's SSH form in page memory so switching sub-tabs does not
+  // wipe in-progress SSH inputs while still unmounting inactive tab DOM.
+  const [makeSSH, setMakeSSH] = useState<SSH>(newSSH),
+    [manualSSH, setManualSSH] = useState<SSH>(newSSH),
+    [manualFrontSSH, setManualFrontSSH] = useState<SSH>(newSSH),
+    [useFrontSSH, setUseFrontSSH] = useState<SSH>(newSSH);
   useEffect(() => {
     requestedMode = null;
   }, []);
@@ -325,11 +331,30 @@ export function RelayPage({
                   </Notice>
                 </div>
               ) : mode === "use" ? (
-                <UseCodeForm user={user} settings={settings} linked={linked} />
+                <UseCodeForm
+                  user={user}
+                  settings={settings}
+                  linked={linked}
+                  frontValue={useFrontSSH}
+                  onFrontChange={setUseFrontSSH}
+                />
               ) : mode === "make" ? (
-                <MakeCodeForm settings={settings} onNavigate={onNavigate} />
+                <MakeCodeForm
+                  settings={settings}
+                  onNavigate={onNavigate}
+                  sshValue={makeSSH}
+                  onSSHChange={setMakeSSH}
+                />
               ) : (
-                <ToolForm kind="relay" user={user} settings={settings} />
+                <ToolForm
+                  kind="relay"
+                  user={user}
+                  settings={settings}
+                  sshValue={manualSSH}
+                  onSSHChange={setManualSSH}
+                  frontValue={manualFrontSSH}
+                  onFrontChange={setManualFrontSSH}
+                />
               )}
             </div>
             <aside className="stack" style={{ alignContent: "start" }}>
@@ -412,10 +437,14 @@ function UseCodeForm({
   user,
   settings,
   linked,
+  frontValue,
+  onFrontChange,
 }: {
   user: RecordData;
   settings: RecordData;
   linked: string;
+  frontValue?: SSH;
+  onFrontChange?: (s: SSH) => void;
 }) {
   const [code, setCode] = useState(linked),
     [preview, setPreview] = useState<RecordData | null>(null),
@@ -424,11 +453,13 @@ function UseCodeForm({
     [config, setConfig] = useState<RecordData | null>(null),
     [remark, setRemark] = useState(""),
     [useFront, setUseFront] = useState(false),
-    [front, setFront] = useState(newSSH),
+    [localFront, setLocalFront] = useState(newSSH),
     [consent, setConsent] = useState(false),
     [busy, setBusy] = useState(false),
     [error, setError] = useState(""),
     [task, setTask] = useState<RecordData | null>(null);
+  const front = frontValue ?? localFront,
+    setFront = onFrontChange ?? setLocalFront;
   const { data: quotas, reload } = useData("/api/tasks");
   async function query(value = code) {
     if (!value.trim()) {
@@ -521,6 +552,12 @@ function UseCodeForm({
             autoComplete="off"
             spellCheck={false}
             maxLength={40}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") {
+                e.preventDefault();
+                void query();
+              }
+            }}
             onChange={(e) => {
               setCode(e.target.value);
               setPreview(null);
@@ -683,12 +720,16 @@ function UseCodeForm({
 function MakeCodeForm({
   settings,
   onNavigate,
+  sshValue,
+  onSSHChange,
 }: {
   settings: RecordData;
   onNavigate: (view: string) => void;
+  sshValue?: SSH;
+  onSSHChange?: (s: SSH) => void;
 }) {
   const limits = codeSettings(settings);
-  const [ssh, setSSH] = useState(newSSH),
+  const [localSSH, setLocalSSH] = useState(newSSH),
     [uses, setUses] = useState<number | "">(1),
     [ttl, setTtl] = useState<number | "">(Math.min(24, limits.maxTtl)),
     [rate, setRate] = useState(() => rateRange(settings).fallback),
@@ -698,6 +739,8 @@ function MakeCodeForm({
     [checking, setChecking] = useState(false),
     [error, setError] = useState(""),
     [created, setCreated] = useState<RecordData | null>(null);
+  const ssh = sshValue ?? localSSH,
+    setSSH = onSSHChange ?? setLocalSSH;
   const { data: quotas, reload: reloadQuotas } = useData("/api/tasks");
   const { data: codes, reload } = useData("/api/relay-codes");
   const unmounted = useUnmountSignal();
@@ -972,6 +1015,17 @@ function CreatedCodeModal({
 
 // ===== 中转码管理 =====
 
+type ServerManagerSession = {
+  source: "stored" | "input";
+  codeId: string;
+  ssh: SSH;
+  connection: RecordData | null;
+  rows: RecordData[];
+  showConnect: boolean;
+  prepared: { ssh: SSH; at: number } | null;
+  sourceChosen: boolean;
+};
+
 export function RelayCodesPage({
   user,
   settings,
@@ -985,6 +1039,7 @@ export function RelayCodesPage({
   const used = useData("/api/relay-codes/used");
   const [tab, setTab] = useState<CodesTab>(() => requestedTab || "codes");
   const [managed, setManaged] = useState(() => requestedCodeID);
+  const serverSession = useRef<ServerManagerSession | null>(null);
   useEffect(() => {
     requestedTab = null;
     requestedCodeID = "";
@@ -1113,6 +1168,7 @@ export function RelayCodesPage({
           settings={settings}
           initialCodeId={managed}
           manageLimit={data?.manageLimit}
+          sessionRef={serverSession}
           onUsed={reload}
         />
       )}
@@ -1139,6 +1195,7 @@ export function RelayCodesPage({
           }}
           onManage={(code) => {
             setDetail(null);
+            serverSession.current = null;
             setManaged(code.id);
             setTab("servers");
           }}
@@ -1169,7 +1226,16 @@ export function RelayCodesPage({
 }
 
 function CodeCell({ code }: { code: RecordData }) {
-  const [shown, setShown] = useState(false);
+  const [shown, setShown] = useState(false),
+    [copied, setCopied] = useState<"" | "code" | "link">("");
+  function copy(kind: "code" | "link", text: string) {
+    void copyText(text)
+      .then(() => {
+        setCopied(kind);
+        setTimeout(() => setCopied((c) => (c === kind ? "" : c)), 2000);
+      })
+      .catch(() => {});
+  }
   return (
     <span className="code-cell">
       <span className="code-text">
@@ -1191,20 +1257,20 @@ function CodeCell({ code }: { code: RecordData }) {
           <button
             type="button"
             className="icon-btn"
-            title="复制中转码"
-            aria-label="复制中转码"
-            onClick={() => void copyText(code.code)}
+            title={copied === "code" ? "已复制 ✓" : "复制中转码"}
+            aria-label={copied === "code" ? "已复制 ✓" : "复制中转码"}
+            onClick={() => copy("code", code.code)}
           >
-            <Copy size={14} />
+            {copied === "code" ? <CircleCheck size={14} /> : <Copy size={14} />}
           </button>
           <button
             type="button"
             className="icon-btn"
-            title="复制分享链接"
-            aria-label="复制分享链接"
-            onClick={() => void copyText(shareLink(code.code))}
+            title={copied === "link" ? "已复制 ✓" : "复制分享链接"}
+            aria-label={copied === "link" ? "已复制 ✓" : "复制分享链接"}
+            onClick={() => copy("link", shareLink(code.code))}
           >
-            <Link2 size={14} />
+            {copied === "link" ? <CircleCheck size={14} /> : <Link2 size={14} />}
           </button>
         </>
       )}
@@ -1798,29 +1864,35 @@ function ServerManager({
   settings,
   initialCodeId,
   manageLimit,
+  sessionRef,
   onUsed,
 }: {
   codes: RecordData[];
   settings: RecordData;
   initialCodeId: string;
   manageLimit?: RecordData;
+  sessionRef?: React.MutableRefObject<ServerManagerSession | null>;
   onUsed: () => void;
 }) {
   const limits = codeSettings(settings);
   const held = codes.filter((code) => code.secretHeld);
   const storedAllowed = limits.manageWithSecret && limits.enabled;
+  const saved = sessionRef?.current;
   const [source, setSource] = useState<"stored" | "input">(
-    storedAllowed && held.length ? "stored" : "input",
+    saved?.source || (storedAllowed && held.length ? "stored" : "input"),
   );
   const [codeId, setCodeId] = useState(
-    held.some((code) => code.id === initialCodeId)
-      ? initialCodeId
-      : held[0]?.id || "",
+    saved?.codeId ||
+      (held.some((code) => code.id === initialCodeId)
+        ? initialCodeId
+        : held[0]?.id || ""),
   );
-  const [ssh, setSSH] = useState<SSH>(newSSH),
-    [connection, setConnection] = useState<RecordData | null>(null),
-    [rows, setRows] = useState<RecordData[]>([]),
-    [showConnect, setShowConnect] = useState(true),
+  const [ssh, setSSH] = useState<SSH>(() => saved?.ssh || newSSH()),
+    [connection, setConnection] = useState<RecordData | null>(
+      () => saved?.connection || null,
+    ),
+    [rows, setRows] = useState<RecordData[]>(() => saved?.rows || []),
+    [showConnect, setShowConnect] = useState(() => saved?.showConnect ?? true),
     [connecting, setConnecting] = useState(false),
     [working, setWorking] = useState(false),
     [search, setSearch] = useState(""),
@@ -1837,14 +1909,29 @@ function ServerManager({
   // for 30 minutes, so it is reused instead of repeated for every action. A
   // ref, not state: connect() clears it and reads it in the same call, and a
   // stale state value would have reused the previous server's SSH.
-  const prepared = useRef<{ ssh: SSH; at: number } | null>(null);
+  const prepared = useRef<{ ssh: SSH; at: number } | null>(
+    saved?.prepared || null,
+  );
   const unmounted = useUnmountSignal();
   const setPrepared = (value: { ssh: SSH; at: number } | null) => {
     prepared.current = value;
   };
   // Codes load after the first render: once they do, select a held code
   // and the stored source, unless the user already chose.
-  const sourceChosen = useRef(false);
+  const sourceChosen = useRef(saved?.sourceChosen || false);
+  useEffect(() => {
+    if (!sessionRef) return;
+    sessionRef.current = {
+      source,
+      codeId,
+      ssh,
+      connection,
+      rows,
+      showConnect,
+      prepared: prepared.current,
+      sourceChosen: sourceChosen.current,
+    };
+  }, [sessionRef, source, codeId, ssh, connection, rows, showConnect]);
   const heldIds = held.map((code) => code.id).join(",");
   useEffect(() => {
     if (!held.length) return;

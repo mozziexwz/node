@@ -1086,14 +1086,26 @@ export function ToolForm({
   kind,
   user,
   settings,
+  sshValue,
+  onSSHChange,
+  frontValue,
+  onFrontChange,
 }: {
   kind: string;
   user: RecordData;
   settings: RecordData;
+  sshValue?: SSH;
+  onSSHChange?: (s: SSH) => void;
+  frontValue?: SSH;
+  onFrontChange?: (s: SSH) => void;
 }) {
-  const [ssh, setSSH] = useState(newSSH),
-    [front, setFront] = useState(newSSH),
-    [useFront, setUseFront] = useState(false),
+  const [localSSH, setLocalSSH] = useState(newSSH),
+    [localFront, setLocalFront] = useState(newSSH);
+  const ssh = sshValue ?? localSSH,
+    setSSH = onSSHChange ?? setLocalSSH,
+    front = frontValue ?? localFront,
+    setFront = onFrontChange ?? setLocalFront;
+  const [useFront, setUseFront] = useState(false),
     [portMode, setPortMode] = useState("keep"),
     [passwordMode, setPasswordMode] = useState("keep"),
     [loginMode, setLoginMode] = useState<"key" | "password">("key"),
@@ -1425,6 +1437,7 @@ export function ToolForm({
         <CleanupPanel
           scope={kind === "deploy" ? "msboost" : "relay"}
           user={user}
+          prefillSSH={ssh}
         />
       )}
       {task && (
@@ -1596,11 +1609,13 @@ function CleanupPanel({
   user,
   managedTaskId = "",
   initialHost = "",
+  prefillSSH,
 }: {
   scope: "msboost" | "relay";
   user: RecordData;
   managedTaskId?: string;
   initialHost?: string;
+  prefillSSH?: SSH;
 }) {
   const [ssh, setSSH] = useState(() => ({ ...newSSH(), host: initialHost })),
     [preview, setPreview] = useState<RecordData | null>(null),
@@ -1685,6 +1700,23 @@ function CleanupPanel({
             : "清理中转服务器配置"}
       </summary>
       <Notice tone="red">清理会停止相关服务并删除清单内配置。</Notice>
+      {!managedTaskId && prefillSSH?.host?.trim() && (
+        <div className="actions mt16">
+          <Button
+            className="small"
+            onClick={() => {
+              setSSH({
+                ...newSSH(),
+                ...prefillSSH,
+              });
+              setPreview(null);
+              setError("");
+            }}
+          >
+            复用上方服务器信息（{prefillSSH.host.trim()}）
+          </Button>
+        </div>
+      )}
       {managedTaskId && (
         <Notice>
           只检查本次任务的前置机组件，不清理其他中转。请重新输入这台 VPS 的 SSH
@@ -1781,7 +1813,9 @@ export function TasksPage({
   const isAdmin = user.role === "admin";
   const [search, setSearch] = useState(""),
     [query, setQuery] = useState(""),
-    [kind, setKind] = useState("");
+    [kind, setKind] = useState(""),
+    [stateFilter, setStateFilter] = useState(""),
+    [now, setNow] = useState(() => Date.now());
   const params = new URLSearchParams();
   if (query) params.set("q", query);
   if (kind) params.set("kind", kind);
@@ -1794,7 +1828,27 @@ export function TasksPage({
     [files, setFiles] = useState<Record<string, boolean>>({}),
     [restoring, setRestoring] = useState<RecordData | null>(null),
     [restoreConfig, setRestoreConfig] = useState<RecordData | null>(null);
-  const tasks = loading || error ? [] : array(data, "tasks");
+  const rawTasks = loading || error ? [] : array(data, "tasks");
+  const tasks = rawTasks.filter((t) => {
+    if (!isAdmin && kind && t.kind !== kind) return false;
+    if (!stateFilter) return true;
+    if (stateFilter === "active")
+      return t.state === "queued" || t.state === "running";
+    if (stateFilter === "done")
+      return t.state === "succeeded" || t.state === "executed";
+    if (stateFilter === "failed")
+      return ["failed", "unknown", "interrupted"].includes(t.state);
+    return t.state === stateFilter;
+  });
+  const hasRunning = rawTasks.some((t) =>
+    ["queued", "running"].includes(t.state),
+  );
+  useEffect(() => {
+    if (!hasRunning) return;
+    setNow(Date.now());
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [hasRunning]);
   useEffect(() => {
     let alive = true;
     Promise.all(
@@ -1854,6 +1908,16 @@ export function TasksPage({
               </option>
             ))}
           </Select>
+          <Select
+            label="任务状态"
+            value={stateFilter}
+            onChange={(e) => setStateFilter(e.target.value)}
+          >
+            <option value="">全部状态</option>
+            <option value="active">排队 / 执行中</option>
+            <option value="done">已完成 / 已提交</option>
+            <option value="failed">失败 / 异常</option>
+          </Select>
           <div className="actions">
             <Button type="submit" primary>
               搜索
@@ -1863,6 +1927,7 @@ export function TasksPage({
                 setSearch("");
                 setQuery("");
                 setKind("");
+                setStateFilter("");
                 setMessage("");
               }}
             >
@@ -1870,6 +1935,32 @@ export function TasksPage({
             </Button>
           </div>
         </form>
+      )}
+      {!isAdmin && rawTasks.length > 0 && (
+        <div className="card form-grid mb16" role="search" aria-label="筛选任务记录">
+          <Select
+            label="筛选类型"
+            value={kind}
+            onChange={(e) => setKind(e.target.value)}
+          >
+            <option value="">全部类型</option>
+            {Object.entries(taskKinds).map(([value, label]) => (
+              <option key={value} value={value}>
+                {label}
+              </option>
+            ))}
+          </Select>
+          <Select
+            label="筛选状态"
+            value={stateFilter}
+            onChange={(e) => setStateFilter(e.target.value)}
+          >
+            <option value="">全部状态</option>
+            <option value="active">排队 / 执行中</option>
+            <option value="done">已完成 / 已提交</option>
+            <option value="failed">失败 / 异常</option>
+          </Select>
+        </div>
       )}
       <ErrorNotice error={error || message} />
       <Notice tone="orange">
@@ -1881,10 +1972,12 @@ export function TasksPage({
         {!loading && !error && !tasks.length ? (
           <Empty>
             {isAdmin
-              ? query || kind
+              ? query || kind || stateFilter
                 ? "没有符合条件的任务。请调整搜索或任务类型。"
                 : "暂无任务记录。"
-              : "还没有任务。请从一项免费工具开始。"}
+              : kind || stateFilter
+                ? "没有符合筛选条件的任务。"
+                : "还没有任务。请从一项免费工具开始。"}
           </Empty>
         ) : (
           <Table
@@ -1922,7 +2015,7 @@ export function TasksPage({
                 >
                   {states[t.state] || t.state}
                 </Badge>
-                {taskTiming(t) && <small>{taskTiming(t)}</small>}
+                {taskTiming(t, now) && <small>{taskTiming(t, now)}</small>}
                 {taskQueueNotice(t) && <small>{taskQueueNotice(t)}</small>}
               </>,
               noConfigKinds.includes(t.kind)

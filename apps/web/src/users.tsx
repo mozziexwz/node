@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   ArrowDown,
   ArrowUp,
@@ -10,9 +10,11 @@ import {
 } from "lucide-react";
 import { api, array, post, type RecordData } from "./api";
 import { validateNewPassword } from "./auth-code";
+import { clearPageFilter, peekPageFilter, setPageFilter } from "./navigation";
 import {
   Header,
   Button,
+  ConfirmModal,
   Field,
   Select,
   Notice,
@@ -38,11 +40,30 @@ import {
 } from "./users-model";
 import "./users.css";
 
-export function UsersPage({ onRefresh }: { onRefresh?: () => void } = {}) {
+export function UsersPage({
+  onRefresh,
+  onNavigate,
+}: {
+  onRefresh?: () => void;
+  onNavigate?: (view: string) => void;
+} = {}) {
   const { data, error, reload } = useData("/api/admin/users");
-  const [search, setSearch] = useState(""),
+  const [search, setSearch] = useState(() => peekPageFilter("users")?.q || ""),
     [message, setMessage] = useState("");
-  const [paymentFilter, setPaymentFilter] = useState("all");
+  const [paymentFilter, setPaymentFilter] = useState("all"),
+    [statusFilter, setStatusFilter] = useState("all"),
+    [verifiedFilter, setVerifiedFilter] = useState("all");
+  const [confirmAction, setConfirmAction] = useState<{
+    title: string;
+    message: string;
+    confirmLabel: string;
+    danger?: boolean;
+    run: () => Promise<unknown>;
+  } | null>(null);
+  const [confirmBusy, setConfirmBusy] = useState(false);
+  useEffect(() => {
+    clearPageFilter("users");
+  }, []);
   const [sort, setSort] = useState<{
     key: UserSortKey;
     direction: "asc" | "desc";
@@ -62,7 +83,12 @@ export function UsersPage({ onRefresh }: { onRefresh?: () => void } = {}) {
         (u) =>
           String(u.email).toLowerCase().includes(search.trim().toLowerCase()) &&
           (paymentFilter === "all" ||
-            String(u.onlinePaymentAllowed === true) === paymentFilter),
+            String(u.onlinePaymentAllowed === true) === paymentFilter) &&
+          (statusFilter === "all" || u.status === statusFilter) &&
+          (verifiedFilter === "all" ||
+            (verifiedFilter === "verified"
+              ? !!u.emailVerifiedAt
+              : !u.emailVerifiedAt)),
       ),
       sort.key,
       sort.direction,
@@ -144,7 +170,24 @@ export function UsersPage({ onRefresh }: { onRefresh?: () => void } = {}) {
           value={search}
           onChange={(e) => setSearch(e.target.value)}
         />
-        <span className="muted">{users.length} 位用户 · 点击表头可排序</span>
+        <Select
+          label="账号状态筛选"
+          value={statusFilter}
+          onChange={(e) => setStatusFilter(e.target.value)}
+        >
+          <option value="all">全部状态</option>
+          <option value="active">正常</option>
+          <option value="suspended">已暂停</option>
+        </Select>
+        <Select
+          label="邮箱验证筛选"
+          value={verifiedFilter}
+          onChange={(e) => setVerifiedFilter(e.target.value)}
+        >
+          <option value="all">全部验证状态</option>
+          <option value="verified">已验证</option>
+          <option value="unverified">未验证</option>
+        </Select>
         <Select
           label="在线支付筛选"
           value={paymentFilter}
@@ -154,6 +197,7 @@ export function UsersPage({ onRefresh }: { onRefresh?: () => void } = {}) {
           <option value="true">已开通在线支付</option>
           <option value="false">未开通在线支付</option>
         </Select>
+        <span className="muted">{users.length} 位用户 · 点击表头可排序</span>
       </div>
       <div className="card flush mt16">
         <div className="table-wrap">
@@ -176,12 +220,12 @@ export function UsersPage({ onRefresh }: { onRefresh?: () => void } = {}) {
             <tbody>
               {users.map((u) => (
                 <tr key={u.id}>
-                  <td>
+                  <td data-label="用户 / 注册时间">
                     <strong>{u.email}</strong>
                     <small>{date(u.createdAt)}</small>
                     {u.role === "admin" && <Badge>管理员</Badge>}
                   </td>
-                  <td>
+                  <td data-label="邮箱验证">
                     <Badge tone={u.emailVerifiedAt ? "green" : "orange"}>
                       {u.emailVerifiedAt ? "已验证" : "未验证"}
                     </Badge>
@@ -189,29 +233,30 @@ export function UsersPage({ onRefresh }: { onRefresh?: () => void } = {}) {
                       <small>{date(u.emailVerifiedAt)}</small>
                     )}
                   </td>
-                  <td>
+                  <td data-label="在线支付">
                     <Badge tone={u.onlinePaymentAllowed ? "green" : "orange"}>
                       {u.onlinePaymentAllowed ? "已开通" : "未开通"}
                     </Badge>
                   </td>
-                  <td>{leaves(u.balanceCents)}枫叶</td>
+                  <td data-label="枫叶">{leaves(u.balanceCents)}枫叶</td>
                   <td
+                    data-label="剩余天数"
                     title={
                       u.expiresAt ? `到期：${date(u.expiresAt)}` : "尚未开通"
                     }
                   >
                     {remainingDays(u, now).toFixed(2)} 天
                   </td>
-                  <td>{`L${Math.min(3, Math.max(1, Number(u.level) || 1))}`}</td>
-                  <td>{gb(u.trafficTotal)} GB</td>
-                  <td>{gb(u.trafficUsed)} GB</td>
-                  <td>{u.rateMbps || 1} Mbps</td>
-                  <td>
+                  <td data-label="权益等级">{`L${Math.min(3, Math.max(1, Number(u.level) || 1))}`}</td>
+                  <td data-label="总流量（GB）">{gb(u.trafficTotal)} GB</td>
+                  <td data-label="已用流量（GB）">{gb(u.trafficUsed)} GB</td>
+                  <td data-label="规则速率（Mbps）">{u.rateMbps || 1} Mbps</td>
+                  <td data-label="状态">
                     <Badge tone={u.status === "active" ? "green" : "red"}>
                       {u.status === "active" ? "正常" : "已暂停"}
                     </Badge>
                   </td>
-                  <td>
+                  <td data-label="操作">
                     <div className="actions user-actions">
                       <Button className="small" onClick={() => open(u)}>
                         <Pencil size={14} />
@@ -219,19 +264,49 @@ export function UsersPage({ onRefresh }: { onRefresh?: () => void } = {}) {
                       </Button>
                       <Button
                         className="small"
+                        onClick={() => {
+                          setPageFilter("rules", { q: u.email });
+                          if (onNavigate) onNavigate("rules");
+                          else location.hash = "rules";
+                        }}
+                      >
+                        查看中转
+                      </Button>
+                      <Button
+                        className="small"
+                        onClick={() => {
+                          setPageFilter("orders", { q: u.email });
+                          if (onNavigate) onNavigate("orders");
+                          else location.hash = "orders";
+                        }}
+                      >
+                        查看订单
+                      </Button>
+                      <Button
+                        className="small"
                         onClick={() =>
-                          void action(() =>
-                            post(
-                              `/api/admin/users/${u.id}`,
-                              {
-                                status:
-                                  u.status === "active"
-                                    ? "suspended"
-                                    : "active",
-                              },
-                              "PATCH",
-                            ),
-                          )
+                          setConfirmAction({
+                            title:
+                              u.status === "active" ? "确认暂停用户" : "确认恢复用户",
+                            message:
+                              u.status === "active"
+                                ? `暂停用户 ${u.email}？该用户的登录会话将失效、待付在线单将被取消，且现有中转规则会请求暂停。`
+                                : `恢复用户 ${u.email}？该用户将可以重新登录并使用有效权益。`,
+                            confirmLabel:
+                              u.status === "active" ? "确认暂停" : "确认恢复",
+                            danger: u.status === "active",
+                            run: () =>
+                              post(
+                                `/api/admin/users/${u.id}`,
+                                {
+                                  status:
+                                    u.status === "active"
+                                      ? "suspended"
+                                      : "active",
+                                },
+                                "PATCH",
+                              ),
+                          })
                         }
                       >
                         {u.status === "active" ? "暂停" : "恢复"}
@@ -242,18 +317,18 @@ export function UsersPage({ onRefresh }: { onRefresh?: () => void } = {}) {
                       </Button>
                       <Button
                         className="small danger"
-                        onClick={() => {
-                          if (
-                            confirm(
-                              `删除用户 ${u.email}？账号与登录会话将移除，审计和财务记录保留。`,
-                            )
-                          )
-                            void action(() =>
+                        onClick={() =>
+                          setConfirmAction({
+                            title: "确认删除用户",
+                            message: `删除用户 ${u.email}？账号与登录会话将移除，审计和财务记录保留。`,
+                            confirmLabel: "确认删除",
+                            danger: true,
+                            run: () =>
                               api(`/api/admin/users/${u.id}`, {
                                 method: "DELETE",
                               }),
-                            );
-                        }}
+                          })
+                        }
                       >
                         <Trash2 size={14} />
                         删除
@@ -476,11 +551,33 @@ export function UsersPage({ onRefresh }: { onRefresh?: () => void } = {}) {
               minLength={8}
               required
               autoComplete="new-password"
+              hint="至少 8 个字符、不超过 72 字节、不能与邮箱或邮箱前缀相同、不能包含连续 6 位或更多数字。"
             />
             <Field label="原因" name="reason" defaultValue="管理员重置密码" />
             <Notice>保存后该用户的现有登录会话将失效。</Notice>
           </AsyncForm>
         </Modal>
+      )}
+      {confirmAction && (
+        <ConfirmModal
+          title={confirmAction.title}
+          message={confirmAction.message}
+          confirmLabel={confirmAction.confirmLabel}
+          danger={confirmAction.danger}
+          busy={confirmBusy}
+          onClose={() => {
+            if (!confirmBusy) setConfirmAction(null);
+          }}
+          onConfirm={async () => {
+            setConfirmBusy(true);
+            try {
+              await action(confirmAction.run);
+              setConfirmAction(null);
+            } finally {
+              setConfirmBusy(false);
+            }
+          }}
+        />
       )}
     </>
   );

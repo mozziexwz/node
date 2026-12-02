@@ -1,8 +1,8 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { X, Info, LoaderCircle } from "lucide-react";
+import { X, Info, LoaderCircle, Check as CheckIcon, Copy } from "lucide-react";
 import DOMPurify from "dompurify";
 import { renderMarkdown } from "./markdown";
-import { api, APIError, RecordData } from "./api";
+import { api, APIError, copyText, RecordData } from "./api";
 export const money = (n: number = 0) => (n / 100).toFixed(2);
 export const leaves = (cents: number = 0) =>
   String(Math.trunc((Number(cents) || 0) / 100));
@@ -208,17 +208,104 @@ export function Badge({
 }) {
   return <span className={`badge ${tone}`}>{children}</span>;
 }
+export function CopyButton({
+  text,
+  label = "复制",
+  copiedLabel = "已复制 ✓",
+  className = "",
+  onError,
+  ...props
+}: Omit<React.ButtonHTMLAttributes<HTMLButtonElement>, "onError"> & {
+  text: string;
+  label?: string;
+  copiedLabel?: string;
+  onError?: (msg: string) => void;
+}) {
+  const [copied, setCopied] = useState(false);
+  const timer = useRef<number | null>(null);
+  useEffect(() => {
+    return () => {
+      if (timer.current !== null) window.clearTimeout(timer.current);
+    };
+  }, []);
+  return (
+    <Button
+      {...props}
+      className={className}
+      onClick={async (e) => {
+        props.onClick?.(e);
+        try {
+          await copyText(text);
+          setCopied(true);
+          if (timer.current !== null) window.clearTimeout(timer.current);
+          timer.current = window.setTimeout(() => setCopied(false), 2000);
+        } catch (err) {
+          onError?.((err as Error).message || "复制失败");
+        }
+      }}
+    >
+      {copied ? <CheckIcon size={14} /> : <Copy size={14} />}
+      {copied ? copiedLabel : label}
+    </Button>
+  );
+}
+export function ConfirmModal({
+  title,
+  message,
+  confirmLabel = "确认",
+  danger = false,
+  busy = false,
+  onConfirm,
+  onClose,
+  children,
+}: {
+  title: string;
+  message: React.ReactNode;
+  confirmLabel?: string;
+  danger?: boolean;
+  busy?: boolean;
+  onConfirm: () => void | Promise<void>;
+  onClose: () => void;
+  children?: React.ReactNode;
+}) {
+  return (
+    <Modal title={title} onClose={onClose}>
+      <div className="mb16">{message}</div>
+      {children}
+      <div className="form-actions">
+        <Button disabled={busy} onClick={onClose}>
+          取消
+        </Button>
+        <Button
+          primary={!danger}
+          className={danger ? "danger" : ""}
+          disabled={busy}
+          onClick={() => void onConfirm()}
+        >
+          {busy ? "处理中…" : confirmLabel}
+        </Button>
+      </div>
+    </Modal>
+  );
+}
 export function Table({
   headers,
+  labels,
   rows,
   loading = false,
   error = "",
 }: {
   headers: React.ReactNode[];
+  labels?: string[];
   rows: React.ReactNode[][];
   loading?: boolean;
   error?: string;
 }) {
+  const cellLabel = (index: number): string => {
+    if (labels && typeof labels[index] === "string") return labels[index];
+    const h = headers[index];
+    return typeof h === "string" || typeof h === "number" ? String(h) : "";
+  };
   return (
     <div className="table-wrap">
       <table>
@@ -232,9 +319,14 @@ export function Table({
         <tbody>
           {rows.map((cells, i) => (
             <tr key={i}>
-              {cells.map((c, j) => (
-                <td key={j}>{c}</td>
-              ))}
+              {cells.map((c, j) => {
+                const label = cellLabel(j);
+                return (
+                  <td key={j} data-label={label || undefined}>
+                    {c}
+                  </td>
+                );
+              })}
             </tr>
           ))}
         </tbody>

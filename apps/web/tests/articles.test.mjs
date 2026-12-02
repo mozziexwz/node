@@ -49,6 +49,8 @@ async function articleBrowser(run, { admin = true } = {}) {
       return route.fulfill({ json: { tickets: [], unreadCount: 0 } });
     if (url.pathname === "/api/public/launcher")
       return route.fulfill({ json: { launcher: {}, localApp: {} } });
+    if (admin && url.pathname === "/api/admin/overview")
+      return route.fulfill({ json: {} });
     if (await handler(route, url.pathname)) return;
     unexpected.push(route.request().method() + " " + url.pathname);
     return route.fulfill({

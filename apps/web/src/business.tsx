@@ -8,6 +8,7 @@ import {
   Notice,
   Table,
   Modal,
+  ConfirmModal,
   Select,
   Badge,
   Empty,
@@ -19,6 +20,7 @@ import {
   date,
   gb,
 } from "./ui";
+import { clearPageFilter, peekPageFilter } from "./navigation";
 import {
   ConfigUpload,
   SSHFields,
@@ -111,28 +113,49 @@ export function Account({
     </>
   );
 }
-export function Wallet({ onRefresh }: { onRefresh: () => void }) {
+export function Wallet({
+  onRefresh,
+  onNavigate,
+}: {
+  onRefresh: () => void;
+  onNavigate?: (view: string) => void;
+}) {
   const { data, error, reload } = useData("/api/wallet");
+  const [code, setCode] = useState("");
   return (
     <>
-      <Header title="我的枫叶" sub="兑换枫叶后，枫叶可用于兑换权益" />
+      <Header title="我的枫叶" sub="兑换枫叶后，枫叶可用于兑换权益">
+        {onNavigate && (
+          <Button primary onClick={() => onNavigate("plans")}>
+            去枫叶兑换权益 →
+          </Button>
+        )}
+      </Header>
       <ErrorNotice error={error} />
       <div className="grid2">
         <div className="card">
           <div className="eyebrow">可用枫叶</div>
           <div className="stat-value">{leaves(data?.balanceCents)} 个</div>
+          {onNavigate && (
+            <div className="mt16">
+              <Button onClick={() => onNavigate("plans")}>
+                使用枫叶兑换权益
+              </Button>
+            </div>
+          )}
         </div>
         <div className="card">
           <h3>枫叶兑换</h3>
           <AsyncForm
             label="确认兑换"
-            onSubmit={(f) =>
+            onSubmit={() =>
               post("/api/wallet/redeem", {
-                code: f.get("code"),
+                code: code.trim(),
                 requestId: requestID(),
               })
             }
             onDone={() => {
+              setCode("");
               reload();
               onRefresh();
             }}
@@ -141,6 +164,8 @@ export function Wallet({ onRefresh }: { onRefresh: () => void }) {
               <Field
                 label="兑换码"
                 name="code"
+                value={code}
+                onChange={(e) => setCode(e.target.value)}
                 placeholder="请输入兑换码"
                 required
               />
@@ -196,9 +221,11 @@ export function planEligibility(
 export function Plans({
   user,
   onRefresh,
+  onNavigate,
 }: {
   user: RecordData;
   onRefresh: () => void;
+  onNavigate?: (view: string) => void;
 }) {
   const { data, error } = useData("/api/plans"),
     {
@@ -210,10 +237,23 @@ export function Plans({
     [order, setOrder] = useState<RecordData | null>(null);
   return (
     <>
-      <Header title="枫叶兑换" sub="按使用时间和流量选择适合自己的权益。" />
+      <Header title="枫叶兑换" sub="按使用时间和流量选择适合自己的权益。">
+        {onNavigate && (
+          <Button onClick={() => onNavigate("wallet")}>
+            去我的枫叶 / 兑换码充值 →
+          </Button>
+        )}
+      </Header>
       <ErrorNotice error={error} />
-      <div className="summary">
-        可用枫叶：<strong>{leaves(user.balanceCents)} 个</strong>
+      <div className="summary between">
+        <span>
+          可用枫叶：<strong>{leaves(user.balanceCents)} 个</strong>
+        </span>
+        {onNavigate && (
+          <Button className="small" onClick={() => onNavigate("wallet")}>
+            前往兑换码充值
+          </Button>
+        )}
       </div>
       <div className="grid3 plans mt24">
         {array(data, "plans").map((p) => {
@@ -410,18 +450,25 @@ export function Orders({
   admin = false,
   returnOrderID = null,
   onPaid,
+  onDismissReturn,
 }: {
   admin?: boolean;
   returnOrderID?: string | null;
   onPaid?: () => void;
+  onDismissReturn?: () => void;
 }) {
   const { data, error, reload } = useData(
     admin ? "/api/admin/orders" : "/api/orders",
   );
   const [message, setMessage] = useState(""),
     [stateFilter, setStateFilter] = useState("all"),
-    [query, setQuery] = useState(""),
+    [query, setQuery] = useState(() =>
+      admin ? peekPageFilter("orders")?.q || "" : "",
+    ),
     [resolving, setResolving] = useState<RecordData | null>(null);
+  useEffect(() => {
+    if (admin && peekPageFilter("orders")) clearPageFilter("orders");
+  }, [admin]);
   const orders = array(data, "orders").filter(
     (o) => !admin || orderMatches(o, stateFilter, query),
   );
@@ -459,6 +506,7 @@ export function Orders({
             reload();
             onPaid?.();
           }}
+          onDismiss={onDismissReturn}
         />
       )}
       {admin && (
@@ -580,12 +628,66 @@ function verifyHoldsDownload(rule: RecordData) {
   );
 }
 
-export function Routes({ user }: { user: RecordData }) {
+function configTargetSummary(config: RecordData | null): string {
+  const server = config?.profiles?.[0]?.servers?.[0];
+  const host = String(server?.ipAddress || server?.domainName || "").trim();
+  const port = server?.portBindings?.[0]?.port;
+  return host && port ? `${host}:${port}` : host;
+}
+
+function ruleStepStates(rule: RecordData, routeOnline: boolean) {
+  const step1: "done" = "done";
+  const failed =
+    rule.state === "failed" ||
+    rule.state === "paused" ||
+    rule.syncState === "config_error" ||
+    rule.state === "revoking";
+  const confirmed =
+    !failed &&
+    rule.state === "active" &&
+    (!rule.syncState || rule.syncState === "active");
+  const step2: "done" | "active" | "error" = failed
+    ? "error"
+    : confirmed
+      ? "done"
+      : "active";
+  const ready = confirmed && routeOnline && !verifyHoldsDownload(rule);
+  const step3: "done" | "active" | "" = ready
+    ? "done"
+    : confirmed && verifyHoldsDownload(rule)
+      ? "active"
+      : "";
+  return [
+    { label: "1. 已提交", state: step1 },
+    { label: "2. 节点确认", state: step2 },
+    { label: "3. 全链路就绪", state: step3 },
+  ];
+}
+
+export function Routes({
+  user,
+  onNavigate,
+  onRefresh,
+}: {
+  user: RecordData;
+  onNavigate?: (view: string) => void;
+  onRefresh?: () => void;
+}) {
   const [frontTask, setFrontTask] = useState<RecordData | null>(null);
   const { data, error, reload } = useData("/api/routes"),
-    { data: rulesData, reload: reloadRules } = useData("/api/user/rules");
+    { data: rulesData, reload: reloadRules } = useData("/api/user/rules"),
+    { data: trafficData, reload: reloadTraffic } = useData("/api/user/traffic");
   const [selected, setSelected] = useState<RecordData | null>(null),
     [config, setConfig] = useState<RecordData | null>(null),
+    [lastUploaded, setLastUploaded] = useState<{
+      config: RecordData;
+      target: string;
+    } | null>(null),
+    [deleting, setDeleting] = useState<{
+      route: RecordData;
+      rule: RecordData;
+    } | null>(null),
+    [confirmReset, setConfirmReset] = useState(false),
     [front, setFront] = useState<SSH>({
       host: "",
       port: 22,
@@ -632,11 +734,29 @@ export function Routes({ user }: { user: RecordData }) {
   const rules = array(rulesData, "rules");
   const userRate =
     rulesData?.userRateMbps ?? data?.userRateMbps ?? user.rateMbps;
+  const trafficTotal = Number(
+    trafficData?.trafficTotal ?? user.trafficTotal ?? 0,
+  );
+  const trafficUsed = Number(trafficData?.trafficUsed ?? user.trafficUsed ?? 0);
+  const trafficRemaining = Math.max(0, trafficTotal - trafficUsed);
+  const trafficPercent =
+    trafficTotal > 0
+      ? Math.min(100, Math.round((trafficUsed / trafficTotal) * 100))
+      : 0;
+  const existingTarget = (() => {
+    const first = rules.find((r) => r.targetHost);
+    if (!first) return "";
+    return first.targetPort
+      ? `${first.targetHost}:${first.targetPort}`
+      : String(first.targetHost);
+  })();
   async function action(fn: () => Promise<unknown>) {
     try {
       await fn();
       reload();
       reloadRules();
+      reloadTraffic();
+      onRefresh?.();
       setMessage("");
     } catch (e) {
       setMessage((e as Error).message);
@@ -645,6 +765,7 @@ export function Routes({ user }: { user: RecordData }) {
   useVisibleInterval(() => {
     reloadRules();
     reload();
+    reloadTraffic();
   }, 5000);
   return (
     <>
@@ -654,30 +775,51 @@ export function Routes({ user }: { user: RecordData }) {
       />
       <ErrorNotice error={error || message} />
       <div className="grid4">
-        {[
-          [
-            "剩余时间",
-            Math.max(0, Math.ceil((user.expiresAt - Date.now()) / 86400000)) +
-              " 天",
-          ],
-          [
-            "剩余流量",
-            gb(Math.max(0, user.trafficTotal - user.trafficUsed)) + " GB",
-          ],
-          ["当前每规则限速", userRate + " Mbps"],
-          ["已配置线路", rules.length + " 条"],
-        ].map(([t, v]) => (
-          <div className="card stat" key={t}>
-            <div className="stat-top">{t}</div>
-            <div className="stat-value">{v}</div>
+        <div className="card stat">
+          <div className="stat-top">剩余时间</div>
+          <div className="stat-value">
+            {Math.max(0, Math.ceil((user.expiresAt - Date.now()) / 86400000)) +
+              " 天"}
           </div>
-        ))}
+        </div>
+        <div className="card stat">
+          <div className="stat-top">剩余流量</div>
+          <div className="stat-value">{gb(trafficRemaining)} GB</div>
+          {trafficTotal > 0 && (
+            <div style={{ marginTop: 8 }}>
+              <div
+                className="progress"
+                role="progressbar"
+                aria-label="流量已用比例"
+                aria-valuenow={trafficPercent}
+                aria-valuemin={0}
+                aria-valuemax={100}
+              >
+                <span style={{ width: `${trafficPercent}%` }} />
+              </div>
+              <small>
+                已用 {gb(trafficUsed)} / {gb(trafficTotal)} GB（{trafficPercent}%）
+              </small>
+            </div>
+          )}
+        </div>
+        <div className="card stat">
+          <div className="stat-top">当前每规则限速</div>
+          <div className="stat-value">{userRate} Mbps</div>
+        </div>
+        <div className="card stat">
+          <div className="stat-top">已配置线路</div>
+          <div className="stat-value">{rules.length} 条</div>
+        </div>
       </div>
       <p className="muted mt16">
         每条中转规则独立限速，上下行分别计算；实际取用户限速与线路上限的较小值。
       </p>
       <div className="summary mt24 between">
-        <span>同一账号所有线路必须中转同一个 MSBOOST 节点配置。</span>
+        <span>
+          同一账号所有线路必须中转同一个 MSBOOST 节点配置
+          {existingTarget ? `（当前目标：${existingTarget}）` : ""}。
+        </span>
         <Button
           disabled={rules.some(
             (rule) => relayNeedsRecovery(rule) || rule.stopStatus === "pending",
@@ -690,10 +832,7 @@ export function Routes({ user }: { user: RecordData }) {
               )
             )
               return;
-            if (confirm("更换统一目标将撤销全部旧线路。请确认后逐条重新配置。"))
-              void action(() =>
-                post("/api/user/target/reset", { confirm: true }),
-              );
+            setConfirmReset(true);
           }}
         >
           更换统一目标
@@ -735,6 +874,18 @@ export function Routes({ user }: { user: RecordData }) {
                   </div>
                 )}
               </div>
+              {rule && (
+                <div className="step-strip" aria-label="线路生效进度">
+                  {ruleStepStates(rule, !!route.online).map((step) => (
+                    <span
+                      key={step.label}
+                      className={`step-pill ${step.state}`}
+                    >
+                      {step.label}
+                    </span>
+                  ))}
+                </div>
+              )}
               {rule && (
                 <RelayStatusDetail
                   rule={rule}
@@ -820,16 +971,7 @@ export function Routes({ user }: { user: RecordData }) {
                       disabled={relayNeedsRecovery(rule)}
                       onClick={() => {
                         if (relayNeedsRecovery(rule)) return;
-                        if (
-                          confirm(
-                            "请求删除这条中转及服务器保存的配置？待节点停止确认前，端口及旧目标继续占用。",
-                          )
-                        )
-                          void action(() =>
-                            api(`/api/user/routes/${route.id}/rules`, {
-                              method: "DELETE",
-                            }),
-                          );
+                        setDeleting({ route, rule });
                       }}
                     >
                       删除
@@ -857,9 +999,35 @@ export function Routes({ user }: { user: RecordData }) {
                 )}
               </div>
               {rule?.udp === "on" && (
-                <p className="muted mt8">
-                  这条中转同时支持 TCP 和 UDP，在启动器里选 UDP 需要 v1.2.0 或更新版本的 MSBOOST 启动器。之前下载的配置只有 TCP，要用 UDP 请重新下载。
-                </p>
+                <div className="mt8">
+                  <Notice tone="green">
+                    <div>
+                      <strong>UDP 已就绪，请重新下载配置</strong>
+                      <div>
+                        这条中转同时支持 TCP 和 UDP，在启动器里选 UDP 需要 v1.2.0 或更新版本的 MSBOOST 启动器。之前下载的配置只有 TCP，要用 UDP 请重新下载。
+                      </div>
+                      {!verifyHoldsDownload(rule) && (
+                        <div className="mt8">
+                          <Button
+                            className="small"
+                            onClick={() =>
+                              void action(async () =>
+                                download(
+                                  await api(
+                                    `/api/user/routes/${route.id}/config`,
+                                  ),
+                                  route.name + ".json",
+                                ),
+                              )
+                            }
+                          >
+                            下载新版配置（含 UDP）
+                          </Button>
+                        </div>
+                      )}
+                    </div>
+                  </Notice>
+                </div>
               )}
             </div>
           );
@@ -890,12 +1058,39 @@ export function Routes({ user }: { user: RecordData }) {
                 requestId: requestID(),
                 ...(preparedFront ? { front: preparedFront } : {}),
               });
+              const target = configTargetSummary(config);
+              setLastUploaded({ config, target });
               setSelected(null);
               setConfig(null);
               setFront(withoutSecrets(front));
               reloadRules();
+              reloadTraffic();
+              onRefresh?.();
             }}
           >
+            {rules.length > 0 && (
+              <Notice>
+                <div>
+                  当前账号已配置 {rules.length} 条线路
+                  {existingTarget ? `（统一目标：${existingTarget}）` : ""}
+                  ，新增线路必须使用同一份节点配置。
+                  {lastUploaded && (
+                    <div className="mt8 actions">
+                      <Button
+                        className="small"
+                        onClick={() => setConfig(lastUploaded.config)}
+                      >
+                        一键复用已上传的节点配置
+                        {lastUploaded.target ? `（${lastUploaded.target}）` : ""}
+                      </Button>
+                      {config === lastUploaded.config && (
+                        <Badge tone="green">已填入上次上传配置</Badge>
+                      )}
+                    </div>
+                  )}
+                </div>
+              </Notice>
+            )}
             <ConfigUpload onLoad={setConfig} loaded={!!config} />
             <Check
               checked={useFront}
@@ -919,6 +1114,94 @@ export function Routes({ user }: { user: RecordData }) {
             </Notice>
           </AsyncForm>
         </Modal>
+      )}
+      {deleting && (
+        <Modal
+          title={`删除线路 · ${deleting.route.name}`}
+          onClose={() => setDeleting(null)}
+        >
+          {(deleting.rule.frontHost ||
+            deleting.rule.frontTaskId ||
+            deleting.route.requireFront) && (
+            <Notice tone="orange">
+              <div>
+                <strong>建议先清理自备前置机残留</strong>
+                <div>
+                  这条线路使用了自备前置机
+                  {deleting.rule.frontHost ? `（${deleting.rule.frontHost}）` : ""}
+                  。直接删除本站规则不会自动清理前置机上的服务，建议先执行前置机定向清理再删除本线路。
+                </div>
+                <div className="mt8 actions">
+                  {deleting.rule.frontTaskId ? (
+                    <Button
+                      primary
+                      className="small"
+                      onClick={() => {
+                        const taskId = deleting.rule.frontTaskId;
+                        setDeleting(null);
+                        void action(async () => {
+                          const result = await api(`/api/tasks/${taskId}`);
+                          setFrontTask(result.task || result);
+                        });
+                      }}
+                    >
+                      打开前置机任务 / 定向清理
+                    </Button>
+                  ) : (
+                    onNavigate && (
+                      <Button
+                        primary
+                        className="small"
+                        onClick={() => {
+                          setDeleting(null);
+                          onNavigate("relay");
+                        }}
+                      >
+                        前往清理中转服务器配置
+                      </Button>
+                    )
+                  )}
+                </div>
+              </div>
+            </Notice>
+          )}
+          <p className="mt16">
+            请求删除这条中转及服务器保存的配置？待节点停止确认前，端口及旧目标继续占用。
+          </p>
+          <div className="form-actions">
+            <Button onClick={() => setDeleting(null)}>取消</Button>
+            <Button
+              className="danger"
+              onClick={() => {
+                const routeId = deleting.route.id;
+                setDeleting(null);
+                void action(() =>
+                  api(`/api/user/routes/${routeId}/rules`, {
+                    method: "DELETE",
+                  }),
+                );
+              }}
+            >
+              确认删除中转
+            </Button>
+          </div>
+        </Modal>
+      )}
+      {confirmReset && (
+        <ConfirmModal
+          title="更换统一目标"
+          message="更换统一目标将撤销全部旧线路。待节点停止确认后，请逐条重新上传新目标配置。"
+          confirmLabel="确认更换统一目标"
+          danger
+          onClose={() => setConfirmReset(false)}
+          onConfirm={async () => {
+            setConfirmReset(false);
+            setLastUploaded(null);
+            await action(() =>
+              post("/api/user/target/reset", { confirm: true }),
+            );
+          }}
+        />
       )}
       {frontTask && (
         <TaskDetail

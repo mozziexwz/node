@@ -1021,14 +1021,22 @@ function NewsList({
   go: Go;
 }) {
   const { data, error, loading } = useData("/api/public/articles");
+  const [keyword, setKeyword] = useState("");
   useTitle(site.newsTitle);
   const articles = array(data, "articles"),
     categories = [
       ...new Set(articles.map((a) => String(a.category || "")).filter(Boolean)),
     ],
-    shown = category
-      ? articles.filter((a) => a.category === category)
-      : articles;
+    q = keyword.trim().toLowerCase(),
+    shown = articles.filter((a) => {
+      if (category && a.category !== category) return false;
+      if (!q) return true;
+      return [a.title, a.summary, a.category].some((v) =>
+        String(v || "")
+          .toLowerCase()
+          .includes(q),
+      );
+    });
   let body: React.ReactNode;
   if (!data) body = loading ? <Loading /> : <ErrorNotice error={error} />;
   else if (!data.enabled)
@@ -1046,21 +1054,46 @@ function NewsList({
     body = (
       <>
         {data.notice && <NewsNoticeCard notice={data.notice} onLink={go} />}
-        {categories.length > 0 && (
-          <div className="news-filters" role="group" aria-label="分类筛选">
-            {["", ...categories].map((c) => (
-              <PublicLink
-                key={c || "all"}
-                href={c ? `/news?category=${encodeURIComponent(c)}` : "/news"}
-                go={go}
-                className={`news-chip ${c === category ? "active" : ""}`}
-                aria-current={c === category ? "page" : undefined}
-              >
-                {c || "全部"}
-              </PublicLink>
-            ))}
-          </div>
-        )}
+        <div className="news-toolbar" style={{ display: "flex", gap: 12, flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", marginBottom: 16 }}>
+          {categories.length > 0 && (
+            <div
+              className="news-filters"
+              role="group"
+              aria-label="分类筛选"
+              style={{ marginBottom: 0 }}
+            >
+              {["", ...categories].map((c) => (
+                <PublicLink
+                  key={c || "all"}
+                  href={c ? `/news?category=${encodeURIComponent(c)}` : "/news"}
+                  go={go}
+                  className={`news-chip ${c === category ? "active" : ""}`}
+                  aria-current={c === category ? "page" : undefined}
+                >
+                  {c || "全部"}
+                </PublicLink>
+              ))}
+            </div>
+          )}
+          <input
+            type="search"
+            aria-label="搜索文章"
+            placeholder="搜索标题、摘要或分类…"
+            value={keyword}
+            onChange={(e) => setKeyword(e.target.value)}
+            style={{
+              height: 36,
+              padding: "0 12px",
+              border: "1px solid var(--line)",
+              borderRadius: 10,
+              background: "var(--white)",
+              color: "var(--ink)",
+              fontSize: 13,
+              minWidth: 220,
+              flex: "0 1 260px",
+            }}
+          />
+        </div>
         {shown.length ? (
           <div className="card flush news-list">
             {shown.map((article) => (

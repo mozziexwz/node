@@ -38,11 +38,13 @@ export function Backups() {
   const [tab, setTab] = useState("history"),
     [busy, setBusy] = useState(false),
     [message, setMessage] = useState(""),
+    [scheduleMode, setScheduleMode] = useState(""),
     [target, setTarget] = useState<RecordData | null>(null),
     [targetAuthMode, setTargetAuthMode] = useState("password"),
     [file, setFile] = useState<File | null>(null),
     [preflight, setPreflight] = useState<RecordData | null>(null);
   const targets = array(targetData, "targets");
+  const activeScheduleMode = scheduleMode || plan?.mode || "daily";
   async function backup() {
     setBusy(true);
     setMessage("");
@@ -238,10 +240,10 @@ export function Backups() {
                   "/api/admin/backup-plan",
                   {
                     enabled: f.get("enabled") === "on",
-                    mode: f.get("mode"),
-                    time: f.get("time"),
-                    hours: Number(f.get("hours")),
-                    weekday: Number(f.get("weekday")),
+                    mode: f.get("mode") || activeScheduleMode,
+                    time: f.get("time") || plan.time || "03:00",
+                    hours: Number(f.get("hours") ?? plan.hours ?? 6),
+                    weekday: Number(f.get("weekday") ?? plan.weekday ?? 0),
                     timezone: f.get("timezone"),
                     retentionDays: Number(f.get("retentionDays")),
                     minCopies: Number(f.get("minCopies")),
@@ -258,38 +260,49 @@ export function Backups() {
                 defaultChecked={plan.enabled}
               />
               <div className="form-grid">
-                <Select label="频率" name="mode" defaultValue={plan.mode}>
+                <Select
+                  label="频率"
+                  name="mode"
+                  value={activeScheduleMode}
+                  onChange={(e) => setScheduleMode(e.target.value)}
+                >
                   <option value="daily">每天</option>
                   <option value="hours">每隔 N 小时</option>
                   <option value="weekly">每周</option>
                 </Select>
-                <Field
-                  label="执行时间"
-                  name="time"
-                  type="time"
-                  defaultValue={plan.time}
-                />
-                <Field
-                  label="小时间隔"
-                  name="hours"
-                  type="number"
-                  min={1}
-                  max={168}
-                  defaultValue={plan.hours}
-                />
-                <Select
-                  label="每周指定日"
-                  name="weekday"
-                  defaultValue={plan.weekday || 0}
-                >
-                  {["周日", "周一", "周二", "周三", "周四", "周五", "周六"].map(
-                    (t, i) => (
-                      <option value={i} key={i}>
-                        {t}
-                      </option>
-                    ),
-                  )}
-                </Select>
+                {activeScheduleMode !== "hours" && (
+                  <Field
+                    label="执行时间"
+                    name="time"
+                    type="time"
+                    defaultValue={plan.time}
+                  />
+                )}
+                {activeScheduleMode === "hours" && (
+                  <Field
+                    label="小时间隔"
+                    name="hours"
+                    type="number"
+                    min={1}
+                    max={168}
+                    defaultValue={plan.hours}
+                  />
+                )}
+                {activeScheduleMode === "weekly" && (
+                  <Select
+                    label="每周指定日"
+                    name="weekday"
+                    defaultValue={plan.weekday || 0}
+                  >
+                    {["周日", "周一", "周二", "周三", "周四", "周五", "周六"].map(
+                      (t, i) => (
+                        <option value={i} key={i}>
+                          {t}
+                        </option>
+                      ),
+                    )}
+                  </Select>
+                )}
                 <Select
                   label="时区"
                   name="timezone"

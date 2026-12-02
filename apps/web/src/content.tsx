@@ -50,7 +50,11 @@ import type {
   MarkdownEditorHandle,
   MarkdownEditorProps,
 } from "./markdown-editor";
-import { openArticleKey } from "./navigation";
+import {
+  clearPageFilter,
+  openArticleKey,
+  peekPageFilter,
+} from "./navigation";
 import { AdminNewsNotice, NewsNoticeCard } from "./news-notice";
 import "./content-extra.css";
 
@@ -128,7 +132,8 @@ export function Articles({ admin = false }: { admin?: boolean }) {
     [moving, setMoving] = useState(false),
     [tools, setTools] = useState<MarkdownEditorHandle | null>(null),
     [undoable, setUndoable] = useState([false, false]),
-    [previewPanel, setPreviewPanel] = useState<HTMLDivElement | null>(null);
+    [previewPanel, setPreviewPanel] = useState<HTMLDivElement | null>(null),
+    [articleQuery, setArticleQuery] = useState("");
   const editSession = useRef(0),
     editMutation = useRef(false);
   useEffect(() => {
@@ -150,7 +155,15 @@ export function Articles({ admin = false }: { admin?: boolean }) {
     window.addEventListener("keydown", escape, true);
     return () => window.removeEventListener("keydown", escape, true);
   }, [expanded]);
-  const items = array(data, "articles"),
+  const allItems = array(data, "articles"),
+    trimmedArticleQuery = articleQuery.trim().toLowerCase(),
+    items = trimmedArticleQuery
+      ? allItems.filter((a) =>
+          `${a.title || ""} ${a.summary || ""} ${a.category || ""}`
+            .toLowerCase()
+            .includes(trimmedArticleQuery),
+        )
+      : allItems,
     current = items.find((x) => x.id === active) || items[0];
   // A list change answers with the list (and the notice from this version
   // on); keep the rest of what the page loaded, notably the notice editor.
@@ -269,6 +282,22 @@ export function Articles({ admin = false }: { admin?: boolean }) {
         <AdminNewsNotice notice={data.notice} onSaved={reload} />
       )}
       {!admin && data?.notice && <NewsNoticeCard notice={data.notice} />}
+      {allItems.length > 0 && (
+        <div className="filterbar">
+          <input
+            type="search"
+            aria-label="搜索文章"
+            placeholder="搜索文章标题、摘要或分类…"
+            value={articleQuery}
+            onChange={(e) => setArticleQuery(e.target.value)}
+          />
+          {articleQuery && (
+            <Button className="small" onClick={() => setArticleQuery("")}>
+              清除搜索
+            </Button>
+          )}
+        </div>
+      )}
       {admin ? (
         <div className="card flush">
           <Table
@@ -825,9 +854,37 @@ export function Articles({ admin = false }: { admin?: boolean }) {
 }
 export function Tickets({ admin = false }: { admin?: boolean }) {
   const { data, error, reload } = useData("/api/tickets"),
-    [selected, setSelected] = useState<RecordData | null>(null),
+    [selectedID, setSelectedID] = useState(""),
     [creating, setCreating] = useState(false),
-    [ticketError, setTicketError] = useState("");
+    [ticketError, setTicketError] = useState(""),
+    [statusFilter, setStatusFilter] = useState("all"),
+    [search, setSearch] = useState(() => peekPageFilter("tickets")?.q || ""),
+    [replyBody, setReplyBody] = useState(""),
+    [replyRevision, setReplyRevision] = useState(0);
+  useEffect(() => {
+    clearPageFilter("tickets");
+  }, []);
+  const allTickets = array(data, "tickets");
+  const selected = allTickets.find((t) => t.id === selectedID) || null;
+  const tickets = allTickets.filter((t) => {
+    if (statusFilter === "unread" && !(Number(t.unreadCount) > 0)) return false;
+    if (statusFilter === "open" && t.status !== "open") return false;
+    if (
+      statusFilter === "waiting_admin" &&
+      !(t.status === "open" && t.lastReplyRole !== "admin")
+    )
+      return false;
+    if (statusFilter === "closed" && t.status !== "closed") return false;
+    const q = search.trim().toLowerCase();
+    if (
+      q &&
+      !`${t.title || ""} ${t.id || ""} ${t.userEmail || ""} ${t.userId || ""}`
+        .toLowerCase()
+        .includes(q)
+    )
+      return false;
+    return true;
+  });
   return (
     <>
       <Header title="工单" sub="请说明问题和贴出任务记录">
@@ -838,19 +895,48 @@ export function Tickets({ admin = false }: { admin?: boolean }) {
         )}
       </Header>
       <ErrorNotice error={error || ticketError} />
+      <div className="filterbar">
+        <input
+          type="search"
+          aria-label="搜索工单"
+          placeholder={admin ? "搜索标题、工单 ID 或提交用户邮箱…" : "搜索工单标题…"}
+          value={search}
+          onChange={(e) => setSearch(e.target.value)}
+        />
+        <select
+          aria-label="按工单状态筛选"
+          value={statusFilter}
+          onChange={(e) => setStatusFilter(e.target.value)}
+        >
+          <option value="all">全部状态</option>
+          <option value="unread">仅未读</option>
+          {admin && <option value="waiting_admin">待管理员回复</option>}
+          <option value="open">处理中</option>
+          <option value="closed">已关闭</option>
+        </select>
+      </div>
       <div className="card flush">
         <Table
           headers={[
             "标题",
+            ...(admin ? ["提交用户"] : []),
             "状态",
             "创建时间",
             "最后回复",
             "最后回复时间",
             "操作",
           ]}
-          rows={array(data, "tickets").map((t) => [
-            t.title,
-            t.status === "open" ? "处理中" : "已关闭",
+          rows={tickets.map((t) => [
+            <div className="actions">
+              <strong>{t.title}</strong>
+              {Number(t.unreadCount) > 0 && (
+                <Badge tone="orange">{t.unreadCount} 条未读</Badge>
+              )}
+            </div>,
+            ...(admin ? [t.userEmail || t.userId || "—"] : []),
+            <Badge tone={t.status === "open" ? "green" : ""}>
+              {t.status === "open" ? "处理中" : "已关闭"}
+            </Badge>,
             date(t.createdAt),
             <Badge tone={t.lastReplyRole === "admin" ? "orange" : ""}>
               {t.lastReplyRole === "admin"
@@ -863,7 +949,8 @@ export function Tickets({ admin = false }: { admin?: boolean }) {
             date(t.lastReplyAt),
             <Button
               onClick={async () => {
-                setSelected(t);
+                setSelectedID(t.id);
+                setReplyBody("");
                 setTicketError("");
                 try {
                   await post(`/api/tickets/${t.id}/read`, {});
@@ -892,6 +979,7 @@ export function Tickets({ admin = false }: { admin?: boolean }) {
             onDone={() => {
               setCreating(false);
               reload();
+              window.dispatchEvent(new Event("msboost:tickets-changed"));
             }}
           >
             <Field label="标题" name="title" required />
@@ -903,8 +991,11 @@ export function Tickets({ admin = false }: { admin?: boolean }) {
         </Modal>
       )}
       {selected && (
-        <Modal title={selected.title} onClose={() => setSelected(null)}>
+        <Modal title={selected.title} onClose={() => setSelectedID("")}>
           <div className="ticket-metadata">
+            {admin && (
+              <span>提交用户：{selected.userEmail || selected.userId}</span>
+            )}
             <span>创建：{date(selected.createdAt)}</span>
             <span>
               最后回复：
@@ -932,20 +1023,29 @@ export function Tickets({ admin = false }: { admin?: boolean }) {
           ))}
           {selected.status === "open" && (
             <AsyncForm
+              key={`${selected.id}:${replyRevision}`}
               label="发送回复"
-              onSubmit={(f) =>
-                post("/api/tickets/" + selected.id + "/replies", {
-                  body: f.get("body"),
-                })
-              }
+              onSubmit={async () => {
+                await post("/api/tickets/" + selected.id + "/replies", {
+                  body: replyBody,
+                });
+              }}
               onDone={() => {
-                setSelected(null);
+                setReplyBody("");
+                setReplyRevision((n) => n + 1);
                 reload();
+                window.dispatchEvent(new Event("msboost:tickets-changed"));
               }}
             >
               <label className="field mt16">
                 <span>回复内容</span>
-                <textarea name="body" required rows={4} />
+                <textarea
+                  name="body"
+                  value={replyBody}
+                  onChange={(e) => setReplyBody(e.target.value)}
+                  required
+                  rows={4}
+                />
               </label>
             </AsyncForm>
           )}
@@ -957,8 +1057,8 @@ export function Tickets({ admin = false }: { admin?: boolean }) {
                 { status: selected.status === "open" ? "closed" : "open" },
                 "PATCH",
               );
-              setSelected(null);
               reload();
+              window.dispatchEvent(new Event("msboost:tickets-changed"));
             }}
           >
             {selected.status === "open" ? "关闭工单" : "重新打开"}

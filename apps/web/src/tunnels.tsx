@@ -1,6 +1,7 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Plus, ArrowUp, ArrowDown, X } from "lucide-react";
 import { api, post, array, RecordData } from "./api";
+import { clearPageFilter, peekPageFilter } from "./navigation";
 import {
   Header,
   Button,
@@ -43,6 +44,91 @@ const modes: Record<string, string> = {
   download: "单向（仅下载）",
 };
 
+function ipFamily(addr: string): "ipv4" | "ipv6" | "domain" {
+  const s = String(addr || "").trim();
+  if (!s) return "domain";
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(s)) return "ipv4";
+  if (s.includes(":")) return "ipv6";
+  return "domain";
+}
+
+function nodeFamilies(node?: RecordData): Set<"ipv4" | "ipv6"> {
+  const out = new Set<"ipv4" | "ipv6">();
+  for (const a of addresses(node)) {
+    const f = ipFamily(a);
+    if (f === "ipv4" || f === "ipv6") out.add(f);
+  }
+  return out;
+}
+
+function targetConnectFamily(
+  node: RecordData | undefined,
+  pref: string,
+  connectIp: string,
+): "ipv4" | "ipv6" | null {
+  if (connectIp) {
+    const f = ipFamily(connectIp);
+    return f === "ipv4" || f === "ipv6" ? f : null;
+  }
+  const fams = nodeFamilies(node);
+  if (pref === "ipv4") return fams.has("ipv4") ? "ipv4" : null;
+  if (pref === "ipv6") return fams.has("ipv6") ? "ipv6" : null;
+  if (fams.has("ipv4")) return "ipv4";
+  if (fams.has("ipv6")) return "ipv6";
+  return null;
+}
+
+function crossFamilyWarnings(
+  editing: RecordData,
+  nodes: RecordData[],
+): string[] {
+  if (editing.type !== "tunnel") return [];
+  const byId = new Map(nodes.map((n) => [n.id, n]));
+  const stages: { label: string; agentIds: string[]; connectIp: string }[] = [
+    {
+      label: "入口",
+      agentIds: editing.entryAgentId ? [editing.entryAgentId] : [],
+      connectIp: "",
+    },
+    ...(editing.hops || []).map((h: Stage, i: number) => ({
+      label: `第 ${i + 1} 跳`,
+      agentIds: h.agentIds || [],
+      connectIp: h.connectIp || "",
+    })),
+    {
+      label: "出口",
+      agentIds: editing.exit?.agentIds || [],
+      connectIp: editing.exit?.connectIp || "",
+    },
+  ];
+  const warns: string[] = [];
+  for (let i = 1; i < stages.length; i++) {
+    const prev = stages[i - 1],
+      curr = stages[i];
+    if (!prev.agentIds.length || !curr.agentIds.length) continue;
+    for (const nextId of curr.agentIds) {
+      const nextNode = byId.get(nextId);
+      const nextFam = targetConnectFamily(
+        nextNode,
+        editing.addressPreference || "auto",
+        curr.connectIp,
+      );
+      if (!nextFam) continue;
+      for (const prevId of prev.agentIds) {
+        const prevNode = byId.get(prevId);
+        if (!prevNode) continue;
+        const prevFams = nodeFamilies(prevNode);
+        if (prevFams.size > 0 && !prevFams.has(nextFam)) {
+          warns.push(
+            `${prev.label}「${prevNode.name}」未登记 ${nextFam.toUpperCase()} 地址，但 ${curr.label}「${nextNode?.name || nextId}」将使用 ${nextFam.toUpperCase()} 连接，跳间无法直接互通。`,
+          );
+        }
+      }
+    }
+  }
+  return warns;
+}
+
 function StageFields({
   value,
   nodes,
@@ -63,13 +149,17 @@ function StageFields({
           label="节点"
           required
           value={value.agentIds[0] || ""}
-          onChange={(e) =>
+          onChange={(e) => {
+            const primary = e.target.value;
+            const rest = value.agentIds
+              .slice(1)
+              .filter((id) => id && id !== primary);
             onChange({
               ...value,
-              agentIds: e.target.value ? [e.target.value] : [],
+              agentIds: primary ? [primary, ...rest] : rest,
               connectIp: "",
-            })
-          }
+            });
+          }}
         >
           <option value="">选择节点</option>
           {nodes.map((node) => (
@@ -162,6 +252,24 @@ export function RouteBuilder() {
     );
   const [editing, setEditing] = useState<RecordData | null>(null);
   const [message, setMessage] = useState("");
+  const [search, setSearch] = useState(() => peekPageFilter("routes")?.q || "");
+  useEffect(() => {
+    clearPageFilter("routes");
+  }, []);
+  const nodeName = (id: string) =>
+    nodes.find((node) => node.id === id)?.name || "节点不可用";
+  const filteredRoutes = routes.filter((r) => {
+    const q = search.trim().toLowerCase();
+    if (!q) return true;
+    const chainNames = [
+      nodeName(r.entryAgentId),
+      ...(r.hops || []).flatMap((h: RecordData) =>
+        (h.agentIds || []).map(nodeName),
+      ),
+      ...(r.exit?.agentIds || []).map(nodeName),
+    ].join(" ");
+    return `${r.name} ${r.id} ${chainNames}`.toLowerCase().includes(q);
+  });
   function open(route?: RecordData) {
     setEditing(
       route
@@ -197,7 +305,7 @@ export function RouteBuilder() {
             hops: [],
             exit: newStage(),
             requireFront: false,
-            enabled: false,
+            enabled: true,
             rateMbps: 100000,
             level: 1,
           },
@@ -205,11 +313,81 @@ export function RouteBuilder() {
   }
   const change = (patch: RecordData) =>
     setEditing((current) => (current ? { ...current, ...patch } : current));
+  function applyPreset(preset: "direct" | "ix_port" | "ix_tunnel") {
+    if (preset === "direct") {
+      change({
+        type: "port_forward",
+        addressPreference: "auto",
+        requireFront: false,
+        allowAnyFrontSource: false,
+        allowAnyHopSource: false,
+        enabled: true,
+      });
+    } else if (preset === "ix_port") {
+      change({
+        type: "port_forward",
+        addressPreference: "ipv4",
+        requireFront: true,
+        allowAnyFrontSource: true,
+        allowAnyHopSource: false,
+        enabled: true,
+      });
+    } else {
+      change({
+        type: "tunnel",
+        addressPreference: "ipv4",
+        requireFront: true,
+        allowAnyFrontSource: true,
+        allowAnyHopSource: true,
+        enabled: true,
+      });
+    }
+  }
   function moveHop(index: number, offset: number) {
     if (!editing) return;
     const hops = [...editing.hops];
     [hops[index], hops[index + offset]] = [hops[index + offset], hops[index]];
     change({ hops });
+  }
+  function renderChainCell(route: RecordData) {
+    const entryLabel = nodeName(route.entryAgentId);
+    const isTunnel = route.type === "tunnel";
+    const hopsList: string[] = (route.hops || []).map((h: RecordData) =>
+      (h.agentIds || []).map(nodeName).join("/"),
+    );
+    const exitLabel = (route.exit?.agentIds || []).map(nodeName).join("/");
+    return (
+      <div>
+        <div className="actions">
+          {route.requireFront && <Badge>自备前置</Badge>}
+          <Badge tone={isTunnel ? "" : "orange"}>
+            {entryLabel}
+            {!isTunnel ? "（计费点）" : ""}
+          </Badge>
+          {isTunnel &&
+            hopsList.map((hl, i) => (
+              <Badge key={i}>→ {hl || `第${i + 1}跳`}</Badge>
+            ))}
+          {isTunnel && (
+            <Badge tone="orange">→ {exitLabel || "出口"}（计费点）</Badge>
+          )}
+        </div>
+        <div className="actions mt8">
+          {routeUDP(route) && <Badge tone="green">支持 UDP</Badge>}
+          {route.allowAnyFrontSource && (
+            <Badge tone="orange">前置不限源 IP</Badge>
+          )}
+          {isTunnel && route.allowAnyHopSource && (
+            <Badge tone="orange">跳间不限源 IP</Badge>
+          )}
+          {Number(route.legacyEntryBillingRuleCount) > 0 && (
+            <Badge tone="red">
+              {route.legacyEntryBillingRuleCount} 条旧入口计费规则
+            </Badge>
+          )}
+        </div>
+      </div>
+    );
   }
   return (
     <>
@@ -228,6 +406,22 @@ export function RouteBuilder() {
       {nodeData && !nodes.length && !nodeError && (
         <Notice>请先在“节点”中新增中转节点并安装 Agent。</Notice>
       )}
+      {routes.length > 0 && (
+        <div className="filterbar mt16">
+          <input
+            type="search"
+            aria-label="搜索隧道"
+            placeholder="搜索隧道名称或关联节点…"
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+          />
+          {search && (
+            <Button className="small" onClick={() => setSearch("")}>
+              清除筛选
+            </Button>
+          )}
+        </div>
+      )}
       <div className="card flush mt16">
         <Table
           loading={loading}
@@ -242,16 +436,12 @@ export function RouteBuilder() {
             "状态",
             "操作",
           ]}
-          rows={routes.map((route, index) => [
+          rows={filteredRoutes.map((route, index) => [
             route.name,
             <Badge>L{Math.max(1, Number(route.level) || 1)}</Badge>,
             route.type === "port_forward" ? "端口中转" : "隧道中转",
-            nodes.find((node) => node.id === route.entryAgentId)?.name ||
-              "节点不可用",
-            (route.type === "port_forward"
-              ? "直接中转"
-              : `${route.hops?.length || 0} 个中间跳 · ${route.exit?.agentIds?.length || 0} 个出口候选`) +
-              (routeUDP(route) ? " · 支持 UDP" : ""),
+            nodeName(route.entryAgentId),
+            renderChainCell(route),
             `${modes[route.trafficMode] || modes.both} × ${(route.trafficMultiplierPermille || 1000) / 1000}`,
             <Badge tone={route.enabled && route.online ? "green" : "orange"}>
               {!route.enabled
@@ -267,7 +457,7 @@ export function RouteBuilder() {
               <Button
                 aria-label={`上移 ${route.name}`}
                 title="上移"
-                disabled={index === 0}
+                disabled={index === 0 || !!search.trim()}
                 onClick={async () => {
                   try {
                     await post(`/api/admin/routes/${route.id}/move`, {
@@ -285,7 +475,9 @@ export function RouteBuilder() {
               <Button
                 aria-label={`下移 ${route.name}`}
                 title="下移"
-                disabled={index === routes.length - 1}
+                disabled={
+                  index === filteredRoutes.length - 1 || !!search.trim()
+                }
                 onClick={async () => {
                   try {
                     await post(`/api/admin/routes/${route.id}/move`, {
@@ -349,10 +541,78 @@ export function RouteBuilder() {
       </div>
       {editing && (
         <Modal
-          title={editing.id ? "编辑隧道" : "新增隧道"}
+          title={editing.id ? `编辑隧道 · ${editing.name}` : "新增隧道"}
           onClose={() => setEditing(null)}
         >
-          <p className="muted">创建新的隧道配置</p>
+          <p className="muted">
+            {editing.id
+              ? "名称、接纳开关、限速与源 IP 开关可热更新，无需删客户规则。"
+              : "新建隧道默认开启运行；可使用下方一键场景预设快速配置。"}
+          </p>
+          <div className="preset-bar mt16" role="group" aria-label="一键场景预设">
+            <span className="muted">一键场景预设：</span>
+            <Button className="small" onClick={() => applyPreset("direct")}>
+              普通公网单跳
+            </Button>
+            <Button className="small" onClick={() => applyPreset("ix_port")}>
+              IX 端口中转
+            </Button>
+            <Button
+              className="small soft"
+              onClick={() => applyPreset("ix_tunnel")}
+            >
+              IX 动态 NAT 多级隧道
+            </Button>
+          </div>
+          <div className="topo-bar mb16" aria-label="实时链路拓扑预览">
+            {editing.requireFront && (
+              <>
+                <Badge>客户前置机</Badge>
+                <span className="topo-arrow">→</span>
+              </>
+            )}
+            <Badge tone={editing.type === "port_forward" ? "orange" : "green"}>
+              {editing.entryAgentId ? nodeName(editing.entryAgentId) : "未选入口"}
+              {editing.type === "port_forward"
+                ? "（入口·计费点）"
+                : editing.requireFront
+                  ? editing.allowAnyFrontSource
+                    ? "（入口不限源）"
+                    : "（入口限前置 IP）"
+                  : "（直连入口）"}
+            </Badge>
+            {editing.type === "tunnel" &&
+              (editing.hops || []).map((hop: Stage, idx: number) => (
+                <span key={idx} className="flex gap8">
+                  <span className="topo-arrow">→</span>
+                  <Badge>
+                    {hop.agentIds.length
+                      ? hop.agentIds.map(nodeName).join("/")
+                      : `第 ${idx + 1} 跳`}
+                    （{editing.allowAnyHopSource ? "不限源" : "限上一跳 IP"}）
+                  </Badge>
+                </span>
+              ))}
+            {editing.type === "tunnel" && (
+              <>
+                <span className="topo-arrow">→</span>
+                <Badge tone="orange">
+                  {editing.exit?.agentIds?.length
+                    ? editing.exit.agentIds.map(nodeName).join("/")
+                    : "未选出口"}
+                  （出口·计费点 /{" "}
+                  {editing.allowAnyHopSource ? "不限源" : "限上一跳 IP"}）
+                </Badge>
+              </>
+            )}
+            <span className="topo-arrow">→</span>
+            <Badge>客户 MSBOOST</Badge>
+          </div>
+          {crossFamilyWarnings(editing, nodes).map((warn, idx) => (
+            <div className="mb16" key={idx}>
+              <Notice tone="red">{warn}</Notice>
+            </div>
+          ))}
           <AsyncForm
             label={editing.id ? "保存隧道" : "创建隧道"}
             onSubmit={async () => {

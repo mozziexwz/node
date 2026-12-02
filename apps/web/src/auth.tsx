@@ -248,7 +248,8 @@ export function AuthPage({
                     id="register-password-requirements"
                     className="auth-reset-help"
                   >
-                    密码至少8字符。
+                    密码至少 8 个字符、不超过 72
+                    字节、不能与邮箱或邮箱前缀相同、不能包含连续 6 位或更多数字。
                   </p>
                   <Field
                     label="确认密码"

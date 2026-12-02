@@ -11,6 +11,27 @@ export function paymentReturnOrder(search = location.search): string | null {
     : null;
 }
 
+// Removes the payment return query parameters from the address bar via
+// replaceState once the return result has settled or the user moves away.
+export function clearPaymentReturnQuery() {
+  try {
+    const params = new URLSearchParams(location.search);
+    if (!params.has("order")) return;
+    params.delete("order");
+    params.delete("trade_status");
+    params.delete("state");
+    params.delete("sign");
+    const nextSearch = params.toString();
+    history.replaceState(
+      null,
+      "",
+      location.pathname + (nextSearch ? `?${nextSearch}` : "") + location.hash,
+    );
+  } catch {
+    // Ignore history API restrictions in synthetic or restricted contexts.
+  }
+}
+
 // One vocabulary for every place that shows an order state. A refunded order
 // says how the money went back; both refund outcomes are final.
 export function orderStateLabel(order: RecordData): string {
@@ -42,10 +63,12 @@ export function PaymentReturn({
   orderID,
   onPaid,
   onOrder,
+  onDismiss,
 }: {
   orderID: string;
   onPaid?: () => void;
   onOrder?: (order: RecordData) => void;
+  onDismiss?: () => void;
 }) {
   const [receivedOrder, setOrder] = useState<RecordData | null>(null),
     [error, setError] = useState(""),
@@ -53,11 +76,17 @@ export function PaymentReturn({
     [stopped, setStopped] = useState(false),
     [revision, setRevision] = useState(0);
   const order = receivedOrder?.id === orderID ? receivedOrder : null;
+  const terminal = !!order && order.state !== "pending";
   const paidHandler = useRef(onPaid),
     notifiedOrderID = useRef<string | null>(null);
   const orderHandler = useRef(onOrder);
   paidHandler.current = onPaid;
   orderHandler.current = onOrder;
+  useEffect(() => {
+    if (!terminal) return;
+    const timer = setTimeout(() => clearPaymentReturnQuery(), 1500);
+    return () => clearTimeout(timer);
+  }, [terminal, orderID]);
   useEffect(() => {
     let active = true,
       timer: ReturnType<typeof setTimeout> | undefined,
@@ -163,13 +192,24 @@ export function PaymentReturn({
           本轮自动查询已结束，可手动刷新；这不会主动向支付平台查单。
         </p>
       )}
-      <Button
-        className="mt16"
-        disabled={busy}
-        onClick={() => setRevision((v) => v + 1)}
-      >
-        {busy ? "正在查询…" : "刷新兑换状态"}
-      </Button>
+      <div className="actions mt16">
+        <Button
+          disabled={busy}
+          onClick={() => setRevision((v) => v + 1)}
+        >
+          {busy ? "正在查询…" : "刷新兑换状态"}
+        </Button>
+        {onDismiss && terminal && (
+          <Button
+            onClick={() => {
+              clearPaymentReturnQuery();
+              onDismiss();
+            }}
+          >
+            关闭提示
+          </Button>
+        )}
+      </div>
     </section>
   );
 }

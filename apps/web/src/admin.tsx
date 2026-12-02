@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { Plus } from "lucide-react";
 import { api, post, array, download, copyText, RecordData } from "./api";
+import { clearPageFilter, peekPageFilter, setPageFilter } from "./navigation";
 import {
   relayAccountingVisible,
   relayNeedsRecovery,
@@ -24,6 +25,7 @@ import {
 import {
   Header,
   Button,
+  CopyButton,
   Field,
   Select,
   Check,
@@ -350,12 +352,47 @@ function show(value: any, key: string, row: RecordData = {}) {
   if (value == null || value === "") return "—";
   return String(value);
 }
-export function ResourcePage({ kind }: { kind: string }) {
+export function ResourcePage({
+  kind,
+  onNavigate,
+}: {
+  kind: string;
+  onNavigate?: (view: string) => void;
+}) {
   const [showArchived, setShowArchived] = useState(false);
+  const [agentQuery, setAgentQuery] = useState(() =>
+    kind === "agents" ? peekPageFilter("agents")?.q || "" : "",
+  );
+  useEffect(() => {
+    if (kind === "agents") clearPageFilter("agents");
+  }, [kind]);
   const s = schemas[kind],
     { data, error, loading, reload } = useData(
       s.url + (kind === "agents" && showArchived ? "?includeArchived=1" : ""),
     );
+  const { data: agentRoutesData } = useData(
+    kind === "agents" ? "/api/admin/routes" : "",
+  );
+  const { data: agentRulesData } = useData(
+    kind === "agents" ? "/api/admin/user-rules" : "",
+  );
+  const agentRoutes = array(agentRoutesData, "routes");
+  const agentRules = array(agentRulesData, "rules");
+  function agentLinkedRoutes(agentID: string) {
+    return agentRoutes.filter((r) => {
+      const ids = [
+        r.entryAgentId,
+        ...(r.hops || []).flatMap((h: RecordData) => h.agentIds || []),
+        ...(r.exit?.agentIds || []),
+      ];
+      return ids.includes(agentID);
+    });
+  }
+  function agentRuleCount(agentID: string) {
+    return agentRules.filter((r) =>
+      (r.segments || []).some((seg: RecordData) => seg.agentId === agentID),
+    ).length;
+  }
   const [editing, setEditing] = useState<RecordData | null>(null),
     [values, setValues] = useState<RecordData>({}),
     [message, setMessage] = useState(""),
@@ -413,7 +450,15 @@ export function ResourcePage({ kind }: { kind: string }) {
     setValues(initial);
     setEditing(row);
   }
-  const rows = array(data, s.key);
+  const rawRows = array(data, s.key);
+  const rows =
+    kind === "agents" && agentQuery.trim()
+      ? rawRows.filter((row) =>
+          `${row.name} ${row.id} ${row.address}`
+            .toLowerCase()
+            .includes(agentQuery.trim().toLowerCase()),
+        )
+      : rawRows;
   useVisibleInterval(
     reload,
     ["executors", "agents"].includes(kind) ? 10000 : null,
@@ -431,11 +476,20 @@ export function ResourcePage({ kind }: { kind: string }) {
       </Header>
       <ErrorNotice error={error || message} />
       {kind === "agents" && (
-        <Check
-          checked={showArchived}
-          onChange={(e) => setShowArchived(e.target.checked)}
-          label="显示已封存节点（仍保留端口和业务记录）"
-        />
+        <div className="filterbar mt16">
+          <input
+            type="search"
+            aria-label="搜索节点"
+            placeholder="搜索节点名称 / IP / ID…"
+            value={agentQuery}
+            onChange={(e) => setAgentQuery(e.target.value)}
+          />
+          <Check
+            checked={showArchived}
+            onChange={(e) => setShowArchived(e.target.checked)}
+            label="显示已封存节点（仍保留端口和业务记录）"
+          />
+        </div>
       )}
       {success && <Notice>{success}</Notice>}
       {kind === "plans" && (
@@ -470,10 +524,76 @@ export function ResourcePage({ kind }: { kind: string }) {
         <Table
           loading={loading}
           error={error}
-          headers={[...s.columns.map((c) => c[1]), "操作"]}
-          rows={rows.map((row) => [
-            ...s.columns.map(([key]) => show(row[key], key, row)),
-            <div className="actions">
+          headers={[
+            ...s.columns.map((c) => c[1]),
+            ...(kind === "agents" ? ["关联隧道 / 影响规则"] : []),
+            "操作",
+          ]}
+          rows={rows.map((row) => {
+            const linkedRoutes =
+              kind === "agents" ? agentLinkedRoutes(row.id) : [];
+            const affectedRules =
+              kind === "agents" ? agentRuleCount(row.id) : 0;
+            return [
+              ...s.columns.map(([key]) =>
+                kind === "agents" && key === "lifecycle" ? (
+                  <div>
+                    <div>{show(row[key], key, row)}</div>
+                    {row.accountingDegraded && (
+                      <div className="mt8">
+                        <Badge tone="red">计量降级</Badge>
+                        <small className="muted">
+                          先停止 / 撤销该节点全部规则 → 降级退役或全新重装
+                        </small>
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  show(row[key], key, row)
+                ),
+              ),
+              ...(kind === "agents"
+                ? [
+                    <div>
+                      <div className="actions">
+                        {linkedRoutes.length ? (
+                          linkedRoutes.map((rt) => (
+                            <Button
+                              key={rt.id}
+                              className="small soft"
+                              onClick={() => {
+                                setPageFilter("routes", { q: rt.name });
+                                if (onNavigate) onNavigate("routes");
+                                else location.hash = "routes";
+                              }}
+                            >
+                              {rt.name}
+                            </Button>
+                          ))
+                        ) : (
+                          <span className="muted">无关联隧道</span>
+                        )}
+                      </div>
+                      <div className="mt8">
+                        <Button
+                          className="small"
+                          disabled={affectedRules === 0}
+                          onClick={() => {
+                            setPageFilter("rules", {
+                              agentId: row.id,
+                              agentName: row.name,
+                            });
+                            if (onNavigate) onNavigate("rules");
+                            else location.hash = "rules";
+                          }}
+                        >
+                          受影响规则：{affectedRules} 条
+                        </Button>
+                      </div>
+                    </div>,
+                  ]
+                : []),
+              <div className="actions">
               <Button disabled={!!row.archived} onClick={() => open(row)}>
                 编辑
               </Button>
@@ -617,7 +737,8 @@ export function ResourcePage({ kind }: { kind: string }) {
                 </Button>
               )}
             </div>,
-          ])}
+            ];
+          })}
         />
       </div>
       {kind === "executors" && <GostDownloadPanel executors={rows} />}
@@ -633,13 +754,11 @@ export function ResourcePage({ kind }: { kind: string }) {
             运行下列命令，先查看本机组件清单。它会识别本项目安装的文件，也支持身份文件缺失或损坏的安装。
           </p>
           <pre className="code-panel mt16">{cleanupCommand}</pre>
-          <Button
-            onClick={() =>
-              void copyText(cleanupCommand).catch((e) => setMessage(e.message))
-            }
-          >
-            复制扫描命令
-          </Button>
+          <CopyButton
+            text={cleanupCommand}
+            label="复制扫描命令"
+            onError={setMessage}
+          />
           <p className="mt16">确认清单后运行：</p>
           <pre className="code-panel">{`bash /tmp/msboost-cleanup-agent.sh --capability ${cleanupRole} --cleanup`}</pre>
           <p className="mt16">
@@ -999,15 +1118,11 @@ export function ResourcePage({ kind }: { kind: string }) {
             </Notice>
           )}
           {!token.freshReset && (
-            <Button
-              onClick={() =>
-                void copyText(agentBootstrapCommand).catch((e) =>
-                  setMessage(e.message),
-                )
-              }
-            >
-              复制首次安装命令
-            </Button>
+            <CopyButton
+              text={agentBootstrapCommand}
+              label="复制首次安装命令"
+              onError={setMessage}
+            />
           )}
           {kind === "agents" && (
             <>
@@ -1015,30 +1130,22 @@ export function ResourcePage({ kind }: { kind: string }) {
                 已有节点全新重装（旧中转与现有连接将中断）：
               </p>
               <pre className="code-panel mt16">{relayFreshResetCommand}</pre>
-              <Button
-                onClick={() =>
-                  void copyText(relayFreshResetCommand).catch((e) =>
-                    setMessage(e.message),
-                  )
-                }
-              >
-                复制全新重装命令
-              </Button>
+              <CopyButton
+                text={relayFreshResetCommand}
+                label="复制全新重装命令"
+                onError={setMessage}
+              />
             </>
           )}
           <pre className="code-panel mt16">
             {token.token || token.enrollmentToken}
           </pre>
-          <Button
+          <CopyButton
             className="mt16"
-            onClick={() =>
-              void copyText(token.token || token.enrollmentToken).catch((e) =>
-                setMessage(e.message),
-              )
-            }
-          >
-            复制令牌
-          </Button>
+            text={token.token || token.enrollmentToken || ""}
+            label="复制令牌"
+            onError={setMessage}
+          />
         </Modal>
       )}
     </>
@@ -1412,8 +1519,10 @@ export function Settings({ onRefresh }: { onRefresh: () => void }) {
   // Reload deliberately removes the editable form. Keep the completed write's
   // feedback here so it survives both that read and a failed refresh.
   const [saved, setSaved] = useState(false);
+  const [dirty, setDirty] = useState(false);
   function settingsSaved(refresh = true) {
     setSaved(true);
+    setDirty(false);
     reload();
     if (refresh) onRefresh();
   }
@@ -1421,8 +1530,47 @@ export function Settings({ onRefresh }: { onRefresh: () => void }) {
     if (data) {
       setValues(data.settings || data);
       setLoadedSettings(data);
+      setDirty(false);
     }
   }, [data]);
+  const settingsGroups: { label: string; tabs: [string, string][] }[] = [
+    {
+      label: "站点与开关",
+      tabs: [
+        ["features", "功能开关"],
+        ["site", "主页与 SEO"],
+      ],
+    },
+    {
+      label: "安全与邮件",
+      tabs: [
+        ["registration", "注册与验证"],
+        ["captcha", "人机验证"],
+        ["smtp", "SMTP 邮箱"],
+        ["limits", "操作限额"],
+      ],
+    },
+    {
+      label: "中转与校验",
+      tabs: [
+        ["relayCodes", "中转码"],
+        ["relayVerify", "中转校验"],
+        ["relayProbe", "探针"],
+        ["gostMirrors", "中转加速站"],
+      ],
+    },
+    {
+      label: "客户端软件",
+      tabs: [
+        ["launcher", "MSBOOST 启动器"],
+        ["localApp", "MSBOOST 本地版"],
+      ],
+    },
+    {
+      label: "节点维护",
+      tabs: [["nodeUpgrade", "升级节点"]],
+    },
+  ];
   const keys =
     tab === "registration"
       ? [
@@ -1460,38 +1608,46 @@ export function Settings({ onRefresh }: { onRefresh: () => void }) {
   }
   return (
     <>
-      <Header title="系统设置" sub="功能开关由服务端即时校验。" />
+      <Header
+        title="系统设置"
+        sub="13 项设置按 5 组归类，功能开关由服务端即时校验。"
+      >
+        {dirty && <Badge tone="orange">有未保存修改</Badge>}
+      </Header>
       {saved && <Notice tone="green">设置已保存</Notice>}
       <ErrorNotice error={error} />
-      <div className="tabs">
-        {[
-          ["features", "功能开关"],
-          ["registration", "注册与验证"],
-          ["captcha", "人机验证"],
-          ["smtp", "SMTP 邮箱"],
-          ["limits", "操作限额"],
-          ["site", "主页与 SEO"],
-          ["relayCodes", "中转码"],
-          ["relayVerify", "中转校验"],
-          ["relayProbe", "探针"],
-          ["gostMirrors", "中转加速站"],
-          ["launcher", "MSBOOST 启动器"],
-          ["localApp", "MSBOOST 本地版"],
-          ["nodeUpgrade", "升级节点"],
-        ].map(([k, t]) => (
-          <button
-            className={tab === k ? "active" : ""}
-            key={k}
-            onClick={() => {
-              setSaved(false);
-              setTab(k);
-            }}
-          >
-            {t}
-          </button>
+      <div className="settings-groups tabs" aria-label="系统设置分组">
+        {settingsGroups.map((group) => (
+          <div className="settings-group" key={group.label}>
+            <span className="settings-group-label">{group.label}</span>
+            <div className="settings-group-tabs">
+              {group.tabs.map(([k, t]) => (
+                <button
+                  type="button"
+                  className={tab === k ? "active" : ""}
+                  key={k}
+                  onClick={() => {
+                    setSaved(false);
+                    setDirty(false);
+                    setTab(k);
+                  }}
+                >
+                  {t}
+                  {tab === k && dirty && (
+                    <span className="dirty-dot" aria-label="未保存" />
+                  )}
+                </button>
+              ))}
+            </div>
+          </div>
         ))}
       </div>
-      <div className="card mt16" key={tab}>
+      <div
+        className="card mt16"
+        key={tab}
+        onInput={() => setDirty(true)}
+        onChange={() => setDirty(true)}
+      >
         {tab === "site" ? (
           <SiteSettings onSaved={() => settingsSaved(false)} />
         ) : tab === "relayCodes" ? (
@@ -1720,22 +1876,63 @@ export function Settings({ onRefresh }: { onRefresh: () => void }) {
     </>
   );
 }
+const stageRoleLabels: Record<string, string> = {
+  single: "单跳",
+  entry: "入口",
+  hop: "中间跳",
+  exit: "出口",
+};
+
 export function AdminRules() {
-  const { data, error, loading, reload } = useData("/api/admin/user-rules"),
-    {
-      data: accounting,
-      error: accountingError,
-      reload: reloadAccounting,
-    } = useData("/api/admin/relay-accounting");
-  const [query, setQuery] = useState(""),
+  const initialFilter = peekPageFilter("rules");
+  const [query, setQuery] = useState(() => initialFilter?.q || ""),
+    [agentFilter, setAgentFilter] = useState(
+      () => initialFilter?.agentId || "",
+    ),
+    [agentFilterName, setAgentFilterName] = useState(
+      () => initialFilter?.agentName || "",
+    ),
     [state, setState] = useState(""),
     [route, setRoute] = useState(""),
     [verifyFilter, setVerifyFilter] = useState(""),
     [message, setMessage] = useState(""),
     [selectedID, setSelectedID] = useState(""),
-    [busy, setBusy] = useState(false);
+    [busy, setBusy] = useState(false),
+    [hopLoading, setHopLoading] = useState(false),
+    [hopError, setHopError] = useState(""),
+    [hopStatus, setHopStatus] = useState<RecordData | null>(null);
+  useEffect(() => {
+    clearPageFilter("rules");
+  }, []);
+  useEffect(() => {
+    setHopStatus(null);
+    setHopError("");
+  }, [selectedID]);
+  const rulesUrl = agentFilter
+    ? `/api/admin/user-rules?agentId=${encodeURIComponent(agentFilter)}`
+    : "/api/admin/user-rules";
+  const { data, error, loading, reload } = useData(rulesUrl),
+    {
+      data: accounting,
+      error: accountingError,
+      reload: reloadAccounting,
+    } = useData("/api/admin/relay-accounting");
   const rules = array(data, "rules");
   const selected = rules.find((r) => r.id === selectedID);
+  async function loadHopStatus(ruleID: string) {
+    setHopLoading(true);
+    setHopError("");
+    try {
+      const res = await api<RecordData>(
+        `/api/admin/user-rules/${encodeURIComponent(ruleID)}/hop-status`,
+      );
+      setHopStatus(res);
+    } catch (e) {
+      setHopError((e as Error).message);
+    } finally {
+      setHopLoading(false);
+    }
+  }
   const states: Record<string, string> = {
     active: "配置已确认",
     pending: "待确认",
@@ -1756,7 +1953,7 @@ export function AdminRules() {
   const rows = rules.filter(
     (r) =>
       (!query ||
-        `${r.userEmail} ${r.userId} ${r.id} ${r.routeName} ${r.targetHost}`
+        `${r.userEmail} ${r.userId} ${r.id} ${r.routeName} ${r.targetHost} ${(r.segments || []).map((seg: RecordData) => `${seg.agentName || ""} ${seg.agentId || ""}`).join(" ")}`
           .toLowerCase()
           .includes(query.toLowerCase())) &&
       (!state || r.state === state) &&
@@ -1872,10 +2069,26 @@ export function AdminRules() {
       <div className="filterbar">
         <input
           aria-label="搜索用户中转"
-          placeholder="邮箱 / 用户 ID / 规则 ID / 目标"
+          placeholder="邮箱 / 用户 ID / 规则 ID / 节点名 / 目标"
           value={query}
           onChange={(e) => setQuery(e.target.value)}
         />
+        {agentFilter && (
+          <div className="actions">
+            <Badge tone="orange">
+              节点筛选：{agentFilterName || agentFilter}
+            </Badge>
+            <Button
+              className="small"
+              onClick={() => {
+                setAgentFilter("");
+                setAgentFilterName("");
+              }}
+            >
+              清除节点筛选
+            </Button>
+          </div>
+        )}
         <select
           aria-label="按线路筛选"
           value={route}
@@ -1983,31 +2196,133 @@ export function AdminRules() {
               <p className="mt8">状态：{status(selected)}</p>
               <RelayStatusDetail rule={selected} />
               <AdminRuleVerify rule={selected} onChanged={reload} />
-              <Table
-                headers={[
-                  "节点 ID",
-                  "监听端口",
-                  "限速",
-                  "节点确认",
-                  "确认时间",
-                  "停止状态",
-                ]}
-                rows={(selected.segments || []).map((seg: RecordData) => [
-                  seg.agentId,
-                  seg.runtime.listenPort,
-                  `${seg.runtime.rateMbps} Mbps`,
-                  (
-                    {
-                      ready: "已确认",
-                      pending: "待确认",
-                      stopped: "已报告停止",
-                      failed: "执行失败",
-                    } as Record<string, string>
-                  )[seg.ackState] || seg.ackState,
-                  date(seg.ackAt),
-                  relaySegmentStopText(seg),
-                ])}
-              />
+              <div className="between mt16">
+                <h3>逐段状态与策略</h3>
+                <Button
+                  className="small soft"
+                  disabled={hopLoading}
+                  onClick={() => void loadHopStatus(selected.id)}
+                >
+                  {hopLoading ? "汇总中…" : "逐跳状态体检"}
+                </Button>
+              </div>
+              <ErrorNotice error={hopError} />
+              {hopStatus && hopStatus.ruleId === selected.id && (
+                <section
+                  className="card mt16"
+                  aria-label="逐跳状态体检结果"
+                >
+                  <div className="between wrap">
+                    <strong>只读逐跳状态汇总</strong>
+                    <div className="actions">
+                      {hopStatus.legacyEntryBilling && (
+                        <Badge tone="orange">旧版入口计费</Badge>
+                      )}
+                      <Badge
+                        tone={
+                          hopStatus.targetProbe?.hasData
+                            ? hopStatus.targetProbe.ok
+                              ? "green"
+                              : "red"
+                            : ""
+                        }
+                      >
+                        出口探针：{hopStatus.targetProbe?.summary || "暂无数据"}
+                      </Badge>
+                    </div>
+                  </div>
+                  <div className="hop-grid">
+                    {(hopStatus.hops || []).map((h: RecordData) => (
+                      <div
+                        className={`hop-card ${h.healthy ? "" : "warn"}`}
+                        key={`${h.index}:${h.agentId}`}
+                      >
+                        <div className="between">
+                          <strong title={h.agentId}>
+                            第 {h.index} 段 · {h.agentName}
+                          </strong>
+                          <div className="actions">
+                            <Badge>
+                              {stageRoleLabels[h.stageRole] || h.stageRole}
+                            </Badge>
+                            {h.billing && <Badge tone="orange">计费点</Badge>}
+                          </div>
+                        </div>
+                        <div>
+                          端口：<code>:{h.listenPort}</code>
+                          {h.udp ? "（TCP + UDP）" : "（TCP）"} · {h.rateMbps}{" "}
+                          Mbps
+                        </div>
+                        <div>入站策略：{h.allowedSourcesSummary}</div>
+                        <div>
+                          同步：{h.online ? "在线" : "离线"} · ACK{" "}
+                          {h.ackState || "—"} · 代次 {h.appliedGeneration || 0}/
+                          {h.configGeneration || 0}
+                          {h.firewallStatus
+                            ? ` · 防火墙 ${h.firewallStatus}`
+                            : ""}
+                        </div>
+                        <Badge tone={h.healthy ? "green" : "red"}>
+                          {h.diagnosis}
+                        </Badge>
+                      </div>
+                    ))}
+                  </div>
+                  {(hopStatus.recommendations || []).length > 0 && (
+                    <div className="mt16">
+                      <Notice tone="orange">
+                        {(hopStatus.recommendations || []).map(
+                          (rec: string, idx: number) => (
+                            <p key={idx}>{rec}</p>
+                          ),
+                        )}
+                      </Notice>
+                    </div>
+                  )}
+                </section>
+              )}
+              <div className="mt16">
+                <Table
+                  headers={[
+                    "节点",
+                    "角色 / 计费",
+                    "入站源 IP 策略",
+                    "监听端口",
+                    "限速",
+                    "节点确认",
+                    "确认时间",
+                    "停止状态",
+                  ]}
+                  rows={(selected.segments || []).map((seg: RecordData) => [
+                    <span title={seg.agentId}>
+                      <strong>{seg.agentName || seg.agentId}</strong>
+                    </span>,
+                    <div className="actions">
+                      <Badge>
+                        {stageRoleLabels[seg.stageRole] ||
+                          seg.stageRole ||
+                          "中转段"}
+                      </Badge>
+                      {(seg.billing || seg.runtime?.billing) && (
+                        <Badge tone="orange">计费点</Badge>
+                      )}
+                    </div>,
+                    seg.allowedSourcesSummary || "—",
+                    seg.runtime.listenPort,
+                    `${seg.runtime.rateMbps} Mbps`,
+                    (
+                      {
+                        ready: "已确认",
+                        pending: "待确认",
+                        stopped: "已报告停止",
+                        failed: "执行失败",
+                      } as Record<string, string>
+                    )[seg.ackState] || seg.ackState,
+                    date(seg.ackAt),
+                    relaySegmentStopText(seg),
+                  ])}
+                />
+              </div>
               <Notice>
                 上下行各自限速，每条规则独立。暂停与删除需要等待节点执行并确认；节点离线时请先恢复管理连接。
               </Notice>

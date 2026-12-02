@@ -130,6 +130,12 @@ test(
           return route.fulfill({ json: { routes: [], userRateMbps: 5 } });
         if (url.pathname === "/api/user/rules")
           return route.fulfill({ json: { rules: [], userRateMbps: 5 } });
+        if (url.pathname === "/api/user/traffic")
+          return route.fulfill({
+            json: { trafficUsed: 0, trafficTotal: 1e9, months: {} },
+          });
+        if (admin && url.pathname === "/api/admin/overview")
+          return route.fulfill({ json: {} });
         if (url.pathname === "/api/tickets")
           return route.fulfill({
             json: { tickets, unreadCount: ticketUnread },

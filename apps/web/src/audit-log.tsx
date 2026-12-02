@@ -15,6 +15,31 @@ const sourceLabels: Record<string, string> = {
   content: "内容与工单",
 };
 
+const actionLabels: Record<string, string> = {
+  "user.save": "修改用户资料/权益",
+  "user.save.force_exceed_seats": "超席位保存用户权益",
+  "user.delete": "删除用户账号",
+  "user.online_payment.update": "变更在线支付权限",
+  "password.recovery.delivery.failed": "找回密码发信失败",
+  "executor.revoke": "紧急撤销执行机凭据",
+  "relay_route.front_sources": "切换前置入口源 IP 策略",
+  "relay_route.hop_sources": "切换跳间源 IP 策略",
+  "route.purge_rules": "下线隧道并撤销规则",
+  "relay_rule.pause": "暂停用户中转规则",
+  "relay_rule.resume": "恢复用户中转规则",
+  "relay_rule.delete": "撤销用户中转规则",
+  "relay.recovery.prepare": "准备中转灾备恢复计划",
+  "relay.recovery.finalize": "完成中转灾备恢复",
+  "order.resolve.fulfill": "人工补发异常兑换记录",
+  "order.resolve.fulfill.force_exceed_seats": "超席位人工补发兑换记录",
+  "order.resolve.credit_wallet": "异常付款转入枫叶余额",
+  "order.resolve.start_refund": "发起线下退款流程",
+  "order.resolve.complete_refund": "完成线下退款",
+  "order.resolve.reopen_review": "重新打开异常付款核对",
+  "backup.disaster_restore": "执行整站灾备离线恢复",
+  "attachment.delete": "删除文章附件",
+};
+
 // One audit row from any of the three audit collections, whose field names
 // differ slightly (actor/userId, target/objectId, reason/note).
 export function auditRow(e: Record<string, any>) {
@@ -87,7 +112,10 @@ export function AuditLog() {
           rows={rows.map((r) => [
             date(r.at),
             <Badge>{sourceLabels[r.source] || r.source || "—"}</Badge>,
-            <span className="mono">{r.action}</span>,
+            <div>
+              {actionLabels[r.action] && <strong>{actionLabels[r.action]}</strong>}
+              <small className="mono">{r.action}</small>
+            </div>,
             r.actor,
             <span className="mono">{r.object}</span>,
             r.note || "—",

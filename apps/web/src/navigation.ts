@@ -4,6 +4,33 @@ export type NavigationGroup = { title: string; items: string[] };
 // this before opening the article page, which then shows that article first.
 export const openArticleKey = "msboost-open-article";
 
+const pageFilterPrefix = "msboost-page-filter:";
+
+export function setPageFilter(view: string, filter: Record<string, string>) {
+  try {
+    sessionStorage.setItem(pageFilterPrefix + view, JSON.stringify(filter));
+  } catch {
+    // Storage unavailable; navigation still opens the target page.
+  }
+}
+
+export function peekPageFilter(view: string): Record<string, string> | null {
+  try {
+    const raw = sessionStorage.getItem(pageFilterPrefix + view);
+    return raw ? (JSON.parse(raw) as Record<string, string>) : null;
+  } catch {
+    return null;
+  }
+}
+
+export function clearPageFilter(view: string) {
+  try {
+    sessionStorage.removeItem(pageFilterPrefix + view);
+  } catch {
+    // Ignore storage errors.
+  }
+}
+
 // Homepage links such as /#deploy open these after signing in.
 export const freeTools = [
   "launcher",
