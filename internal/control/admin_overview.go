@@ -223,13 +223,52 @@ func (a *App) overviewStats(s *State, out map[string]any, now time.Time) {
 	}
 	out["openTickets"], out["unreadTickets"] = open, unread
 	agents, onlineAgents := 0, 0
+	abnormalAgents, offlineAgents, degradedAgents, recoveryAgents, firewallPendingAgents := 0, 0, 0, 0, 0
+	firewallPendingByAgent := map[string]bool{}
+	for _, rule := range ListDocs[UserRule](s, "user_rules") {
+		if rule.State != "active" && rule.State != "pending" && rule.State != "awaiting_front" {
+			continue
+		}
+		for _, seg := range rule.Segments {
+			if seg.FirewallStatus == "error" || seg.FirewallStatus == "pending" {
+				firewallPendingByAgent[seg.AgentID] = true
+			}
+		}
+	}
 	for _, agent := range ListDocs[RelayAgent](s, "relay_agents") {
 		if agent.Archived {
 			continue
 		}
 		agents++
-		if agent.LastSeen > nowMS-45000 {
+		online := agent.LastSeen > nowMS-relayLeaseMS
+		if online {
 			onlineAgents++
+		}
+		abnormal := false
+		if agent.Enabled && !online {
+			offlineAgents++
+			abnormal = true
+		}
+		if agent.AccountingDegraded {
+			degradedAgents++
+			abnormal = true
+		}
+		if relayAgentRecoveryRequired(s, agent) {
+			recoveryAgents++
+			abnormal = true
+		}
+		if online && firewallPendingByAgent[agent.ID] {
+			firewallPendingAgents++
+			abnormal = true
+		}
+		if abnormal {
+			abnormalAgents++
+		}
+	}
+	legacyBillingTunnels := 0
+	for _, route := range ListDocs[Route](s, "routes") {
+		if relayRouteLegacyBillingCount(s, route) > 0 {
+			legacyBillingTunnels++
 		}
 	}
 	executors, onlineExecutors := 0, 0
@@ -240,6 +279,12 @@ func (a *App) overviewStats(s *State, out map[string]any, now time.Time) {
 		}
 	}
 	out["totalAgents"], out["onlineAgents"], out["totalExecutors"], out["onlineExecutors"] = agents, onlineAgents, executors, onlineExecutors
+	out["abnormalAgents"] = abnormalAgents
+	out["offlineAgents"] = offlineAgents
+	out["degradedAgents"] = degradedAgents
+	out["recoveryAgents"] = recoveryAgents
+	out["firewallPendingAgents"] = firewallPendingAgents
+	out["legacyBillingTunnels"] = legacyBillingTunnels
 	estimate := a.cachedCapacity()
 	if estimate.ComputedAt > 0 {
 		out["backupUsedPercent"], out["backupStatus"], out["backupEstimatedAt"], out["backupEstimatedBytes"] = estimate.Percent, estimate.Status, estimate.ComputedAt, estimate.PackedBytes

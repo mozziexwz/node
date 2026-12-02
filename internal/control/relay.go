@@ -91,6 +91,8 @@ type Route struct {
 	EntryAuto                 bool         `json:"entryAuto"`
 	Level                     int          `json:"level"`
 	Order                     int          `json:"order"`
+	// Display-only count populated for admin route list responses; never persisted.
+	LegacyEntryBillingRuleCount int `json:"legacyEntryBillingRuleCount,omitempty"`
 }
 type RelaySegment struct {
 	AgentID                  string            `json:"agentId"`
@@ -124,6 +126,12 @@ type RelaySegment struct {
 	// A ready ACK for the previous source policy cannot confirm an unissued edit.
 	FrontSourcesPending bool `json:"frontSourcesPending,omitempty"`
 	ConfigError         bool `json:"configError,omitempty"`
+	// Display-only fields populated exclusively in admin RelayRuleView responses; never persisted.
+	AgentName             string `json:"agentName,omitempty"`
+	StageRole             string `json:"stageRole,omitempty"`
+	Billing               bool   `json:"billing,omitempty"`
+	AllowedSourcesMode    string `json:"allowedSourcesMode,omitempty"`
+	AllowedSourcesSummary string `json:"allowedSourcesSummary,omitempty"`
 }
 type UserRule struct {
 	ID                        string         `json:"id"`
@@ -224,6 +232,7 @@ func relayRuleView(s *State, rule UserRule, admin bool, now int64) RelayRuleView
 		if u != nil {
 			out.UserEmail = u.Email
 		}
+		relayEnrichAdminSegments(s, &out.UserRule, rule, route)
 	}
 	policyCurrent := rule.EntitlementVersion == entitlementVersion(s, rule.UserID)
 	stopped := true
@@ -701,6 +710,7 @@ func (a *App) RegisterRelay(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/admin/user-rules", a.relayUserRules)
 	mux.HandleFunc("GET /api/admin/relay-accounting", a.relayAccountingV2)
 	mux.HandleFunc("GET /api/admin/user-rules/{id}", a.relayAdminRule)
+	mux.HandleFunc("GET /api/admin/user-rules/{id}/hop-status", a.relayAdminRuleHopStatus)
 	mux.HandleFunc("PATCH /api/admin/user-rules/{id}", a.relayEditRule)
 	mux.HandleFunc("DELETE /api/admin/user-rules/{id}", a.relayDeleteRule)
 	mux.HandleFunc("POST /api/admin/user-rules/{id}/verify", a.relayAdminVerify)
@@ -764,6 +774,9 @@ func (a *App) relayRoutes(w http.ResponseWriter, r *http.Request) {
 					route.EntryAddresses = nil
 					route.AllowAnyFrontSource = false
 					route.AllowAnyHopSource = false
+					route.LegacyEntryBillingRuleCount = 0
+				} else {
+					route.LegacyEntryBillingRuleCount = relayRouteLegacyBillingCount(s, route)
 				}
 				out = append(out, route)
 			}
@@ -1058,6 +1071,7 @@ func (a *App) relaySaveRoute(w http.ResponseWriter, r *http.Request) {
 			comparable := func(r Route) Route {
 				r.Name, r.Enabled, r.AdmissionsClosed, r.RateMbps = "", false, false, 0
 				r.Version, r.Order, r.Online, r.Availability = 0, 0, false, ""
+				r.LegacyEntryBillingRuleCount = 0
 				r.AllowAnyFrontSource, r.AllowAnyHopSource = false, false
 				return r
 			}
@@ -1088,6 +1102,7 @@ func (a *App) relaySaveRoute(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		route.Online = false
+		route.LegacyEntryBillingRuleCount = 0
 		if frontChanged {
 			if err := commerceAudit(s, admin.ID, "relay_route.front_sources", route.ID); err != nil {
 				return err
@@ -1259,14 +1274,32 @@ func (a *App) relayUserRules(w http.ResponseWriter, r *http.Request) {
 				view := relayRuleView(s, rule, admin, time.Now().UnixMilli())
 				if admin {
 					q := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("q")))
-					if q != "" && !strings.Contains(strings.ToLower(view.UserEmail+" "+rule.UserID+" "+rule.ID+" "+rule.RouteName+" "+rule.TargetHost), q) {
-						continue
+					if q != "" {
+						haystack := view.UserEmail + " " + rule.UserID + " " + rule.ID + " " + rule.RouteName + " " + rule.TargetHost
+						for _, seg := range view.Segments {
+							haystack += " " + seg.AgentID + " " + seg.AgentName
+						}
+						if !strings.Contains(strings.ToLower(haystack), q) {
+							continue
+						}
 					}
 					if state := r.URL.Query().Get("state"); state != "" && view.State != state {
 						continue
 					}
 					if routeID := r.URL.Query().Get("routeId"); routeID != "" && rule.RouteID != routeID {
 						continue
+					}
+					if agentID := r.URL.Query().Get("agentId"); agentID != "" {
+						hasAgent := false
+						for _, seg := range rule.Segments {
+							if seg.AgentID == agentID {
+								hasAgent = true
+								break
+							}
+						}
+						if !hasAgent {
+							continue
+						}
 					}
 				}
 				out = append(out, view)

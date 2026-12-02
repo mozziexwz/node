@@ -56,8 +56,10 @@ type TicketReply struct {
 	CreatedAt int64  `json:"createdAt"`
 }
 type Ticket struct {
-	ID              string        `json:"id"`
-	UserID          string        `json:"userId"`
+	ID     string `json:"id"`
+	UserID string `json:"userId"`
+	// Display-only submitter email populated for admin ticket responses; never persisted.
+	UserEmail       string        `json:"userEmail,omitempty"`
 	Title           string        `json:"title"`
 	Status          string        `json:"status"`
 	CreatedAt       int64         `json:"createdAt"`
@@ -91,6 +93,7 @@ func (a *App) RegisterContent(m *http.ServeMux) {
 	m.HandleFunc("POST /api/tickets/{id}/read", a.readTicket)
 	m.HandleFunc("PATCH /api/tickets/{id}", a.editTicket)
 	m.HandleFunc("GET /api/admin/overview", a.overview)
+	m.HandleFunc("GET /api/admin/search", a.adminSearch)
 	m.HandleFunc("GET /api/admin/audit", a.auditList)
 }
 func (a *App) listArticles(w http.ResponseWriter, r *http.Request) {
@@ -608,6 +611,11 @@ func (a *App) listTickets(w http.ResponseWriter, r *http.Request) {
 			if u.Role == "admin" || t.UserID == u.ID {
 				ticketMetadata(&t)
 				t.UnreadCount = ticketUnreadCount(t, u.Role == "admin")
+				if u.Role == "admin" {
+					t.UserEmail = ticketOwnerEmail(s, t)
+				} else {
+					t.UserEmail = ""
+				}
 				unreadCount += t.UnreadCount
 				out = append(out, t)
 			}
@@ -679,6 +687,7 @@ func (a *App) replyTicket(w http.ResponseWriter, r *http.Request) {
 		Fail(w, 429, "回复过于频繁，请稍后重试")
 		return
 	}
+	var updated Ticket
 	err = a.Store.Update(func(s *State) error {
 		v, ok := LoadDoc[Ticket](s, "tickets", r.PathValue("id"))
 		if !ok || (u.Role != "admin" && v.UserID != u.ID) {
@@ -697,14 +706,23 @@ func (a *App) replyTicket(w http.ResponseWriter, r *http.Request) {
 		} else {
 			v.MemberReadAt = v.UpdatedAt
 		}
+		v.UserEmail = ""
 		ticketMetadata(&v)
-		return SaveDoc(s, "tickets", v.ID, v)
+		if err := SaveDoc(s, "tickets", v.ID, v); err != nil {
+			return err
+		}
+		updated = v
+		updated.UnreadCount = ticketUnreadCount(updated, u.Role == "admin")
+		if u.Role == "admin" {
+			updated.UserEmail = ticketOwnerEmail(s, updated)
+		}
+		return nil
 	})
 	if err != nil {
 		Fail(w, 409, err.Error())
 		return
 	}
-	WriteJSON(w, 200, map[string]bool{"ok": true})
+	WriteJSON(w, 200, map[string]any{"ok": true, "ticket": updated})
 }
 
 func (a *App) readTicket(w http.ResponseWriter, r *http.Request) {
@@ -756,6 +774,7 @@ func (a *App) editTicket(w http.ResponseWriter, r *http.Request) {
 		}
 		v.Status = in.Status
 		v.UpdatedAt = time.Now().UnixMilli()
+		v.UserEmail = ""
 		ticketMetadata(&v)
 		return SaveDoc(s, "tickets", v.ID, v)
 	})
