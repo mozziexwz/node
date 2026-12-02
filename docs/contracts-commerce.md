@@ -106,3 +106,9 @@ TLS跳使用GOST 3.3.0的tls listener与forward+tls连接器。每条用户规�
 
 - 人工补发（`resolve` 的 `fulfill`）或管理员修改账号权益后，会取消该账号其他仍有效的在线待付订单并作废支付链接，避免叠加权益和重复占用席位。
 - 兑换码幂等重放先核对账号状态：已删除或停用的账号不会再得到重放结果。
+
+## v2.19.0 补充
+
+- 管理员 `GET /api/admin/routes` 每条线路额外返回只读字段 `legacyEntryBillingRuleCount`（关联的升级前按入口计费多跳规则数，仅视图计算，不持久化）。普通用户的 `GET /api/routes` 不返回此字段。
+- 管理员规则视图（`GET /api/admin/user-rules`、`GET/PATCH/DELETE /api/admin/user-rules/{id}`）每段 `segments[]` 额外返回只读展示字段：`agentName`、`stageRole`（`entry` / `hop` / `exit`）、`billing`、`allowedSourcesMode`（`any` / `front` / `prev_hop`）与 `allowedSourcesSummary`（不回显原始源 IP 列表、密钥或证书，不持久化）；普通用户规则视图不包含 `segments` 及以上字段。`GET /api/admin/user-rules` 支持 `agentId` 精确筛选，且 `q` 同时匹配节点名。
+- 新增管理员只读体检接口 `GET /api/admin/user-rules/{id}/hop-status`（管理员鉴权 + 限频）：仅汇总控制面已有状态（每段节点名、角色、在线与最后同步时间、监听端口与速率、ACK 状态与代次、`runtimeHashMatch`、防火墙就绪状态、计费标记、入站源 IP 策略、已有出口探针 `targetProbe` 结论与延迟、目标校验 `verify` 摘要及中文排障建议）。控制面不主动直连各跳端口，不改 Agent v2 协议，不返回执行机出口 IP 或任何秘密；无探针数据时明确返回 `hasData:false` 与「暂无数据」。

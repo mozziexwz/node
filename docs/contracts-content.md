@@ -139,3 +139,9 @@ MSBOOST 本地版是在用户自己电脑上通过 SSH 部署节点和中转的 
 ## v2.18.0 补充
 
 文章排序、置顶和发布/公开切换的响应除 `articles` 外还返回 `notice`（管理员可见的完整公告）。前端合并更新，不再因列表变更丢失公告编辑区。
+
+## v2.19.0 补充
+
+- `GET /api/admin/overview` 向后兼容地补充只读告警计数：`abnormalAgents`、`offlineAgents`、`degradedAgents`、`recoveryAgents`、`firewallPendingAgents` 与 `legacyBillingTunnels`（含旧版入口计费多跳规则的隧道数），供管理端运营概览顶部异常栏与侧栏告警徽标共用同一路 60 秒可见轮询展示。
+- 管理员读取工单列表（`GET /api/tickets`）与回复工单（`POST /api/tickets/{id}/replies`）返回每张工单的只读 `userEmail` 字段（不持久化，普通会员视图不返回）；回复接口同时返回更新后的 `ticket` 对象，便于前端原地追加回复并同步刷新未读数。
+- 新增管理员有界只读速搜接口 `GET /api/admin/search?q=...`（管理员鉴权 + 限频，`q` 去首尾空白后须为 2–64 字符，否则 400）：在只读事务内扫描用户邮箱、订单号、用户中转规则 ID/端口、中转节点名、隧道名和工单标题/邮箱，每类最多返回 5 条 `{kind,id,label,sub,view,filter}`；不索引执行机，不返回执行机出口 IP、支付链接、密封规则或任何密钥。
