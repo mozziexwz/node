@@ -591,6 +591,116 @@ func TestV2RepeatedCrashBacksOffAndShowsFailed(t *testing.T) {
 	}
 }
 
+// A GOST that becomes briefly ready and then crashes must not reset its
+// failure counter on the ready event alone; backoff still applies until the
+// process stays ready for v2StableReadyDuration.
+func TestV2RepeatedCrashAfterReadyBacksOffUntilStable(t *testing.T) {
+	s, ctx, target := v2TestFixture(t)
+	command := v2TestCommand(t, "test-v2-ready-crash-loop", target)
+	request, response := v2TestResponse(s, []V2Command{command})
+	if err := s.applyV2Response(ctx, request, response); err != nil {
+		t.Fatal(err)
+	}
+	kill := func() {
+		t.Helper()
+		s.mu.Lock()
+		p := s.processes[command.RuleID]
+		s.mu.Unlock()
+		if p == nil {
+			t.Fatal("no process to stop")
+		}
+		_ = p.cmd.Process.Kill()
+		select {
+		case <-p.done:
+		case <-time.After(3 * time.Second):
+			t.Fatal("killed helper did not exit")
+		}
+	}
+	reconcile := func() (string, time.Time) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if err := s.reconcileV2Locked(ctx); err != nil {
+			t.Fatal(err)
+		}
+		return s.v2.disk.Records[command.RuleID].State, s.v2.retryAt[command.RuleID]
+	}
+
+	// First crash shortly after becoming ready restarts at once.
+	v2WaitState(t, s, ctx, command.RuleID, "ready")
+	kill()
+	if state, _ := reconcile(); state == "failed" {
+		t.Fatal("first exit after brief ready was not restarted at once")
+	}
+
+	// Reaching ready briefly on the replacement must not clear failure count;
+	// a second quick crash enters failed state and backs off ~5s.
+	v2WaitState(t, s, ctx, command.RuleID, "ready")
+	kill()
+	state, retry := reconcile()
+	if state != "failed" || !retry.After(time.Now().Add(3*time.Second)) {
+		t.Fatalf("second brief-ready crash: state %s, retry in %v", state, time.Until(retry))
+	}
+	if state, _ = reconcile(); state != "failed" {
+		t.Fatal("restarted during the back-off after brief-ready crash")
+	}
+	disk, err := loadV2State(s.cfg, s.v2.disk.AgentID)
+	if err != nil || disk.Records[command.RuleID].State != "failed" {
+		t.Fatalf("failed state not durable: %v", err)
+	}
+
+	// A third brief-ready crash after backoff expires extends the wait to ~10s.
+	s.mu.Lock()
+	delete(s.v2.retryAt, command.RuleID)
+	s.mu.Unlock()
+	if state, _ = reconcile(); state == "failed" {
+		t.Fatal("did not restart once backoff expired")
+	}
+	v2WaitState(t, s, ctx, command.RuleID, "ready")
+	kill()
+	state, retry = reconcile()
+	if state != "failed" || !retry.After(time.Now().Add(7*time.Second)) {
+		t.Fatalf("third brief-ready crash did not extend backoff: state %s, retry in %v", state, time.Until(retry))
+	}
+
+	// Once a replacement remains ready for v2StableReadyDuration, the failure
+	// counter resets and a later isolated crash restarts immediately.
+	s.mu.Lock()
+	delete(s.v2.retryAt, command.RuleID)
+	s.mu.Unlock()
+	if state, _ = reconcile(); state == "failed" {
+		t.Fatal("did not restart after backoff cleared")
+	}
+	v2WaitState(t, s, ctx, command.RuleID, "ready")
+	s.mu.Lock()
+	s.processes[command.RuleID].readyAt = time.Now().Add(-v2StableReadyDuration - time.Second)
+	s.mu.Unlock()
+	if state, _ = reconcile(); state != "ready" {
+		t.Fatalf("expected ready after stable window, got %s", state)
+	}
+	s.mu.Lock()
+	remainingFailures := s.v2.failures[command.RuleID]
+	s.mu.Unlock()
+	if remainingFailures != 0 {
+		t.Fatalf("stable ready process kept failure count %d", remainingFailures)
+	}
+	kill()
+	if state, _ = reconcile(); state == "failed" {
+		t.Fatal("isolated crash after stable run did not restart at once")
+	}
+
+	// Even if a process exits after remaining ready for v2StableReadyDuration
+	// before a reconcile tick observes the threshold, its exit still resets.
+	v2WaitState(t, s, ctx, command.RuleID, "ready")
+	s.mu.Lock()
+	s.v2.failures[command.RuleID] = 2
+	s.processes[command.RuleID].readyAt = time.Now().Add(-v2StableReadyDuration - time.Second)
+	s.mu.Unlock()
+	kill()
+	if state, _ = reconcile(); state == "failed" {
+		t.Fatal("crash after unobserved stable run did not reset backoff")
+	}
+}
+
 func TestV2CacheColdStartRebuildsRunningRulesAndRetainsTombstones(t *testing.T) {
 	s, ctx, target := v2TestFixture(t)
 	command := v2TestCommand(t, "test-v2-cold-running", target)

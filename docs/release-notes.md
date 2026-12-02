@@ -2,7 +2,7 @@
 
 ## v2.19.0 · 全站界面与交互升级（管理端与会员端）
 
-本版沿用既有视觉风格与侧栏导航结构，围绕日常运维效率、多级隧道排障、会员中转配置与手机端应急操作进行界面与交互升级；后端仅新增向后兼容的只读展示字段和只读汇总/速搜接口，不改动 Agent v2 协议，也不改变业务计费与鉴权规则。
+本版沿用既有视觉风格与侧栏导航结构，围绕日常运维效率、多级隧道排障、会员中转配置与手机端应急操作进行界面与交互升级；后端仅新增向后兼容的只读展示字段和只读汇总/速搜接口，不改动 Agent v2 协议，也不改变业务计费与鉴权规则；同时修复中转 Agent 在 GOST 短暂就绪后立即崩溃时未触发重启退避的边界稳定性问题。
 
 ### 管理端升级
 
@@ -28,7 +28,11 @@
 - 管理员 `GET /api/admin/overview` 补充 `abnormalAgents`（及分项）与 `legacyBillingTunnels`；`GET /api/admin/routes` 补充 `legacyEntryBillingRuleCount`；管理员 `RelayRuleView` 每段补充 `agentName`、`stageRole`、`billing`、`allowedSourcesMode`、`allowedSourcesSummary`（普通会员视图不包含）；管理员 `GET /api/tickets` 与回复响应补充 `userEmail`；`GET /api/admin/user-rules` 支持 `agentId` 筛选和节点名搜索。
 - 新增 `GET /api/admin/user-rules/{id}/hop-status` 与 `GET /api/admin/search?q=...` 两个管理员只读限频接口。
 
-**升级**：只需升级网站（`sudo msboost upgrade --version v2.19.0`）。执行机、中转 Agent、客户前置机与游戏节点均无需升级，v2.18.0（及既有 v2 Agent）可直接配合运行。
+### 中转 Agent 稳定性修复
+
+- **GOST 短暂就绪后反复崩溃正确触发退避**：修复 `internal/relayruntime/v2_runtime.go` 在刚收到 `ready` 时即清零异常退出计数的问题。现在需进程持续稳定就绪满 30 秒后才清零失败计数（规则暂停或撤销时也会清理残留退避状态），避免 GOST 每次启动短暂就绪后随即崩溃时反复立即重启并掩盖 `failed` 状态；已补齐对应回归测试。
+
+**升级**：网站执行 `sudo msboost upgrade --version v2.19.0`。执行机、客户前置机与游戏节点均无需升级；中转 Agent 升级为**可选**（v2.18.0 及既有 v2 Agent 可直接配合运行；如需合入上述 GOST 崩溃退避修复，可在维护窗口原地升级中转 Agent 至 v2.19.0）。
 
 **验收步骤**：
 

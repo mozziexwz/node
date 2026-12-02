@@ -37,6 +37,8 @@ type process struct {
 	done            chan struct{}
 	stopping        bool
 	startedAt       int64
+	readyAt         time.Time
+	exitedAt        time.Time
 	v2BillingPeriod string
 	serviceReady    bool
 	firewallStatus  string
@@ -282,11 +284,16 @@ func (s *runtimeState) observer(w http.ResponseWriter, r *http.Request) {
 				p.ack.State = "ready"
 				p.ack.Message = "GOST listener bound; public reachability not independently verified"
 				s.refreshFirewallLocked(p)
+				if p.ack.State == "ready" && p.readyAt.IsZero() {
+					p.readyAt = time.Now()
+				}
 			case "failed":
+				p.readyAt = time.Time{}
 				p.ack.State = "failed"
 				p.ack.Message = "GOST service failed"
 			case "closed":
 				// A service event cannot prove the child has exited.
+				p.readyAt = time.Time{}
 				p.ack.State = "failed"
 			}
 		case "stats":
@@ -302,6 +309,9 @@ func (s *runtimeState) observer(w http.ResponseWriter, r *http.Request) {
 				p.ack.State = "ready"
 				p.ack.Message = "GOST listener bound; public reachability not independently verified"
 				s.refreshFirewallLocked(p)
+				if p.ack.State == "ready" && p.readyAt.IsZero() {
+					p.readyAt = time.Now()
+				}
 			}
 			if s.cfg.OfflinePolicy == KeepLast {
 				s.recordV2TrafficLocked(p, input, output, connections, time.Now().UnixMilli())
@@ -338,6 +348,9 @@ func (s *runtimeState) refreshFirewallLocked(p *process) {
 	if p.firewallStatus == "ready" {
 		p.ack.State = "ready"
 		p.ack.Message = "Listener and local firewall ready; public reachability not independently verified"
+		if p.readyAt.IsZero() {
+			p.readyAt = time.Now()
+		}
 	} else {
 		// Keep an already-running forward alive if maintenance evidence becomes
 		// stale. Never restart its listener just to repair a firewall or report.
@@ -539,6 +552,7 @@ func (s *runtimeState) startPreparedLocked(ctx context.Context, rule Rule, prepa
 		cleanupTLS()
 		os.Remove(path)
 		s.mu.Lock()
+		p.exitedAt = time.Now()
 		if p.stopping {
 			p.ack.State = "stopped"
 		} else {

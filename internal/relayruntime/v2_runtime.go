@@ -16,6 +16,10 @@ import (
 	"time"
 )
 
+// v2StableReadyDuration is how long a GOST process must remain ready before
+// its unexpected-exit backoff counter resets.
+const v2StableReadyDuration = 30 * time.Second
+
 type v2Prepared struct {
 	commandID string
 	process   *preparedProcess
@@ -25,7 +29,8 @@ type v2RuntimeState struct {
 	path     string
 	prepared map[string]v2Prepared
 	retryAt  map[string]time.Time
-	// failures counts unexpected GOST exits per rule since it was last ready.
+	// failures counts unexpected GOST exits per rule since it last remained
+	// ready for v2StableReadyDuration.
 	failures             map[string]int
 	controlStatus        string
 	sequence             int64
@@ -241,6 +246,8 @@ func (s *runtimeState) reconcileV2Locked(ctx context.Context) error {
 		p := s.processes[id]
 		state := record.State
 		if !v2RunningAction(command.Action) {
+			delete(s.v2.failures, id)
+			delete(s.v2.retryAt, id)
 			if prepared, ok := s.v2.prepared[id]; ok {
 				prepared.process.cleanup()
 				delete(s.v2.prepared, id)
@@ -255,9 +262,13 @@ func (s *runtimeState) reconcileV2Locked(ctx context.Context) error {
 		} else {
 			if p != nil && processDone(p) {
 				unexpected := !p.stopping
+				stableReady := !p.readyAt.IsZero() && !p.exitedAt.IsZero() && p.exitedAt.Sub(p.readyAt) >= v2StableReadyDuration
 				delete(s.processes, id)
 				p = nil
 				if unexpected {
+					if stableReady {
+						delete(s.v2.failures, id)
+					}
 					// The first crash restarts at once; repeated ones back
 					// off from 5s to 60s and the rule shows failed meanwhile,
 					// instead of a restart every second hiding the fault.
@@ -282,7 +293,12 @@ func (s *runtimeState) reconcileV2Locked(ctx context.Context) error {
 					p.ack.Version = command.Rule.Version
 					if p.ack.State == "ready" {
 						state = "ready"
-						delete(s.v2.failures, id)
+						if p.readyAt.IsZero() {
+							p.readyAt = time.Now()
+						}
+						if time.Since(p.readyAt) >= v2StableReadyDuration {
+							delete(s.v2.failures, id)
+						}
 						copy := command
 						record.LastApplied = &copy
 					} else {
