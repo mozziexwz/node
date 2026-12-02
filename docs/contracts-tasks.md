@@ -227,3 +227,12 @@ GOST 下载归档保持固定 SHA256 校验，程序在受保护的 `/usr/local/
 - 任务审计的类型筛选包含 `gost-mirror-probe`。
 - 未被领取的任务撤回时先就地过期，任务记录写入成功后才移出队列；写入失败由队列清理补记，不再永久停留在排队状态。客户前置机任务超时会撤回未领取的任务。
 - 前置机任务按前置机实际转发到的入口地址与规则绑定，失败时能正确提示检查自备服务器。
+
+## v2.20.0 补充：执行机原地升级与面板一键升级
+
+- 执行机支持通过本机 `agent.sh --capability executor --upgrade-in-place` 原地升级并保留既有身份与环境配置；服务运行目录写入 `executor-health.json`，安装脚本在重启后最多 30 秒内用 `--capability executor-health` 校验当前 `InvocationID` 真实连上控制面，失败自动回滚。
+- 执行机在探测到本机受限更新器套接字 `/run/msboost-agent-updater/updater.sock` 存在时，在轮询与心跳请求头附加 `X-MSBOOST-Executor-Upgrade: 1`（能力标记 `agent_upgrade_v1`）。
+- 面板开启 `agentUpgrade.enabled`（默认关闭）后，可通过 `POST /api/admin/executors/{id}/upgrade`、`POST /api/admin/agent-upgrades/batch` 发起单台或批量顺序升级；`GET /api/admin/executors` 同时返回每台执行机的 `upgradeSupported`、`upgradeAvailable`、`latestUpgrade` 以及顶层只读摘要 `agentUpgrade`。
+- 只要执行机存在阻塞态升级记录（`queued`、`draining`、`downloading`、`installing` 或 `timeout_unknown`），`GET /api/executor/next`（含快速通道）一律返回 204，且在领取事务内二次复核，绝不派发新任务；同样阻断整站停站备份。
+- 执行机在收到 `X-MSBOOST-Agent-Upgrade: 1` 响应头后调用 `POST /api/executor/upgrade-sync`：进入最长 60 分钟的优雅排空，停止领取新任务并等待当前运行任务及内存待补报结果全部清零，随后携带 `claimInstall: true` 与控制面原子争夺安装权；只有 `installApproved: true` 时才触发本机更新器。管理员的 `POST /api/admin/agent-upgrades/{role}/{id}/cancel` 与 `claimInstall` 在同一写事务内互斥，已进入 `downloading`/`installing`/`timeout_unknown` 后拒绝取消（409）。
+- 进入安装阶段 10 分钟或排空 65 分钟仍未收到终态回报时转为 `timeout_unknown`，继续维持派单、重复升级与停站备份阻断，直到节点自行回报新版本或管理员经 `POST /api/admin/agent-upgrades/{role}/{id}/resolve`（`confirm:"RESOLVE_AGENT_UPGRADE_UNKNOWN"`）核实解除。

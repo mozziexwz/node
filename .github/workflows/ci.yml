@@ -123,7 +123,7 @@ jobs:
           python3 -m unittest discover -s internal/executor -p free_relay_guard_test.py -v
           python3 -B -m unittest discover -s installers/node -p 'test_*.py' -v
           go test -race -tags msboost_joint_test ./internal/control -run '^TestDisasterJointSFTPObservation$' -count=1
-      - run: go build ./cmd/server && go build ./cmd/agent && go build ./cmd/restore
+      - run: go build ./cmd/server && go build ./cmd/agent && go build ./cmd/restore && go build ./cmd/release-sign
   go-race:
     name: Go race tests
     runs-on: ubuntu-latest

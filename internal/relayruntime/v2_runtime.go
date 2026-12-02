@@ -31,16 +31,16 @@ type v2RuntimeState struct {
 	retryAt  map[string]time.Time
 	// failures counts unexpected GOST exits per rule since it last remained
 	// ready for v2StableReadyDuration.
-	failures             map[string]int
-	controlStatus        string
-	sequence             int64
-	cacheOnly            bool
-	token                string
-	wake                 chan struct{}
+	failures              map[string]int
+	controlStatus         string
+	sequence              int64
+	cacheOnly             bool
+	token                 string
+	wake                  chan struct{}
 	credentialGeneration  int64
 	upgradePanelSupported bool
 	targetProbeResults    map[string]targetProbeRecord
-	targetProbeRunning   map[string]bool
+	targetProbeRunning    map[string]bool
 }
 
 func v2RunningAction(action string) bool { return action == "upsert" || action == "resume" }

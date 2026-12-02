@@ -1205,6 +1205,7 @@ func (t *TaskService) heartbeat(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set(agentUpgradeHeader, "1")
 	WriteJSON(w, 200, map[string]bool{"ok": true})
 }
+
 var errExecutorUpgrading = errors.New("executor upgrade in progress")
 
 func (t *TaskService) next(w http.ResponseWriter, r *http.Request) {
