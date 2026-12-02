@@ -209,14 +209,16 @@ export function Badge({
   return <span className={`badge ${tone}`}>{children}</span>;
 }
 export function CopyButton({
-  text,
+  text = "",
+  onCopy,
   label = "复制",
   copiedLabel = "已复制 ✓",
   className = "",
   onError,
   ...props
-}: Omit<React.ButtonHTMLAttributes<HTMLButtonElement>, "onError"> & {
-  text: string;
+}: Omit<React.ButtonHTMLAttributes<HTMLButtonElement>, "onError" | "onCopy"> & {
+  text?: string;
+  onCopy?: () => Promise<void>;
   label?: string;
   copiedLabel?: string;
   onError?: (msg: string) => void;
@@ -235,7 +237,8 @@ export function CopyButton({
       onClick={async (e) => {
         props.onClick?.(e);
         try {
-          await copyText(text);
+          if (onCopy) await onCopy();
+          else await copyText(text);
           setCopied(true);
           if (timer.current !== null) window.clearTimeout(timer.current);
           timer.current = window.setTimeout(() => setCopied(false), 2000);
