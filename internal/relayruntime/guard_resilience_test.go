@@ -120,7 +120,9 @@ func TestSocksGuardLogsRefusedSources(t *testing.T) {
 	g.serve(ctx)
 	defer g.wait()
 	defer g.close()
-	conn, err := net.DialTimeout("tcp", g.listener.Addr().String(), time.Second)
+	// Dial IPv4 loopback explicitly: the wildcard listen address resolves to
+	// [::1] on Linux runners, and the check below looks for the IPv4 source.
+	conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", g.listener.Addr().(*net.TCPAddr).Port), time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}

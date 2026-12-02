@@ -226,8 +226,19 @@ subprocess.run=fake_run
 			if scenario == "udp-cleanup" {
 				wantItems = 5 // directory, unit, TCP ufw, UDP ufw, UDP firewalld runtime
 			}
-			if json.Unmarshal(raw, &report) != nil || len(report.Items) != wantItems || report.Removed || !ValidCleanupReport(&report, "relay", false) {
+			if json.Unmarshal(raw, &report) != nil || len(report.Items) != wantItems || report.Removed {
 				t.Fatalf("invalid preview %s", out)
+			}
+			// The fixture lives under a temporary root; validate the report the
+			// production way with that prefix removed, as on a real server.
+			public := report
+			public.Items = nil
+			for _, item := range report.Items {
+				item.Path = strings.TrimPrefix(item.Path, root)
+				public.Items = append(public.Items, item)
+			}
+			if !ValidCleanupReport(&public, "relay", false) {
+				t.Fatalf("preview fails the public report check %s", out)
 			}
 			if _, err := os.Stat(filepath.Join(root, "calls")); !os.IsNotExist(err) {
 				t.Fatal("preview modified services")

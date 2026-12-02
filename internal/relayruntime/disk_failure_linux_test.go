@@ -213,7 +213,16 @@ func TestRealGostPrivateDiskFullKeepsOriginalConnection(t *testing.T) {
 		t.Fatal("restored capacity lost the retained accounting warning/samples")
 	}
 	request, response = v2TestResponse(s, []V2Command{candidate})
-	if err := s.applyV2Response(ctx, request, response); err == nil {
+	// Since v2.18.0 a degraded node holds back only the running command, so
+	// pause and revoke in the same response still apply and the response
+	// itself may be accepted. The candidate must still not be authorized.
+	if err := s.applyV2Response(ctx, request, response); err != nil {
+		t.Logf("degraded response after capacity restore: %v", err)
+	}
+	s.mu.Lock()
+	kept := s.v2.disk.Records[command.RuleID]
+	s.mu.Unlock()
+	if kept.Command.CommandID != command.CommandID || kept.Command.RuntimeHash != command.RuntimeHash {
 		t.Fatal("restored disk silently unfroze new configuration")
 	}
 	pulse()

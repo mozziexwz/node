@@ -162,7 +162,18 @@ func TestGostDownloadReportsAndStats(t *testing.T) {
 	}
 	// Stats aggregate and stay bounded; five failed fallbacks raise an alert.
 	_ = a.Store.Update(func(state *State) error {
-		now := time.Now().UnixMilli()
+		// Synthetic events are stamped just before the job's own report, so
+		// it stays the newest whatever time passed since it was recorded
+		// (the race detector made a time.Now() anchor push it out).
+		var now int64
+		for _, event := range ListDocs[gostStatEvent](state, gostStatsCollection) {
+			if event.TaskID == job.ID {
+				now = event.CreatedAt
+			}
+		}
+		if now == 0 {
+			t.Fatal("job report was not recorded")
+		}
 		for i := 0; i < 600; i++ {
 			event := gostStatEvent{ID: fmt.Sprintf("event-%04d", i), Kind: "relay", Source: "cache", DurationMs: 10, CreatedAt: now - int64(600-i)}
 			if i >= 595 {
