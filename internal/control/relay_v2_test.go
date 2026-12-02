@@ -786,3 +786,53 @@ func TestRelayQuickPauseResumeIssuesTheNewVersion(t *testing.T) {
 		t.Fatalf("issued version reissued again: %+v", again.Commands)
 	}
 }
+
+// Segments stored by v2.17.0 have no IssuedVersion (0). That means unknown,
+// not "matches": a pause and resume between syncs must still reach the node,
+// and a rule left alone is reissued once with its current version (the same
+// runtime hash, so the node treats it as metadata). Either way the version is
+// then recorded and not issued again.
+func TestRelayLegacySegmentWithoutIssuedVersionIssuesOnce(t *testing.T) {
+	for _, resume := range []bool{true, false} {
+		name := "unchanged"
+		if resume {
+			name = "pause-resume-between-syncs"
+		}
+		t.Run(name, func(t *testing.T) {
+			f := newRelayV2Fixture(t)
+			f.ready(t)
+			var version int64
+			if err := f.app.Store.Update(func(s *State) error {
+				rule, _ := LoadDoc[UserRule](s, "user_rules", f.user.ID+":route")
+				for i := range rule.Segments {
+					rule.Segments[i].IssuedVersion = 0 // as stored before v2.18.0
+				}
+				if resume {
+					rule.State = "paused"
+					relayResumeRule(&rule)
+				}
+				version = rule.Version
+				return SaveDoc(s, "user_rules", f.user.ID+":route", rule)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			out := f.sync(t, 1)
+			if len(out.Commands) != 1 || out.Commands[0].Action != "upsert" || out.Commands[0].Rule == nil || out.Commands[0].Rule.Version != version {
+				t.Fatalf("legacy segment version %d not issued: %+v", version, out.Commands)
+			}
+			f.sync(t, 1, v2Ready(out.Commands[0]))
+			if again := f.sync(t, 1); len(again.Commands) != 0 {
+				t.Fatalf("legacy segment reissued again: %+v", again.Commands)
+			}
+			_ = f.app.Store.View(func(s *State) error {
+				rule, _ := LoadDoc[UserRule](s, "user_rules", f.user.ID+":route")
+				for _, seg := range rule.Segments {
+					if seg.AgentID == f.agents[1].ID && seg.IssuedVersion != version {
+						t.Fatalf("issued version not recorded: %d, want %d", seg.IssuedVersion, version)
+					}
+				}
+				return nil
+			})
+		})
+	}
+}

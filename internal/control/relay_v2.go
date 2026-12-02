@@ -290,7 +290,10 @@ func (a *App) relayV2Issue(s *State, catalog *RelayV2Catalog, agent RelayAgent, 
 		}
 		command.BillingPeriodID = period
 	}
-	sameVersion := action != "upsert" || seg.IssuedVersion == 0 || seg.IssuedVersion == wireRule.Version
+	// A segment stored before v2.18.0 has no IssuedVersion (0): its issued
+	// version is unknown, so it is reissued once rather than assumed current.
+	// The runtime hash is unchanged, so the node applies it as metadata.
+	sameVersion := action != "upsert" || seg.IssuedVersion == wireRule.Version
 	if exists && previous.Action == action && previous.RuntimeHash == command.RuntimeHash && previous.BillingPeriodID == command.BillingPeriodID && sameVersion {
 		if action == "upsert" {
 			// A second edit may have restored the already-issued policy.

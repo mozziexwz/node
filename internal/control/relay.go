@@ -116,9 +116,10 @@ type RelaySegment struct {
 	// ready until the Agent has applied it.
 	IssuedUDP bool `json:"issuedUdp,omitempty"`
 	// IssuedVersion is Runtime.Version as last issued (from v2.18.0; 0 for
-	// commands issued before). A quick pause and resume bumps the version
-	// without changing the runtime hash; the new version is still issued so
-	// the stored command never lags behind the rule.
+	// commands issued before, which counts as unknown and is reissued once).
+	// A quick pause and resume bumps the version without changing the runtime
+	// hash; the new version is still issued so the stored command never lags
+	// behind the rule.
 	IssuedVersion int64 `json:"issuedVersion,omitempty"`
 	// A ready ACK for the previous source policy cannot confirm an unissued edit.
 	FrontSourcesPending bool `json:"frontSourcesPending,omitempty"`
