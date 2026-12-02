@@ -12,6 +12,7 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/mozziexwz/node/internal/agentupdater"
 	"github.com/mozziexwz/node/internal/buildinfo"
 	"github.com/mozziexwz/node/internal/executor"
 	"github.com/mozziexwz/node/internal/relayfirewall"
@@ -20,7 +21,8 @@ import (
 
 func main() {
 	showVersion := flag.Bool("version", false, "Print the agent build version")
-	capability := flag.String("capability", "executor", "executor, executor-health, relay, relay-recovery, relay-enrollment-check, relay-health, relay-firewall, or relay-firewall-cleanup")
+	capability := flag.String("capability", "executor", "executor, executor-health, relay, relay-recovery, relay-enrollment-check, relay-health, relay-firewall, relay-firewall-cleanup, or agent-updater")
+	selfTest := flag.Bool("self-test", false, "Validate local agent-updater binary integrity and exit")
 	server := flag.String("server", os.Getenv("MSBOOST_SERVER_URL"), "Control-plane HTTPS origin")
 	state := flag.String("state-dir", "/var/lib/msboost-agent", "Relay runtime state directory")
 	gost := flag.String("gost-binary", "/usr/local/bin/gost", "Pinned local GOST v3 binary for relay capability")
@@ -47,6 +49,12 @@ func main() {
 	switch *capability {
 	case "relay-firewall", "relay-firewall-cleanup":
 		err = relayfirewall.Run(ctx, *capability == "relay-firewall-cleanup")
+	case "agent-updater":
+		if *selfTest {
+			err = agentupdater.SelfTest(buildinfo.Version)
+		} else {
+			err = agentupdater.Run(ctx)
+		}
 	case "relay-enrollment-check":
 		err = relayruntime.CheckRelayEnrollment(ctx, *server, os.Getenv("MSBOOST_RELAY_ENROLLMENT_TOKEN"))
 	case "relay-health":

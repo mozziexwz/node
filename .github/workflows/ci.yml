@@ -395,7 +395,11 @@ jobs:
       - name: Build verified deployment bundle and standalone agents
         env:
           VERSION: ${{ github.ref_name }}
-        run: bash scripts/package-release.sh "$VERSION"
+          MSBOOST_RELEASE_SIGNING_KEY: ${{ secrets.MSBOOST_RELEASE_SIGNING_KEY }}
+          MSBOOST_REQUIRE_RELEASE_SIGNATURE: '1'
+        run: |
+          bash scripts/package-release.sh "$VERSION"
+          .runtime/release/msboost-agent-linux-amd64 --capability agent-updater --self-test
       - name: Publish versioned assets
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

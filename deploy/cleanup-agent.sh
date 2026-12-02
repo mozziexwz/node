@@ -210,5 +210,21 @@ if [[ -n $cache ]]; then
   rmdir -- "$cache"
   if [[ -L /var/cache/msboost-executor && $(readlink /var/cache/msboost-executor) == private/msboost-executor ]]; then rm -- /var/cache/msboost-executor; fi
 fi
+if [[ -f /var/lib/msboost-agent-updater/status-$role.json && ! -L /var/lib/msboost-agent-updater/status-$role.json ]]; then
+  rm -f -- "/var/lib/msboost-agent-updater/status-$role.json"
+fi
+other_role=executor; [[ $role == relay ]] || other_role=relay
+if [[ ! -e /etc/systemd/system/msboost-$other_role.service && ! -L /etc/systemd/system/msboost-$other_role.service && ! -e /etc/msboost-$other_role.env && ! -L /etc/msboost-$other_role.env ]]; then
+  for updater_unit in /etc/systemd/system/msboost-agent-updater.socket /etc/systemd/system/msboost-agent-updater.service; do
+    if regular "$updater_unit" && grep -Fxq '# MSBOOST_AGENT_UPDATER_MANAGED_V1' "$updater_unit"; then
+      systemctl stop msboost-agent-updater.socket msboost-agent-updater.service >/dev/null 2>&1 || true
+      systemctl disable msboost-agent-updater.socket >/dev/null 2>&1 || true
+      rm -f -- "$updater_unit"
+    fi
+  done
+  if [[ -d /var/lib/msboost-agent-updater && ! -L /var/lib/msboost-agent-updater && $(stat -c %u -- /var/lib/msboost-agent-updater) == 0 ]]; then
+    rmdir -- /var/lib/msboost-agent-updater >/dev/null 2>&1 || true
+  fi
+fi
 systemctl daemon-reload
 printf '此角色已清理；共享程序保留。可恢复私有备份：%s/components.tar.gz\n' "$backup"

@@ -430,6 +430,19 @@ install_agent_cleanup() {
       if [[ -f $backup/firewall-binary ]]; then cp -p -- "$backup/firewall-binary" "$managed/relay-firewall"
       else rm -f -- "$managed/relay-firewall"; fi
     fi
+    if [[ ${updater_mutation:-0} == 1 ]]; then
+      if [[ ${MSBOOST_UPDATER_SELF:-0} != 1 ]]; then
+        systemctl stop msboost-agent-updater.socket msboost-agent-updater.service >/dev/null 2>&1 || true
+        systemctl disable msboost-agent-updater.socket >/dev/null 2>&1 || true
+      fi
+      if [[ -f $backup/updater-socket ]]; then cp -p -- "$backup/updater-socket" /etc/systemd/system/msboost-agent-updater.socket
+      else rm -f -- /etc/systemd/system/msboost-agent-updater.socket; fi
+      if [[ -f $backup/updater-service ]]; then cp -p -- "$backup/updater-service" /etc/systemd/system/msboost-agent-updater.service
+      else rm -f -- /etc/systemd/system/msboost-agent-updater.service; fi
+      if [[ -f $backup/updater-binary ]]; then
+        cp -p -- "$backup/updater-binary" "$managed/agent-updater.msboost-rollback.$$" && mv -f -- "$managed/agent-updater.msboost-rollback.$$" "$managed/agent-updater"
+      else rm -f -- "$managed/agent-updater"; fi
+    fi
     local key destination
     for key in binary environment unit; do
       case "$key" in binary) destination=$binary ;; environment) destination=$envfile ;; unit) destination=$unitfile ;; esac
@@ -452,6 +465,8 @@ install_agent_cleanup() {
     esac
     if [[ ${firewall_was_enabled:-0} == 1 ]]; then systemctl enable msboost-relay-firewall.service >/dev/null 2>&1 || true; fi
     if [[ ${firewall_was_active:-0} == 1 ]]; then systemctl start msboost-relay-firewall.service >/dev/null 2>&1 || true; fi
+    if [[ ${updater_was_enabled:-0} == 1 ]]; then systemctl enable msboost-agent-updater.socket >/dev/null 2>&1 || true; fi
+    if [[ ${updater_was_active:-0} == 1 && ${MSBOOST_UPDATER_SELF:-0} != 1 ]]; then systemctl start msboost-agent-updater.socket >/dev/null 2>&1 || true; fi
     if (( was_active )); then systemctl start "$unit" >/dev/null 2>&1 || true; fi
     printf '安装失败，已尝试恢复原文件与服务。请核查服务状态；私有备份：%s\n' "$backup" >&2
   fi
@@ -556,6 +571,27 @@ elif (( upgrade_in_place )); then
 fi
 backup=''; mutation=0; committed=0; was_active=0
 firewall_mutation=0; firewall_was_active=0; firewall_was_enabled=0
+updater_mutation=0; updater_was_active=0; updater_was_enabled=0
+updater_socket=/etc/systemd/system/msboost-agent-updater.socket
+updater_service=/etc/systemd/system/msboost-agent-updater.service
+if [[ -e $updater_socket || -L $updater_socket ]]; then
+  [[ -f $updater_socket && ! -L $updater_socket && $(stat -c '%u:%h' "$updater_socket") == 0:1 && $((8#$(stat -c %a "$updater_socket") & 0022)) == 0 ]] &&
+    grep -Fxq '# MSBOOST_AGENT_UPDATER_MANAGED_V1' "$updater_socket" &&
+    grep -Fxq 'ListenStream=/run/msboost-agent-updater/control.sock' "$updater_socket" &&
+    [[ -z $(systemctl show msboost-agent-updater.socket -p DropInPaths --value) ]] || fail '更新器套接字单元不是受管形态，拒绝覆盖。'
+fi
+if [[ -e $updater_service || -L $updater_service ]]; then
+  [[ -f $updater_service && ! -L $updater_service && $(stat -c '%u:%h' "$updater_service") == 0:1 && $((8#$(stat -c %a "$updater_service") & 0022)) == 0 ]] &&
+    grep -Fxq '# MSBOOST_AGENT_UPDATER_MANAGED_V1' "$updater_service" &&
+    grep -Fxq 'ExecStart=/usr/local/libexec/msboost-agent/agent-updater --capability agent-updater' "$updater_service" &&
+    [[ $(grep -c '^ExecStart=' "$updater_service") == 1 && -z $(systemctl show msboost-agent-updater.service -p DropInPaths --value) ]] &&
+    ! grep -Eq '^[[:space:]]*Exec(StartPre|StartPost|Stop|StopPost|Reload|Condition)[[:space:]]*=' "$updater_service" || fail '更新器服务单元不是受管形态，拒绝覆盖。'
+fi
+systemctl is-active --quiet msboost-agent-updater.socket && updater_was_active=1 || true
+systemctl is-enabled --quiet msboost-agent-updater.socket && updater_was_enabled=1 || true
+if [[ -e $managed/agent-updater || -L $managed/agent-updater ]]; then
+  [[ -f $managed/agent-updater && ! -L $managed/agent-updater && $(stat -c '%u:%h' "$managed/agent-updater") == 0:1 && $((8#$(stat -c %a "$managed/agent-updater") & 0022)) == 0 ]] || fail '更新器程序归属不明确，拒绝覆盖。'
+fi
 if [[ $capability == relay ]]; then
   firewall_unit=/etc/systemd/system/msboost-relay-firewall.service
   if [[ -e $firewall_unit || -L $firewall_unit ]]; then
@@ -585,6 +621,7 @@ relay_migration_preflight "$capability" "$offline_policy" "$was_active" "$acknow
 if [[ $offline_policy == keep_last ]]; then
   relay_binary_supports_v2 "$stage/msboost-agent" || fail '指定 Agent 不支持显式 v2 策略；尚未停止原服务，请选择兼容发布版本。'
 fi
+"$stage/msboost-agent" --capability agent-updater --self-test >/dev/null || fail '新版本更新器自检未通过；尚未停止原服务，拒绝安装。'
 if [[ "$capability" == relay ]]; then
   command -v curl >/dev/null || fail '请先安装 curl 与 ca-certificates。'
   command -v tar >/dev/null || fail '请先安装 tar。'
@@ -704,6 +741,40 @@ RELAY
 else
   printf 'CapabilityBoundingSet=\n' >> "$stage/unit"
 fi
+cat >> "$stage/unit" <<EOF
+Environment=MSBOOST_AGENT_UPDATER_SOCKET=/run/msboost-agent-updater/control.sock
+Environment=MSBOOST_AGENT_UPDATER_STATUS=/var/lib/msboost-agent-updater/status-${capability}.json
+EOF
+cat > "$stage/updater-socket" <<'UPDATERSOCK'
+# MSBOOST_AGENT_UPDATER_MANAGED_V1
+[Unit]
+Description=MSBOOST Agent local updater socket
+[Socket]
+ListenStream=/run/msboost-agent-updater/control.sock
+DirectoryMode=0755
+SocketMode=0666
+RemoveOnStop=true
+TriggerLimitIntervalSec=60s
+TriggerLimitBurst=20
+[Install]
+WantedBy=sockets.target
+UPDATERSOCK
+cat > "$stage/updater-service" <<'UPDATERSVC'
+# MSBOOST_AGENT_UPDATER_MANAGED_V1
+[Unit]
+Description=MSBOOST Agent local privileged updater
+After=network-online.target
+Requires=msboost-agent-updater.socket
+[Service]
+Type=simple
+ExecStart=/usr/local/libexec/msboost-agent/agent-updater --capability agent-updater
+User=root
+UMask=0077
+ProtectHome=true
+PrivateTmp=true
+MemoryMax=256M
+TasksMax=64
+UPDATERSVC
 printf '\n[Install]\nWantedBy=multi-user.target\n' >> "$stage/unit"
 
 step '保存私有回滚备份并安装服务'
@@ -717,6 +788,9 @@ backup=$(mktemp -d "/var/backups/msboost-agent/${capability}.XXXXXXXX")
 [[ ! -f "$unitfile" ]] || cp -p -- "$unitfile" "$backup/unit"
 if [[ $capability == relay && -f $firewall_unit ]]; then cp -p -- "$firewall_unit" "$backup/firewall-unit"; fi
 if [[ $capability == relay && -f $managed/relay-firewall ]]; then cp -p -- "$managed/relay-firewall" "$backup/firewall-binary"; fi
+if [[ -f $updater_socket ]]; then cp -p -- "$updater_socket" "$backup/updater-socket"; fi
+if [[ -f $updater_service ]]; then cp -p -- "$updater_service" "$backup/updater-service"; fi
+if [[ -f $managed/agent-updater ]]; then cp -p -- "$managed/agent-updater" "$backup/updater-binary"; fi
 # Runtime may persist its first v2 record during download/preparation. Recheck
 # immediately before mutation while the cross-role installation lock is held.
 was_active=0; systemctl is-active --quiet "$unit" && was_active=1 || true
@@ -764,7 +838,19 @@ if [[ $capability == relay ]]; then
   atomic_install_file 0755 "$stage/msboost-agent" "$managed/relay-firewall"
   install -m 0644 "$stage/firewall-unit" "$firewall_unit"
 fi
+updater_mutation=1
+install -d -m 0755 /var/lib/msboost-agent-updater
+atomic_install_file 0755 "$stage/msboost-agent" "$managed/agent-updater"
+install -m 0644 "$stage/updater-socket" "$updater_socket"
+install -m 0644 "$stage/updater-service" "$updater_service"
 systemctl daemon-reload
+systemctl enable msboost-agent-updater.socket >/dev/null
+if [[ ${MSBOOST_UPDATER_SELF:-0} == 1 ]]; then
+  systemctl is-active --quiet msboost-agent-updater.socket || systemctl start msboost-agent-updater.socket
+else
+  systemctl restart msboost-agent-updater.socket
+fi
+systemctl is-active --quiet msboost-agent-updater.socket || fail '本机更新器套接字未启动，正在回滚。'
 if [[ $capability == relay ]]; then
   systemctl enable msboost-relay-firewall.service >/dev/null
   systemctl restart msboost-relay-firewall.service

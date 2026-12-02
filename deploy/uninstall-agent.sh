@@ -14,7 +14,7 @@ relay_uninstall_managed_manifest() (
   for entry in "$dir"/*; do
     name=${entry##*/}
     case $name in
-      managed-v1|gost-v3.3.0|relay-firewall) relay_uninstall_regular "$entry" && [[ $(stat -c %u -- "$entry") == "$owner" ]] || return 1 ;;
+      managed-v1|gost-v3.3.0|relay-firewall|agent-updater) relay_uninstall_regular "$entry" && [[ $(stat -c %u -- "$entry") == "$owner" ]] || return 1 ;;
       *) return 1 ;;
     esac
   done
@@ -250,8 +250,25 @@ if [[ -L /var/lib/msboost-relay ]]; then
   rm -f -- /var/lib/msboost-relay
 fi
 if [[ $shared == 0 ]]; then
-  rm -f -- "$binary" "$managed/gost-v3.3.0" "$marker"
+  updater_socket=/etc/systemd/system/msboost-agent-updater.socket
+  updater_service=/etc/systemd/system/msboost-agent-updater.service
+  if [[ -f $updater_socket && ! -L $updater_socket && $(stat -c '%u:%h' -- "$updater_socket") == 0:1 ]] && grep -Fxq '# MSBOOST_AGENT_UPDATER_MANAGED_V1' "$updater_socket"; then
+    systemctl stop msboost-agent-updater.socket msboost-agent-updater.service >/dev/null 2>&1 || true
+    systemctl disable msboost-agent-updater.socket >/dev/null 2>&1 || true
+    rm -f -- "$updater_socket"
+  fi
+  if [[ -f $updater_service && ! -L $updater_service && $(stat -c '%u:%h' -- "$updater_service") == 0:1 ]] && grep -Fxq '# MSBOOST_AGENT_UPDATER_MANAGED_V1' "$updater_service"; then
+    rm -f -- "$updater_service"
+  fi
+  systemctl daemon-reload >/dev/null 2>&1 || true
+  if [[ -d /var/lib/msboost-agent-updater && ! -L /var/lib/msboost-agent-updater && $(stat -c %u -- /var/lib/msboost-agent-updater) == 0 ]]; then
+    rm -f -- /var/lib/msboost-agent-updater/status-relay.json /var/lib/msboost-agent-updater/status-executor.json
+    rmdir -- /var/lib/msboost-agent-updater >/dev/null 2>&1 || true
+  fi
+  rm -f -- "$binary" "$managed/gost-v3.3.0" "$managed/agent-updater" "$marker"
   rmdir -- "$managed" || relay_uninstall_fail '共享程序目录仍有其他文件，已保留以便人工核查。'
+elif [[ -f /var/lib/msboost-agent-updater/status-relay.json && ! -L /var/lib/msboost-agent-updater/status-relay.json ]]; then
+  rm -f -- /var/lib/msboost-agent-updater/status-relay.json
 fi
 printf '已停止并清理本机受管 Relay 身份、状态与单元；既有私有备份全部保留。'
 if [[ $shared == 1 ]]; then printf '同机执行机仍在，已保留共享程序。'; fi
