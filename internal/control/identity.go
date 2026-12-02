@@ -738,6 +738,7 @@ func filteredSettings(s *State, admin bool) map[string]any {
 		out["relayProbe"] = relayProbeSettings(s)
 		out["gostMirrors"] = gostMirrorSettings(s)
 		out["gostMirrorDefaults"] = executor.DefaultGostMirrors
+		out["agentUpgrade"] = loadAgentUpgradeSettings(s)
 		out["disasterBackupEmailEnabled"] = boolSetting(s, "disasterBackupEmailEnabled")
 		c, _ := getSMTP(s)
 		c.CredentialConfigured = c.Secret != ""
@@ -836,6 +837,15 @@ func (a *App) adminSettings(w http.ResponseWriter, r *http.Request) {
 						return err
 					}
 					value.UpdatedAt = time.Now().UnixMilli()
+					s.Settings[key] = value
+				case "agentUpgrade":
+					var value AgentUpgradeSettings
+					if json.Unmarshal(raw, &value) != nil {
+						return errors.New("Agent 一键升级设置格式无效")
+					}
+					if !value.Enabled {
+						value.BatchEnabled = false
+					}
 					s.Settings[key] = value
 				case "nodeUpgrade":
 					var value NodeUpgradeSettings

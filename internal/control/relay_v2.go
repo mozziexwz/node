@@ -631,5 +631,6 @@ func (a *App) relaySyncAgentV2(w http.ResponseWriter, r *http.Request) {
 	if probeAllowed {
 		a.relayDiagnostics.exchange(in.AgentID, in.TargetProbeResults, &out)
 	}
+	w.Header().Set(agentUpgradeHeader, "1")
 	WriteJSON(w, 200, out)
 }

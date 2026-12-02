@@ -79,9 +79,24 @@ func main() {
 		if slotErr != nil {
 			log.Fatal(slotErr)
 		}
-		err = executor.RunWithOptions(ctx, *server, os.Getenv("MSBOOST_EXECUTOR_TOKEN"), e, executor.RunOptions{Slots: slots, HealthPath: os.Getenv("MSBOOST_EXECUTOR_HEALTH")})
+		err = executor.RunWithOptions(ctx, *server, os.Getenv("MSBOOST_EXECUTOR_TOKEN"), e, executor.RunOptions{
+			Slots:             slots,
+			HealthPath:        os.Getenv("MSBOOST_EXECUTOR_HEALTH"),
+			UpdaterSocket:     os.Getenv("MSBOOST_AGENT_UPDATER_SOCKET"),
+			UpdaterStatusPath: os.Getenv("MSBOOST_AGENT_UPDATER_STATUS"),
+		})
 	case "relay":
-		err = relayruntime.Run(ctx, relayruntime.Config{ServerURL: *server, EnrollmentToken: os.Getenv("MSBOOST_RELAY_ENROLLMENT_TOKEN"), StateDir: *state, GostBinary: *gost, OfflinePolicy: *offlinePolicy, Version: buildinfo.Version, FirewallStatusPath: os.Getenv("MSBOOST_RELAY_FIREWALL_STATUS")})
+		err = relayruntime.Run(ctx, relayruntime.Config{
+			ServerURL:          *server,
+			EnrollmentToken:    os.Getenv("MSBOOST_RELAY_ENROLLMENT_TOKEN"),
+			StateDir:           *state,
+			GostBinary:         *gost,
+			OfflinePolicy:      *offlinePolicy,
+			Version:            buildinfo.Version,
+			FirewallStatusPath: os.Getenv("MSBOOST_RELAY_FIREWALL_STATUS"),
+			UpdaterSocket:      os.Getenv("MSBOOST_AGENT_UPDATER_SOCKET"),
+			UpdaterStatusPath:  os.Getenv("MSBOOST_AGENT_UPDATER_STATUS"),
+		})
 	default:
 		log.Fatal("unsupported capability; use --help for supported local roles")
 	}

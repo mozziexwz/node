@@ -513,6 +513,9 @@ func executorCapabilitiesFromRequest(r *http.Request) []string {
 	if r.Header.Get(executor.GostAccelerateHeader) == "1" {
 		out = append(out, executor.GostAccelerateCapability)
 	}
+	if r.Header.Get(executor.AgentUpgradeHeader) == "1" {
+		out = append(out, executor.AgentUpgradeCapability)
+	}
 	return out
 }
 
@@ -1199,8 +1202,11 @@ func (t *TaskService) heartbeat(w http.ResponseWriter, r *http.Request) {
 	}
 	// New executors enable their quick lane only while the panel says so.
 	w.Header().Set(executor.ExecutorLanesHeader, "quick")
+	w.Header().Set(agentUpgradeHeader, "1")
 	WriteJSON(w, 200, map[string]bool{"ok": true})
 }
+var errExecutorUpgrading = errors.New("executor upgrade in progress")
+
 func (t *TaskService) next(w http.ResponseWriter, r *http.Request) {
 	a, err := t.executorAuth(r)
 	if err != nil {
@@ -1208,7 +1214,17 @@ func (t *TaskService) next(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set(executor.ExecutorLanesHeader, "quick")
+	w.Header().Set(agentUpgradeHeader, "1")
 	if a.Status == "draining" {
+		w.WriteHeader(204)
+		return
+	}
+	blockingUpgrade := false
+	_ = t.app.Store.View(func(s *State) error {
+		blockingUpgrade = executorHasBlockingUpgrade(s, a.ID, time.Now().UnixMilli())
+		return nil
+	})
+	if blockingUpgrade {
 		w.WriteHeader(204)
 		return
 	}
@@ -1273,6 +1289,9 @@ func (t *TaskService) next(w http.ResponseWriter, r *http.Request) {
 				if !enabled || current.Status != "active" || current.TokenHash != a.TokenHash {
 					return errors.New("执行机令牌已撤销")
 				}
+				if executorHasBlockingUpgrade(s, a.ID, time.Now().UnixMilli()) {
+					return errExecutorUpgrading
+				}
 				// Per-delivery options come from current state, never from the
 				// shared executor engine.
 				if relayInstallKind(job.Request.Kind) {
@@ -1306,6 +1325,10 @@ func (t *TaskService) next(w http.ResponseWriter, r *http.Request) {
 					next.AgentID = ""
 				}
 				t.mu.Unlock()
+				if errors.Is(err, errExecutorUpgrading) {
+					w.WriteHeader(204)
+					return
+				}
 				Fail(w, 409, "任务授权状态已变化，未交付执行")
 				return
 			}
@@ -1694,17 +1717,38 @@ func (t *TaskService) listExecutors(w http.ResponseWriter, r *http.Request) {
 		Fail(w, 403, "需要管理员权限")
 		return
 	}
-	rows := []ExecutorRecord{}
-	_ = t.app.Store.View(func(s *State) error { rows = ListDocs[ExecutorRecord](s, "executors"); return nil })
-	t.mu.Lock()
-	for i := range rows {
-		rows[i].TokenHash = ""
-		rows[i].Online = (rows[i].Status == "active" || rows[i].Status == "draining") && rows[i].LastSeenAt > 0 && time.Now().UnixMilli()-rows[i].LastSeenAt < 90000
-		rows[i].Slots = max(rows[i].Slots, 1)
-		rows[i].ActiveTasks = t.claimedLocked(rows[i].ID, false)
+	type executorAdminView struct {
+		ExecutorRecord
+		UpgradeSupported bool                `json:"upgradeSupported"`
+		UpgradeAvailable bool                `json:"upgradeAvailable"`
+		LatestUpgrade    *AgentUpgradeRecord `json:"latestUpgrade,omitempty"`
 	}
-	t.mu.Unlock()
-	WriteJSON(w, 200, map[string]any{"executors": rows})
+	now := time.Now().UnixMilli()
+	var rows []ExecutorRecord
+	out := []executorAdminView{}
+	_ = t.app.Store.View(func(s *State) error {
+		rows = ListDocs[ExecutorRecord](s, "executors")
+		t.mu.Lock()
+		for i := range rows {
+			rows[i].TokenHash = ""
+			rows[i].Online = (rows[i].Status == "active" || rows[i].Status == "draining") && rows[i].LastSeenAt > 0 && now-rows[i].LastSeenAt < 90000
+			rows[i].Slots = max(rows[i].Slots, 1)
+			rows[i].ActiveTasks = t.claimedLocked(rows[i].ID, false)
+		}
+		t.mu.Unlock()
+		for _, row := range rows {
+			blocked := row.Status != "active" && row.Status != "draining"
+			supported, available, latest := t.app.computeAgentUpgradeAvailability(s, "executor", row.ID, row.Version, row.Capabilities, row.Online, blocked, now)
+			out = append(out, executorAdminView{
+				ExecutorRecord:   row,
+				UpgradeSupported: supported,
+				UpgradeAvailable: available,
+				LatestUpgrade:    latest,
+			})
+		}
+		return nil
+	})
+	WriteJSON(w, 200, map[string]any{"executors": out})
 }
 func (t *TaskService) addExecutor(w http.ResponseWriter, r *http.Request) {
 	if _, err := t.app.Admin(r); err != nil {

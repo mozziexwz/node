@@ -37,8 +37,9 @@ type v2RuntimeState struct {
 	cacheOnly            bool
 	token                string
 	wake                 chan struct{}
-	credentialGeneration int64
-	targetProbeResults   map[string]targetProbeRecord
+	credentialGeneration  int64
+	upgradePanelSupported bool
+	targetProbeResults    map[string]targetProbeRecord
 	targetProbeRunning   map[string]bool
 }
 
@@ -146,6 +147,7 @@ func (s *runtimeState) applyV2Response(ctx context.Context, request V2SyncReques
 		return err
 	}
 	s.firewallReporting = response.FirewallStatusSupported
+	s.v2.upgradePanelSupported = response.AgentUpgradeSupported
 	// Traffic ACKs refer only to the exact sent batch. Their persistence failure
 	// does not turn a valid control command into an implicit stop or vice versa.
 	accountingErr := s.acknowledgeV2TrafficLocked(request.Traffic, response.TrafficAcks)
@@ -439,7 +441,11 @@ func (s *runtimeState) v2Request(instanceID string) V2SyncRequest {
 
 func (s *runtimeState) v2RequestLocked(instanceID string) V2SyncRequest {
 	s.v2.sequence++
-	request := V2SyncRequest{ProtocolVersion: ProtocolV2, AgentID: s.v2.disk.AgentID, AgentInstanceID: instanceID, Sequence: s.v2.sequence, RequestID: randomID(), ControlEpoch: s.v2.disk.ControlEpoch, AppliedRevision: s.v2.disk.Revision, Capabilities: append(append([]string(nil), V2Capabilities...), SocksGuardCapability, TargetProbeCapability, UDPForwardCapability), Acks: []V2Ack{}, Traffic: s.v2TrafficBatchLocked(), AccountingDegraded: s.v2AccountingDegradedLocked()}
+	caps := append(append([]string(nil), V2Capabilities...), SocksGuardCapability, TargetProbeCapability, UDPForwardCapability)
+	if s.updaterReady() {
+		caps = append(caps, AgentUpgradeCapability)
+	}
+	request := V2SyncRequest{ProtocolVersion: ProtocolV2, AgentID: s.v2.disk.AgentID, AgentInstanceID: instanceID, Sequence: s.v2.sequence, RequestID: randomID(), ControlEpoch: s.v2.disk.ControlEpoch, AppliedRevision: s.v2.disk.Revision, Capabilities: caps, Acks: []V2Ack{}, Traffic: s.v2TrafficBatchLocked(), AccountingDegraded: s.v2AccountingDegradedLocked()}
 	request.TargetProbeResults = s.targetProbeBatchLocked()
 	request.localCredentialGeneration = s.v2.credentialGeneration
 	for _, record := range s.v2.disk.Records {
@@ -519,6 +525,7 @@ func callV2(ctx context.Context, cfg Config, token string, request V2SyncRequest
 		return response, err
 	}
 	response.FirewallStatusSupported = res.Header.Get("X-MSBOOST-Relay-Firewall") == "1"
+	response.AgentUpgradeSupported = res.Header.Get(PanelAgentUpgradeHeader) == "1"
 	return response, nil
 }
 
@@ -600,6 +607,7 @@ func runV2(ctx context.Context, cfg Config, agentID, token string) error {
 		}
 	}()
 	instanceID := randomID()
+	go s.runV2UpgradeLoop(ctx, instanceID)
 	backoff := 5 * time.Second
 	for {
 		s.mu.Lock()
