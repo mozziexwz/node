@@ -75,6 +75,7 @@ func main() {
 	app.RegisterPublicSite(mux)
 	tasks := control.NewTaskService(app)
 	tasks.Register(mux)
+	app.RegisterAgentUpgrades(mux, tasks)
 	tasks.Start(ctx)
 	app.SetFrontProvisioner(tasks.ProvisionFront)
 	app.SetRouteVerifier(tasks.VerifyRoute)

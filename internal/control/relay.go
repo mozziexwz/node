@@ -801,13 +801,17 @@ func (a *App) relayAgents(w http.ResponseWriter, r *http.Request) {
 	}
 	type relayAgentAdminView struct {
 		RelayAgent
-		Lifecycle               string `json:"lifecycle"`
-		CanCancelRegistration   bool   `json:"canCancelRegistration"`
-		ActionHint              string `json:"actionHint"`
-		EnrollmentAllowed       bool   `json:"enrollmentAllowed"`
-		EnrollmentBlockedReason string `json:"enrollmentBlockedReason,omitempty"`
+		Lifecycle               string              `json:"lifecycle"`
+		CanCancelRegistration   bool                `json:"canCancelRegistration"`
+		ActionHint              string              `json:"actionHint"`
+		EnrollmentAllowed       bool                `json:"enrollmentAllowed"`
+		EnrollmentBlockedReason string              `json:"enrollmentBlockedReason,omitempty"`
+		UpgradeSupported        bool                `json:"upgradeSupported"`
+		UpgradeAvailable        bool                `json:"upgradeAvailable"`
+		LatestUpgrade           *AgentUpgradeRecord `json:"latestUpgrade,omitempty"`
 	}
 	out := []relayAgentAdminView{}
+	now := time.Now().UnixMilli()
 	err := a.Store.View(func(s *State) error {
 		for _, agent := range ListDocs[RelayAgent](s, "relay_agents") {
 			if agent.Archived && r.URL.Query().Get("includeArchived") != "1" {
@@ -823,24 +827,36 @@ func (a *App) relayAgents(w http.ResponseWriter, r *http.Request) {
 				lifecycle, hint = "首次注册未完成", "此身份从未接收中转配置，可取消失败注册后重新添加节点。"
 			case relayAgentRecoveryRequired(s, agent):
 				lifecycle, hint = "需要重新关联", "节点与面板状态需要核对，请使用恢复管理连接；原业务是否运行需另行检查。"
-			case agent.LastSeen > time.Now().UnixMilli()-relayLeaseMS:
+			case agent.LastSeen > now-relayLeaseMS:
 				lifecycle, hint = "管理连接正常", "管理连接正常；具体中转状态请查看用户中转。"
 			case agent.ProtocolVersion >= 2:
 				lifecycle, hint = "管理连接中断", "原中转可能继续运行，请先检查连接，不要重复全新安装。"
 			case agent.TokenHash != "":
 				lifecycle, hint = "注册后等待连接", "注册已受理，正在等待节点完成配置同步。"
 			}
+			upgradeBlocked := agent.Archived || !agent.Enabled || relayAgentRecoveryRequired(s, agent) || agent.AccountingDegraded
 			agent.RequireFront = false
 			agent.TokenHash = ""
 			agent.EnrollmentHash = ""
 			agent.EnrollmentEpoch = ""
 			clearRelayEnrollmentRetry(&agent)
-			agent.Online = agent.Enabled && agent.LastSeen > time.Now().UnixMilli()-relayLeaseMS
+			agent.Online = agent.Enabled && agent.LastSeen > now-relayLeaseMS
 			agent.ControlStatus = "offline"
-			if agent.LastSeen > time.Now().UnixMilli()-relayLeaseMS {
+			if agent.LastSeen > now-relayLeaseMS {
 				agent.ControlStatus = "online"
 			}
-			out = append(out, relayAgentAdminView{RelayAgent: agent, Lifecycle: lifecycle, CanCancelRegistration: canCancel, ActionHint: hint, EnrollmentAllowed: blockedReason == "", EnrollmentBlockedReason: blockedReason})
+			upgradeSupported, upgradeAvailable, latestUpgrade := a.computeAgentUpgradeAvailability(s, "relay", agent.ID, agent.Version, agent.Capabilities, agent.Online, upgradeBlocked, now)
+			out = append(out, relayAgentAdminView{
+				RelayAgent:              agent,
+				Lifecycle:               lifecycle,
+				CanCancelRegistration:   canCancel,
+				ActionHint:              hint,
+				EnrollmentAllowed:       blockedReason == "",
+				EnrollmentBlockedReason: blockedReason,
+				UpgradeSupported:        upgradeSupported,
+				UpgradeAvailable:        upgradeAvailable,
+				LatestUpgrade:           latestUpgrade,
+			})
 		}
 		return nil
 	})
@@ -2094,6 +2110,9 @@ func relayCleanup(s *State, now int64) error {
 		if target.ResetUntil > 0 && target.ResetUntil <= now && !relayUserV2Pending(s, id, now) {
 			DeleteDoc(s, "user_targets", id)
 		}
+	}
+	if err := sweepAgentUpgradeTimeoutsLocked(s, now); err != nil {
+		return err
 	}
 	return nil
 }

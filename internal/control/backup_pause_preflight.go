@@ -113,6 +113,17 @@ func backupPausePreflight(s *State, now int64) BackupPauseReport {
 	if len(s.Docs["backup_operations"]) > 0 {
 		block("", "", "operation_in_progress", "存在进行中或崩溃后未核实的外部备份操作，需先核对")
 	}
+	for _, raw := range s.Docs[agentUpgradeCollection] {
+		var upgrade AgentUpgradeRecord
+		if !backupPauseDecode(raw, &upgrade) {
+			malformed(agentUpgradeCollection)
+			continue
+		}
+		upgrade = evaluateUpgradeTimeoutCopy(upgrade, now)
+		if agentUpgradeBlockingState(upgrade.State) {
+			block("", upgrade.AgentID, "agent_upgrade_in_progress", "存在进行中或结果不明的执行机/中转节点升级，请等待完成、取消或核实解除后再停站备份")
+		}
+	}
 	// Existing backup records are normally written only after completion. The
 	// durable admission gate must ALSO account for in-flight filesystem work.
 	for _, raw := range s.Docs["backups"] {

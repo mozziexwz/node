@@ -18,6 +18,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/mozziexwz/node/internal/agentupdater"
 	"github.com/mozziexwz/node/internal/buildinfo"
 )
 
@@ -51,6 +52,14 @@ type RunOptions struct {
 	// HealthPath, when set, receives an atomic JSON checkpoint after each
 	// heartbeat attempt for local install/upgrade health verification.
 	HealthPath string
+	// UpdaterSocket and UpdaterStatusPath wire the local root agent-updater.
+	UpdaterSocket     string
+	UpdaterStatusPath string
+	// DrainTimeout overrides DefaultUpgradeDrainTimeout (60m) in tests.
+	DrainTimeout time.Duration
+	// Test-only hooks for deterministic upgrade drain verification.
+	UpdaterAvailable func() bool
+	UpdaterTrigger   func(context.Context, agentupdater.TriggerRequest) (agentupdater.TriggerResponse, error)
 }
 
 // Sent on every authenticated poll/heartbeat, not inferred from a release
@@ -121,14 +130,23 @@ func RunWithOptions(ctx context.Context, serverURL, token string, engine *Engine
 	if engine == nil {
 		engine = NewEngine()
 	}
+	drainTimeout := opts.DrainTimeout
+	if drainTimeout <= 0 {
+		drainTimeout = DefaultUpgradeDrainTimeout
+	}
 	c := &executorClient{
-		client:     &http.Client{Timeout: 35 * time.Second, CheckRedirect: func(req *http.Request, via []*http.Request) error { return http.ErrUseLastResponse }},
-		base:       strings.TrimRight(serverURL, "/"),
-		token:      token,
-		engine:     engine,
-		slots:      opts.Slots,
-		healthPath: opts.HealthPath,
-		pending:    map[string]string{},
+		client:            &http.Client{Timeout: 35 * time.Second, CheckRedirect: func(req *http.Request, via []*http.Request) error { return http.ErrUseLastResponse }},
+		base:              strings.TrimRight(serverURL, "/"),
+		token:             token,
+		engine:            engine,
+		slots:             opts.Slots,
+		healthPath:        opts.HealthPath,
+		updaterSocket:     opts.UpdaterSocket,
+		updaterStatusPath: opts.UpdaterStatusPath,
+		drainTimeout:      drainTimeout,
+		updaterAvail:      opts.UpdaterAvailable,
+		updaterTrigger:    opts.UpdaterTrigger,
+		pending:           map[string]string{},
 	}
 	// Claims and heartbeats stop on revocation; executing jobs and result
 	// deliveries keep the parent context so nothing in flight is cut off.
@@ -138,6 +156,8 @@ func RunWithOptions(ctx context.Context, serverURL, token string, engine *Engine
 	var loops sync.WaitGroup
 	loops.Add(1)
 	go func() { defer loops.Done(); c.heartbeats(claimCtx) }()
+	loops.Add(1)
+	go func() { defer loops.Done(); c.upgradeLoop(claimCtx) }()
 	for i := 0; i < opts.Slots; i++ {
 		loops.Add(1)
 		go func() { defer loops.Done(); c.work(ctx, claimCtx, false) }()
@@ -152,16 +172,26 @@ func RunWithOptions(ctx context.Context, serverURL, token string, engine *Engine
 }
 
 type executorClient struct {
-	client     *http.Client
-	base       string
-	token      string
-	engine     *Engine
-	slots      int
-	healthPath string
-	stopClaims context.CancelFunc
-	revoked    atomic.Bool
+	client            *http.Client
+	base              string
+	token             string
+	engine            *Engine
+	slots             int
+	healthPath        string
+	updaterSocket     string
+	updaterStatusPath string
+	drainTimeout      time.Duration
+	updaterAvail      func() bool
+	updaterTrigger    func(context.Context, agentupdater.TriggerRequest) (agentupdater.TriggerResponse, error)
+	stopClaims        context.CancelFunc
+	revoked           atomic.Bool
 	// quick is true while the panel's last response offered the quick lane.
 	quick atomic.Bool
+	// upgradePanelOK is true once the panel advertises X-MSBOOST-Agent-Upgrade: 1.
+	upgradePanelOK atomic.Bool
+	// drainActive pauses new job claims while an upgrade waits for in-flight jobs.
+	drainActive atomic.Bool
+	activeJobs  atomic.Int32
 	// progressOff is set once the panel answers 404 (an older panel).
 	progressOff atomic.Bool
 	mu          sync.Mutex
@@ -179,6 +209,9 @@ func (c *executorClient) request(ctx context.Context, method, path string, body 
 		req.Header.Set("Content-Type", "application/json")
 	}
 	setCapabilityHeaders(req.Header)
+	if c.updaterReady() {
+		req.Header.Set(AgentUpgradeHeader, "1")
+	}
 	req.Header.Set(ExecutorSlotsHeader, strconv.Itoa(c.slots))
 	return req
 }
@@ -189,6 +222,7 @@ func (c *executorClient) request(ctx context.Context, method, path string, body 
 func (c *executorClient) observeLanes(response *http.Response) {
 	if response.StatusCode == http.StatusOK || response.StatusCode == http.StatusNoContent {
 		c.quick.Store(response.Header.Get(ExecutorLanesHeader) == "quick")
+		c.upgradePanelOK.Store(response.Header.Get(PanelAgentUpgradeHeader) == "1")
 	}
 }
 
@@ -270,6 +304,12 @@ func (c *executorClient) work(ctx, claimCtx context.Context, quick bool) {
 		path += "?lane=quick"
 	}
 	for claimCtx.Err() == nil {
+		if c.drainActive.Load() {
+			if !waitContext(claimCtx, 500*time.Millisecond) {
+				return
+			}
+			continue
+		}
 		if quick && !c.quick.Load() {
 			if !waitContext(claimCtx, time.Second) {
 				return
@@ -306,6 +346,7 @@ func (c *executorClient) work(ctx, claimCtx context.Context, quick bool) {
 		if err != nil {
 			continue
 		}
+		c.activeJobs.Add(1)
 		result := c.execute(ctx, job)
 		body, _ := json.Marshal(result)
 		c.mu.Lock()
@@ -317,6 +358,7 @@ func (c *executorClient) work(ctx, claimCtx context.Context, quick bool) {
 		c.mu.Lock()
 		delete(c.pending, result.ID)
 		c.mu.Unlock()
+		c.activeJobs.Add(-1)
 		switch {
 		case errors.Is(err, errResultUnauthorized):
 			c.revoke()
