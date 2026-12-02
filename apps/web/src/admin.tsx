@@ -13,6 +13,17 @@ import { SiteSettings } from "./site-settings";
 import { RelayCodeSettings } from "./relay-code";
 import { LauncherSettings, settingsTabKey } from "./launcher";
 import { NodeUpgradeSettings } from "./node-upgrade";
+import {
+  AgentBatchBanner,
+  AgentUpgradeMeta,
+  AgentUpgradeSettings,
+  AgentVersionCell,
+  BatchUpgradeModal,
+  ExecutorUpgradeHelpModal,
+  ResolveUpgradeModal,
+  SingleUpgradeModal,
+  isActiveUpgradeState,
+} from "./agent-upgrade";
 import { RelayProbeSettings } from "./probe";
 import { GostDownloadPanel, GostMirrorSettings } from "./gost-mirrors";
 import {
@@ -33,6 +44,7 @@ import {
   Table,
   Modal,
   Badge,
+  ConfirmModal,
   Empty,
   ErrorNotice,
   AsyncForm,
@@ -400,7 +412,19 @@ export function ResourcePage({
     [token, setToken] = useState<RecordData | null>(null),
     [blockedAgent, setBlockedAgent] = useState<RecordData | null>(null),
     [deletedAgent, setDeletedAgent] = useState<RecordData | null>(null),
-    [cleanupHelp, setCleanupHelp] = useState(false);
+    [cleanupHelp, setCleanupHelp] = useState(false),
+    [upgradeExecutorHelp, setUpgradeExecutorHelp] = useState<RecordData | null>(
+      null,
+    ),
+    [singleUpgradeRow, setSingleUpgradeRow] = useState<RecordData | null>(null),
+    [resolveUpgradeRow, setResolveUpgradeRow] = useState<RecordData | null>(
+      null,
+    ),
+    [confirmCancelRow, setConfirmCancelRow] = useState<RecordData | null>(null),
+    [confirmCancelBatchId, setConfirmCancelBatchId] = useState(""),
+    [selectedUpgradeIds, setSelectedUpgradeIds] = useState<string[]>([]),
+    [batchUpgradeOpen, setBatchUpgradeOpen] = useState(false),
+    [upgradeActionBusy, setUpgradeActionBusy] = useState(false);
   const agentBootstrapCommand = `curl -fsSL --proto '=https' --tlsv1.2 https://raw.githubusercontent.com/mozziexwz/node/v2.19.0/agent.sh -o /tmp/msboost-agent-install.sh && bash /tmp/msboost-agent-install.sh --capability ${kind === "executors" ? "executor" : "relay"} --server '${location.origin}'${kind === "executors" ? "" : " --offline-policy keep_last"}`;
   const relayFreshResetCommand = `${agentBootstrapCommand} --fresh-reset --acknowledge-relay-restart`;
   const cleanupRole = kind === "executors" ? "executor" : "relay";
@@ -459,14 +483,126 @@ export function ResourcePage({
             .includes(agentQuery.trim().toLowerCase()),
         )
       : rawRows;
+  const isAgentKind = kind === "executors" || kind === "agents";
+  const upgradeMeta = isAgentKind
+    ? (data?.agentUpgrade as AgentUpgradeMeta | undefined)
+    : undefined;
+  const upgradeTargetVersion =
+    upgradeMeta?.targetVersion || upgradeMeta?.panelVersion || "";
+  const showBatchSelect =
+    isAgentKind &&
+    !!upgradeMeta?.settings?.batchEnabled &&
+    !!upgradeMeta?.panelEligible;
+  const eligibleUpgradeIds = showBatchSelect
+    ? rows.filter((r) => r.upgradeAvailable).map((r) => String(r.id))
+    : [];
+  const eligibleUpgradeIdsKey = eligibleUpgradeIds.join(",");
+  useEffect(() => {
+    if (!showBatchSelect) {
+      setSelectedUpgradeIds((cur) => (cur.length ? [] : cur));
+      return;
+    }
+    const allowed = new Set(
+      eligibleUpgradeIdsKey ? eligibleUpgradeIdsKey.split(",") : [],
+    );
+    setSelectedUpgradeIds((cur) => {
+      const kept = cur.filter((id) => allowed.has(id));
+      return kept.length === cur.length ? cur : kept;
+    });
+  }, [showBatchSelect, eligibleUpgradeIdsKey]);
+  const hasActiveUpgrade =
+    isAgentKind &&
+    (rawRows.some((r) => isActiveUpgradeState(r.latestUpgrade?.state)) ||
+      upgradeMeta?.activeBatch?.status === "running");
   useVisibleInterval(
     reload,
-    ["executors", "agents"].includes(kind) ? 10000 : null,
+    isAgentKind ? (hasActiveUpgrade ? 4000 : 10000) : null,
+  );
+  async function confirmCancelUpgrade() {
+    if (!confirmCancelRow || upgradeActionBusy) return;
+    const role = kind === "agents" ? "relay" : "executor";
+    setUpgradeActionBusy(true);
+    setMessage("");
+    setSuccess("");
+    try {
+      await post(
+        `/api/admin/agent-upgrades/${role}/${encodeURIComponent(confirmCancelRow.id)}/cancel`,
+        {},
+      );
+      setSuccess(`已取消“${confirmCancelRow.name}”的升级任务。`);
+      setConfirmCancelRow(null);
+      reload();
+    } catch (e) {
+      setMessage((e as Error).message);
+      setConfirmCancelRow(null);
+      reload();
+    } finally {
+      setUpgradeActionBusy(false);
+    }
+  }
+  async function resumeUpgradeBatch(batchId: string) {
+    if (upgradeActionBusy) return;
+    setUpgradeActionBusy(true);
+    setMessage("");
+    setSuccess("");
+    try {
+      await post(
+        `/api/admin/agent-upgrades/batches/${encodeURIComponent(batchId)}/resume`,
+        {},
+      );
+      setSuccess("已继续批量顺序升级剩余队列。");
+      reload();
+    } catch (e) {
+      setMessage((e as Error).message);
+    } finally {
+      setUpgradeActionBusy(false);
+    }
+  }
+  async function confirmCancelBatch() {
+    if (!confirmCancelBatchId || upgradeActionBusy) return;
+    setUpgradeActionBusy(true);
+    setMessage("");
+    setSuccess("");
+    try {
+      await post(
+        `/api/admin/agent-upgrades/batches/${encodeURIComponent(confirmCancelBatchId)}/cancel`,
+        {},
+      );
+      setSuccess("已取消批量升级剩余队列。");
+      setConfirmCancelBatchId("");
+      reload();
+    } catch (e) {
+      setMessage((e as Error).message);
+      setConfirmCancelBatchId("");
+    } finally {
+      setUpgradeActionBusy(false);
+    }
+  }
+  const allEligibleSelected =
+    eligibleUpgradeIds.length > 0 &&
+    eligibleUpgradeIds.every((id) => selectedUpgradeIds.includes(id));
+  const selectedUpgradeRows = rows.filter((r) =>
+    selectedUpgradeIds.includes(String(r.id)),
   );
   return (
     <>
       <Header title={s.title}>
-        {(kind === "executors" || kind === "agents") && (
+        {showBatchSelect && (
+          <Button
+            primary
+            disabled={
+              selectedUpgradeIds.length === 0 ||
+              upgradeMeta?.activeBatch?.status === "running"
+            }
+            onClick={() => setBatchUpgradeOpen(true)}
+          >
+            批量顺序升级
+            {selectedUpgradeIds.length > 0
+              ? `（${selectedUpgradeIds.length}）`
+              : ""}
+          </Button>
+        )}
+        {isAgentKind && (
           <Button onClick={() => setCleanupHelp(true)}>本机清理说明</Button>
         )}
         <Button primary onClick={() => open()}>
@@ -475,6 +611,15 @@ export function ResourcePage({
         </Button>
       </Header>
       <ErrorNotice error={error || message} />
+      {isAgentKind && (
+        <AgentBatchBanner
+          batch={upgradeMeta?.activeBatch}
+          rows={rawRows}
+          busy={upgradeActionBusy}
+          onResume={(id) => void resumeUpgradeBatch(id)}
+          onCancel={(id) => setConfirmCancelBatchId(id)}
+        />
+      )}
       {kind === "agents" && (
         <div className="filterbar mt16">
           <input
@@ -525,16 +670,64 @@ export function ResourcePage({
           loading={loading}
           error={error}
           headers={[
+            ...(showBatchSelect
+              ? [
+                  <input
+                    key="select-all-upgrade"
+                    type="checkbox"
+                    aria-label="全选可升级项"
+                    disabled={eligibleUpgradeIds.length === 0}
+                    checked={allEligibleSelected}
+                    onChange={(e) =>
+                      setSelectedUpgradeIds(
+                        e.target.checked ? eligibleUpgradeIds : [],
+                      )
+                    }
+                  />,
+                ]
+              : []),
             ...s.columns.map((c) => c[1]),
             ...(kind === "agents" ? ["关联隧道 / 影响规则"] : []),
             "操作",
           ]}
+          labels={
+            showBatchSelect
+              ? [
+                  "选择",
+                  ...s.columns.map((c) => c[1]),
+                  ...(kind === "agents" ? ["关联隧道 / 影响规则"] : []),
+                  "操作",
+                ]
+              : undefined
+          }
           rows={rows.map((row) => {
             const linkedRoutes =
               kind === "agents" ? agentLinkedRoutes(row.id) : [];
             const affectedRules =
               kind === "agents" ? agentRuleCount(row.id) : 0;
+            const rowId = String(row.id);
+            const checked = selectedUpgradeIds.includes(rowId);
             return [
+              ...(showBatchSelect
+                ? [
+                    <input
+                      key={`sel-${rowId}`}
+                      type="checkbox"
+                      aria-label={`选择升级 ${row.name}`}
+                      disabled={!row.upgradeAvailable}
+                      checked={checked}
+                      onChange={(e) =>
+                        setSelectedUpgradeIds((cur) =>
+                          e.target.checked
+                            ? cur.includes(rowId)
+                              ? cur
+                              : [...cur, rowId]
+                            : cur.filter((id) => id !== rowId),
+                        )
+                      }
+                    />,
+                  ]
+                : []),
               ...s.columns.map(([key]) =>
                 kind === "agents" && key === "lifecycle" ? (
                   <div>
@@ -548,6 +741,13 @@ export function ResourcePage({
                       </div>
                     )}
                   </div>
+                ) : isAgentKind && key === "version" ? (
+                  <AgentVersionCell
+                    row={row}
+                    upgradeMeta={upgradeMeta}
+                    onCancel={(r) => setConfirmCancelRow(r)}
+                    onResolve={(r) => setResolveUpgradeRow(r)}
+                  />
                 ) : (
                   show(row[key], key, row)
                 ),
@@ -594,6 +794,11 @@ export function ResourcePage({
                   ]
                 : []),
               <div className="actions">
+              {isAgentKind && row.upgradeAvailable && (
+                <Button primary onClick={() => setSingleUpgradeRow(row)}>
+                  一键升级
+                </Button>
+              )}
               <Button disabled={!!row.archived} onClick={() => open(row)}>
                 编辑
               </Button>
@@ -674,6 +879,11 @@ export function ResourcePage({
                   }}
                 >
                   部署 / 重装
+                </Button>
+              )}
+              {kind === "executors" && (
+                <Button onClick={() => setUpgradeExecutorHelp(row)}>
+                  SSH 原地升级
                 </Button>
               )}
               {kind === "executors" && (
@@ -1144,6 +1354,84 @@ export function ResourcePage({
           />
         </Modal>
       )}
+      {upgradeExecutorHelp && kind === "executors" && (
+        <ExecutorUpgradeHelpModal
+          row={upgradeExecutorHelp}
+          agentBootstrapCommand={agentBootstrapCommand}
+          onClose={() => setUpgradeExecutorHelp(null)}
+          onError={setMessage}
+        />
+      )}
+      {singleUpgradeRow && isAgentKind && (
+        <SingleUpgradeModal
+          kind={kind as "executors" | "agents"}
+          row={singleUpgradeRow}
+          targetVersion={upgradeTargetVersion}
+          linkedRoutes={
+            kind === "agents" ? agentLinkedRoutes(singleUpgradeRow.id) : []
+          }
+          affectedRules={
+            kind === "agents" ? agentRuleCount(singleUpgradeRow.id) : 0
+          }
+          onClose={() => setSingleUpgradeRow(null)}
+          onSuccess={(msg) => {
+            setSingleUpgradeRow(null);
+            setMessage("");
+            setSuccess(msg);
+            reload();
+          }}
+        />
+      )}
+      {batchUpgradeOpen && isAgentKind && selectedUpgradeRows.length > 0 && (
+        <BatchUpgradeModal
+          kind={kind as "executors" | "agents"}
+          selectedRows={selectedUpgradeRows}
+          targetVersion={upgradeTargetVersion}
+          agentLinkedRoutes={kind === "agents" ? agentLinkedRoutes : undefined}
+          agentRuleCount={kind === "agents" ? agentRuleCount : undefined}
+          onClose={() => setBatchUpgradeOpen(false)}
+          onSuccess={(msg) => {
+            setBatchUpgradeOpen(false);
+            setSelectedUpgradeIds([]);
+            setMessage("");
+            setSuccess(msg);
+            reload();
+          }}
+        />
+      )}
+      {resolveUpgradeRow && isAgentKind && (
+        <ResolveUpgradeModal
+          kind={kind as "executors" | "agents"}
+          row={resolveUpgradeRow}
+          onClose={() => setResolveUpgradeRow(null)}
+          onSuccess={(msg) => {
+            setResolveUpgradeRow(null);
+            setMessage("");
+            setSuccess(msg);
+            reload();
+          }}
+        />
+      )}
+      {confirmCancelRow && isAgentKind && (
+        <ConfirmModal
+          title={`取消升级：${confirmCancelRow.name}`}
+          message="确认取消该节点的待执行升级？若节点已经开始下载或安装，服务端将拒绝取消以确保安全。"
+          confirmLabel="确认取消升级"
+          busy={upgradeActionBusy}
+          onConfirm={() => void confirmCancelUpgrade()}
+          onClose={() => setConfirmCancelRow(null)}
+        />
+      )}
+      {confirmCancelBatchId && isAgentKind && (
+        <ConfirmModal
+          title="取消批量顺序升级"
+          message="确认取消剩余批量升级队列？已进入安装阶段的节点不受影响，将继续完成并回报状态。"
+          confirmLabel="确认取消剩余"
+          busy={upgradeActionBusy}
+          onConfirm={() => void confirmCancelBatch()}
+          onClose={() => setConfirmCancelBatchId("")}
+        />
+      )}
     </>
   );
 }
@@ -1564,7 +1852,10 @@ export function Settings({ onRefresh }: { onRefresh: () => void }) {
     },
     {
       label: "节点维护",
-      tabs: [["nodeUpgrade", "升级节点"]],
+      tabs: [
+        ["nodeUpgrade", "升级节点"],
+        ["agentUpgrade", "Agent 一键升级"],
+      ],
     },
   ];
   const keys =
@@ -1606,7 +1897,7 @@ export function Settings({ onRefresh }: { onRefresh: () => void }) {
     <>
       <Header
         title="系统设置"
-        sub="13 项设置按 5 组归类，功能开关由服务端即时校验。"
+        sub="14 项设置按 5 组归类，功能开关由服务端即时校验。"
       >
         {dirty && <Badge tone="orange">有未保存修改</Badge>}
       </Header>
@@ -1654,6 +1945,13 @@ export function Settings({ onRefresh }: { onRefresh: () => void }) {
           <LauncherSettings product="localApp" onSaved={onRefresh} />
         ) : tab === "nodeUpgrade" ? (
           <NodeUpgradeSettings onSaved={onRefresh} />
+        ) : tab === "agentUpgrade" ? (
+          <AgentUpgradeSettings
+            onSaved={() => {
+              setDirty(false);
+              onRefresh();
+            }}
+          />
         ) : tab === "relayVerify" ? (
           <RelayVerifySettings onSaved={onRefresh} />
         ) : tab === "relayProbe" ? (

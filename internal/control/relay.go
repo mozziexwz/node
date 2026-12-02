@@ -811,6 +811,7 @@ func (a *App) relayAgents(w http.ResponseWriter, r *http.Request) {
 		LatestUpgrade           *AgentUpgradeRecord `json:"latestUpgrade,omitempty"`
 	}
 	out := []relayAgentAdminView{}
+	var upgradeMeta map[string]any
 	now := time.Now().UnixMilli()
 	err := a.Store.View(func(s *State) error {
 		for _, agent := range ListDocs[RelayAgent](s, "relay_agents") {
@@ -858,13 +859,14 @@ func (a *App) relayAgents(w http.ResponseWriter, r *http.Request) {
 				LatestUpgrade:           latestUpgrade,
 			})
 		}
+		upgradeMeta = a.agentUpgradeListMetaLocked(s, "relay")
 		return nil
 	})
 	if err != nil {
 		commerceError(w, 500, err)
 		return
 	}
-	WriteJSON(w, 200, map[string]any{"agents": out})
+	WriteJSON(w, 200, map[string]any{"agents": out, "agentUpgrade": upgradeMeta})
 }
 func (a *App) relaySaveAgent(w http.ResponseWriter, r *http.Request) {
 	if _, err := a.Admin(r); err != nil {

@@ -251,6 +251,28 @@ func (a *App) RegisterAgentUpgrades(mux *http.ServeMux, tasks *TaskService) {
 	}
 }
 
+func (a *App) agentUpgradeListMetaLocked(s *State, role string) map[string]any {
+	settings := loadAgentUpgradeSettings(s)
+	target, eligible := a.agentUpgradeTargetVersion()
+	batches := ListDocs[AgentUpgradeBatch](s, agentUpgradeBatchCollection)
+	sort.Slice(batches, func(i, j int) bool { return batches[i].CreatedAt > batches[j].CreatedAt })
+	var activeBatch *AgentUpgradeBatch
+	for i := range batches {
+		if batches[i].Role == role && (batches[i].Status == "running" || batches[i].Status == "paused") {
+			b := batches[i]
+			activeBatch = &b
+			break
+		}
+	}
+	return map[string]any{
+		"settings":      settings,
+		"panelVersion":  a.Config.Version,
+		"targetVersion": target,
+		"panelEligible": eligible,
+		"activeBatch":   activeBatch,
+	}
+}
+
 func (a *App) adminListAgentUpgrades(w http.ResponseWriter, r *http.Request) {
 	if _, err := a.Admin(r); err != nil {
 		Fail(w, 403, err.Error())
@@ -683,6 +705,7 @@ func (a *App) adminResumeBatchUpgrade(w http.ResponseWriter, r *http.Request) {
 			return e
 		}
 		batch = b
+		_ = commerceAudit(s, actor.Email, "agent_upgrade.batch_resume", b.ID)
 		return SaveDoc(s, agentUpgradeBatchCollection, b.ID, b)
 	})
 	if err != nil {
