@@ -266,8 +266,8 @@ func (a *App) overviewStats(s *State, out map[string]any, now time.Time) {
 		}
 	}
 	legacyBillingTunnels := 0
-	for _, route := range ListDocs[Route](s, "routes") {
-		if relayRouteLegacyBillingCount(s, route) > 0 {
+	for _, count := range relayLegacyBillingCountsByRoute(s, ListDocs[Route](s, "routes")) {
+		if count > 0 {
 			legacyBillingTunnels++
 		}
 	}

@@ -65,7 +65,12 @@ import { AuditLog } from "./audit-log";
 import { UsersPage } from "./users";
 import { RouteBuilder } from "./tunnels";
 import { Backups } from "./backups";
-import { freeTools, navigationGroups, setPageFilter } from "./navigation";
+import {
+  freeTools,
+  navigationGroups,
+  peekPageFilter,
+  setPageFilter,
+} from "./navigation";
 import { LauncherPage } from "./launcher";
 import { LocalAppPage } from "./local-app";
 import { Guide } from "./guide";
@@ -365,6 +370,7 @@ export default function App() {
     [loading, setLoading] = useState(true),
     [error, setError] = useState(""),
     [view, setView] = useState(currentView),
+    [viewNonce, setViewNonce] = useState(0),
     [drawer, setDrawer] = useState(false),
     [localApp, setLocalApp] = useState(false),
     [cmdkOpen, setCmdkOpen] = useState(false),
@@ -463,6 +469,9 @@ export default function App() {
       if (fromURL) setReturnOrderID(fromURL);
     }
     location.hash = v;
+    if (v === view && peekPageFilter(v)) {
+      setViewNonce((n) => n + 1);
+    }
     setView(v);
     setDrawer(false);
     scrollTo(0, 0);
@@ -883,7 +892,7 @@ export default function App() {
             </div>
           )}
           <ErrorNotice error={error} />
-          {page}
+          <React.Fragment key={`${view}:${viewNonce}`}>{page}</React.Fragment>
           <footer className="footer">
             <span>© {new Date().getFullYear()} MSBOOST</span>
             <span>YOUR SERVER. YOUR ROUTE.</span>

@@ -744,7 +744,12 @@ func (a *App) relayRoutes(w http.ResponseWriter, r *http.Request) {
 			user = s.Users[user.ID]
 			userRate = user.RateMbps
 		}
-		for _, route := range orderedRoutes(s) {
+		routes := orderedRoutes(s)
+		var legacyCounts map[string]int
+		if admin {
+			legacyCounts = relayLegacyBillingCountsByRoute(s, routes)
+		}
+		for _, route := range routes {
 			if err := normalizeRelayRoute(s, &route); err != nil && !admin {
 				continue
 			}
@@ -776,7 +781,7 @@ func (a *App) relayRoutes(w http.ResponseWriter, r *http.Request) {
 					route.AllowAnyHopSource = false
 					route.LegacyEntryBillingRuleCount = 0
 				} else {
-					route.LegacyEntryBillingRuleCount = relayRouteLegacyBillingCount(s, route)
+					route.LegacyEntryBillingRuleCount = legacyCounts[route.ID]
 				}
 				out = append(out, route)
 			}
@@ -1264,10 +1269,12 @@ func (a *App) relayUserRules(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	out := []RelayRuleView{}
-	var userRate int64
+	var userRate, userTrafficUsed, userTrafficTotal int64
 	err = a.Store.View(func(s *State) error {
 		if s.Users[u.ID] != nil {
 			userRate = s.Users[u.ID].RateMbps
+			userTrafficUsed = s.Users[u.ID].TrafficUsed
+			userTrafficTotal = s.Users[u.ID].TrafficTotal
 		}
 		for _, rule := range ListDocs[UserRule](s, "user_rules") {
 			if rule.UserID == u.ID || admin {
@@ -1312,7 +1319,13 @@ func (a *App) relayUserRules(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt > out[j].CreatedAt })
-	WriteJSON(w, 200, map[string]any{"rules": out, "userRateMbps": userRate, "rateScope": "per_rule_per_direction"})
+	WriteJSON(w, 200, map[string]any{
+		"rules":            out,
+		"userRateMbps":     userRate,
+		"userTrafficUsed":  userTrafficUsed,
+		"userTrafficTotal": userTrafficTotal,
+		"rateScope":        "per_rule_per_direction",
+	})
 }
 
 func (a *App) relayAdminRule(w http.ResponseWriter, r *http.Request) {

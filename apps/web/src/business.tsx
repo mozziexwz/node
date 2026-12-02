@@ -675,8 +675,7 @@ export function Routes({
 }) {
   const [frontTask, setFrontTask] = useState<RecordData | null>(null);
   const { data, error, reload } = useData("/api/routes"),
-    { data: rulesData, reload: reloadRules } = useData("/api/user/rules"),
-    { data: trafficData, reload: reloadTraffic } = useData("/api/user/traffic");
+    { data: rulesData, reload: reloadRules } = useData("/api/user/rules");
   const [selected, setSelected] = useState<RecordData | null>(null),
     [config, setConfig] = useState<RecordData | null>(null),
     [lastUploaded, setLastUploaded] = useState<{
@@ -735,9 +734,11 @@ export function Routes({
   const userRate =
     rulesData?.userRateMbps ?? data?.userRateMbps ?? user.rateMbps;
   const trafficTotal = Number(
-    trafficData?.trafficTotal ?? user.trafficTotal ?? 0,
+    rulesData?.userTrafficTotal ?? user.trafficTotal ?? 0,
   );
-  const trafficUsed = Number(trafficData?.trafficUsed ?? user.trafficUsed ?? 0);
+  const trafficUsed = Number(
+    rulesData?.userTrafficUsed ?? user.trafficUsed ?? 0,
+  );
   const trafficRemaining = Math.max(0, trafficTotal - trafficUsed);
   const trafficPercent =
     trafficTotal > 0
@@ -755,7 +756,6 @@ export function Routes({
       await fn();
       reload();
       reloadRules();
-      reloadTraffic();
       onRefresh?.();
       setMessage("");
     } catch (e) {
@@ -765,7 +765,6 @@ export function Routes({
   useVisibleInterval(() => {
     reloadRules();
     reload();
-    reloadTraffic();
   }, 5000);
   return (
     <>
@@ -1064,7 +1063,6 @@ export function Routes({
               setConfig(null);
               setFront(withoutSecrets(front));
               reloadRules();
-              reloadTraffic();
               onRefresh?.();
             }}
           >

@@ -435,6 +435,17 @@ test(
             await searchInput.press("ArrowDown");
             await searchInput.press("Enter");
             await expect(page).toHaveURL(/#rules$/);
+            // Trigger Ctrl+K again while ALREADY on #rules to verify same-page filter refresh & cleanup
+            await page.keyboard.press("Control+k");
+            const cmdkSame = page.getByRole("dialog");
+            const searchInputSame = cmdkSame.getByLabel("全局搜索关键词");
+            await searchInputSame.fill("1000");
+            await expect(cmdkSame.getByRole("option", { name: /10000002@qq\.com/ }).first()).toBeVisible();
+            await searchInputSame.press("ArrowDown");
+            await searchInputSame.press("Enter");
+            await expect(page).toHaveURL(/#rules$/);
+            const leftoverFilter = await page.evaluate(() => sessionStorage.getItem("msboost-page-filter:rules"));
+            assert.equal(leftoverFilter, null, "same-page Ctrl+K jump must consume and clear pending page filter");
 
             // D1.4: AdminRules shows real agentName (not 40-char hash) in details + read-only hop-status check
             const rulesTable = page.locator(".card.flush table");
@@ -555,7 +566,7 @@ test(
           let previewCalls = 0,
             redeemCalls = 0,
             walletRedeems = 0;
-          const { page, errors, unexpected } = await launchApp({
+          const { page, errors, unexpected, requests } = await launchApp({
             role: "member",
             path: "/#routes",
             handlers: {
@@ -590,10 +601,13 @@ test(
                     },
                   ],
                   userRateMbps: 10,
+                  userTrafficUsed: 6 * 1e9,
+                  userTrafficTotal: 20 * 1e9,
                 },
               }),
               "GET /api/user/traffic": () => ({
-                json: { trafficUsed: 6 * 1e9, trafficTotal: 20 * 1e9, months: {} },
+                status: 500,
+                json: { error: "用户流量监控暂时关闭" },
               }),
               "GET /api/plans": () => ({ json: { plans: [], purchasedCounts: {} } }),
               "GET /api/payment-channels": () => ({ json: { channels: [] } }),
@@ -635,8 +649,13 @@ test(
             },
           });
           try {
-            // D2.1: Live traffic progress bar, 3-step strip, UDP green download notice, front cleanup delete modal
+            // D2.1: Live traffic progress bar (from /api/user/rules without polling /api/user/traffic), 3-step strip, UDP green download notice, front cleanup delete modal
             await expect(page.getByRole("progressbar", { name: "流量已用比例" })).toHaveAttribute("aria-valuenow", "30");
+            assert.equal(
+              requests.filter((r) => r.path === "/api/user/traffic").length,
+              0,
+              "Routes page must not poll /api/user/traffic",
+            );
             await expect(page.locator(".step-strip")).toContainText("3. 全链路就绪");
             await expect(page.locator(".notice.green")).toContainText("UDP 已就绪，请重新下载配置");
             await expect(page.getByRole("button", { name: "下载新版配置（含 UDP）" })).toBeVisible();
@@ -699,7 +718,7 @@ test(
       await t.test(
         "auth password hint, login checkbox redline, session-expiry hash recovery & public news search",
         async () => {
-          const { page, errors, unexpected } = await launchApp({
+          const { page, errors, unexpected, requests } = await launchApp({
             role: "member",
             signedIn: false,
             path: "/#wallet",
