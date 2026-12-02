@@ -39,12 +39,18 @@ install_agent_parse_args --capability relay --fresh-reset --acknowledge-relay-re
 install_agent_parse_args --capability relay --upgrade-in-place --acknowledge-relay-restart
 [[ $upgrade_in_place == 1 && $acknowledge_restart == 1 && $offline_policy == keep_last && -z $token_file ]] || test_fail 'explicit identity-preserving upgrade flags lost'
 install_agent_parse_args --capability executor
-[[ $offline_policy == lease && $acknowledge_restart == 0 && $fresh_reset == 0 && $upgrade_in_place == 0 ]] || test_fail 'parser retained previous role values'
+[[ $offline_policy == lease && $acknowledge_restart == 0 && $fresh_reset == 0 && $upgrade_in_place == 0 && $updater_upgrade == 0 ]] || test_fail 'parser retained previous role values'
+install_agent_parse_args --capability executor --upgrade-in-place
+[[ $offline_policy == lease && $upgrade_in_place == 1 && $updater_upgrade == 0 && -z $token_file ]] || test_fail 'executor in-place upgrade flags lost'
+install_agent_parse_args --updater-upgrade --capability executor --agent /fixture/agent --agent-sha256 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+[[ $updater_upgrade == 1 && $upgrade_in_place == 1 && $gost_version == "$DEFAULT_GOST_VERSION" && $offline_policy == lease ]] || test_fail 'executor updater-upgrade defaults lost'
+install_agent_parse_args --updater-upgrade --capability relay --agent /fixture/agent --agent-sha256 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+[[ $updater_upgrade == 1 && $upgrade_in_place == 1 && $acknowledge_restart == 1 && $gost_version == "$DEFAULT_GOST_VERSION" && $offline_policy == keep_last ]] || test_fail 'relay updater-upgrade defaults lost'
 [[ $(relay_service_state_dir relay keep_last) == /var/lib/private/msboost-relay ]] || test_fail 'keep_last unit would follow the DynamicUser public symlink'
 [[ $(relay_service_state_dir relay lease) == /var/lib/msboost-relay && $(relay_service_state_dir executor lease) == /var/lib/msboost-relay ]] || test_fail 'legacy service state path changed'
 reject relay_service_state_dir executor keep_last
 reject relay_service_state_dir relay unknown
-for args in '--capability relay --offline-policy' '--capability relay --offline-policy keep-last' '--capability relay --offline-policy auto' '--capability executor --offline-policy keep_last' '--capability executor --acknowledge-relay-restart' '--capability executor --fresh-reset' '--capability executor --upgrade-in-place --acknowledge-relay-restart' '--capability relay --fresh-reset' '--capability relay --fresh-reset --offline-policy lease --acknowledge-relay-restart' '--capability relay --upgrade-in-place' '--capability relay --upgrade-in-place --acknowledge-relay-restart --token-file /fixture/new-token' '--capability relay --upgrade-in-place --fresh-reset --acknowledge-relay-restart' '--capability relay --upgrade-in-place --offline-policy lease --acknowledge-relay-restart' '--capability invalid' '--capability relay --force'; do
+for args in '--capability relay --offline-policy' '--capability relay --offline-policy keep-last' '--capability relay --offline-policy auto' '--capability executor --offline-policy keep_last' '--capability executor --acknowledge-relay-restart' '--capability executor --fresh-reset' '--capability executor --upgrade-in-place --acknowledge-relay-restart' '--capability executor --upgrade-in-place --token-file /fixture/tok' '--updater-upgrade --capability executor --token-file /fixture/tok' '--updater-upgrade --capability relay --fresh-reset' '--capability relay --fresh-reset' '--capability relay --fresh-reset --offline-policy lease --acknowledge-relay-restart' '--capability relay --upgrade-in-place' '--capability relay --upgrade-in-place --acknowledge-relay-restart --token-file /fixture/new-token' '--capability relay --upgrade-in-place --fresh-reset --acknowledge-relay-restart' '--capability relay --upgrade-in-place --offline-policy lease --acknowledge-relay-restart' '--capability invalid' '--capability relay --force'; do
   read -r -a words <<< "$args"; reject install_agent_parse_args "${words[@]}"
 done
 relay_binary_supports_v2 "$TEST_WORK/v2" || test_fail 'Go-style feature flag rejected'
@@ -170,6 +176,29 @@ chmod 600 "$fresh_fixture/environment"
   printf '{"agentId":"old-id","serverUrl":"https://panel.example.test","controlEpoch":"old-epoch","recoveryRequired":true}' > "$fresh_fixture/private/relay-v2-state.json"
   reject relay_in_place_upgrade_preflight_at "$fresh_fixture/public" "$fresh_fixture/private" "$fresh_fixture/unit" "$fresh_fixture/managed/managed-v1" "$fresh_fixture/environment" https://panel.example.test
 ) || test_fail 'in-place upgrade identity/origin preflight failed'
+unset -f stat
+
+# Executor in-place upgrade must validate managed unit & env and reuse the
+# existing registered token without taking a new --token-file.
+exec_fixture="$TEST_WORK/exec-upgrade"
+mkdir -p "$exec_fixture/managed"
+stat() {
+  if [[ ${1:-} == -c && ${2:-} == %u:%h && ( ${4:-} == "$exec_fixture/managed/managed-v1" || ${4:-} == "$exec_fixture/unit" ) ]]; then printf '0:1\n'
+  elif [[ ${1:-} == -c && ${2:-} == %u:%a:%h && ${4:-} == "$exec_fixture/environment" ]]; then printf '0:600:1\n'
+  else command stat "$@"; fi
+}
+printf '%s\n' MSBOOST_AGENT_MANAGED_V1 > "$exec_fixture/managed/managed-v1"
+printf '%s\n' '[Unit]' 'Description=MSBOOST executor Agent' '[Service]' 'DynamicUser=true' 'EnvironmentFile=/etc/msboost-executor.env' 'ExecStart=/usr/local/bin/msboost-agent --capability executor --state-dir /var/lib/msboost-relay --gost-binary /usr/local/libexec/msboost-agent/gost-v3.3.0' > "$exec_fixture/unit"
+printf '%s\n' 'MSBOOST_SERVER_URL=https://panel.example.test' 'MSBOOST_EXECUTOR_TOKEN=exec_tok_0123456789abcdef0123456789abcdef' 'MSBOOST_EXECUTOR_SLOTS=4' > "$exec_fixture/environment"
+chmod 600 "$exec_fixture/environment"
+executor_in_place_upgrade_preflight_at "$exec_fixture/unit" "$exec_fixture/managed/managed-v1" "$exec_fixture/environment" https://panel.example.test
+[[ $executor_upgrade_server == https://panel.example.test && $executor_upgrade_token == exec_tok_0123456789abcdef0123456789abcdef ]] || test_fail 'executor in-place preflight lost token or server'
+# Empty expected_server (--updater-upgrade) adopts the verified env origin.
+executor_in_place_upgrade_preflight_at "$exec_fixture/unit" "$exec_fixture/managed/managed-v1" "$exec_fixture/environment" ''
+[[ $executor_upgrade_server == https://panel.example.test ]] || test_fail 'executor updater-upgrade did not adopt env server'
+reject executor_in_place_upgrade_preflight_at "$exec_fixture/unit" "$exec_fixture/managed/managed-v1" "$exec_fixture/environment" https://other.example.test
+printf '%s\n' 'MSBOOST_SERVER_URL=https://panel.example.test' 'MSBOOST_EXECUTOR_TOKEN=exec_tok_0123456789abcdef0123456789abcdef' 'UNTRUSTED_KEY=1' > "$exec_fixture/environment"
+reject executor_in_place_upgrade_preflight_at "$exec_fixture/unit" "$exec_fixture/managed/managed-v1" "$exec_fixture/environment" https://panel.example.test
 unset -f stat
 
 # A process can be active after /register but before an authenticated v2 sync.

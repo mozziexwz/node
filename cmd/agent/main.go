@@ -20,7 +20,7 @@ import (
 
 func main() {
 	showVersion := flag.Bool("version", false, "Print the agent build version")
-	capability := flag.String("capability", "executor", "executor, relay, relay-recovery, relay-enrollment-check, relay-health, relay-firewall, or relay-firewall-cleanup")
+	capability := flag.String("capability", "executor", "executor, executor-health, relay, relay-recovery, relay-enrollment-check, relay-health, relay-firewall, or relay-firewall-cleanup")
 	server := flag.String("server", os.Getenv("MSBOOST_SERVER_URL"), "Control-plane HTTPS origin")
 	state := flag.String("state-dir", "/var/lib/msboost-agent", "Relay runtime state directory")
 	gost := flag.String("gost-binary", "/usr/local/bin/gost", "Pinned local GOST v3 binary for relay capability")
@@ -51,6 +51,8 @@ func main() {
 		err = relayruntime.CheckRelayEnrollment(ctx, *server, os.Getenv("MSBOOST_RELAY_ENROLLMENT_TOKEN"))
 	case "relay-health":
 		err = relayruntime.CheckRelayHealth(*state, *healthInvocation, *server)
+	case "executor-health":
+		err = executor.CheckExecutorHealth(*state, *healthInvocation, *server)
 	case "relay-recovery":
 		err = relayruntime.RunV2RecoveryClient(ctx, *state, *recoveryAction, *recoveryFile)
 	case "executor":
@@ -69,7 +71,7 @@ func main() {
 		if slotErr != nil {
 			log.Fatal(slotErr)
 		}
-		err = executor.RunWithOptions(ctx, *server, os.Getenv("MSBOOST_EXECUTOR_TOKEN"), e, executor.RunOptions{Slots: slots})
+		err = executor.RunWithOptions(ctx, *server, os.Getenv("MSBOOST_EXECUTOR_TOKEN"), e, executor.RunOptions{Slots: slots, HealthPath: os.Getenv("MSBOOST_EXECUTOR_HEALTH")})
 	case "relay":
 		err = relayruntime.Run(ctx, relayruntime.Config{ServerURL: *server, EnrollmentToken: os.Getenv("MSBOOST_RELAY_ENROLLMENT_TOKEN"), StateDir: *state, GostBinary: *gost, OfflinePolicy: *offlinePolicy, Version: buildinfo.Version, FirewallStatusPath: os.Getenv("MSBOOST_RELAY_FIREWALL_STATUS")})
 	default:

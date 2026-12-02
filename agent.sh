@@ -15,8 +15,9 @@ usage() {
     '此新版入口仅允许 v0.2.4 或更新的稳定版本；旧安装器缺少 v2 状态与共享程序保护。' \
     '中转节点统一使用 keep_last：面板离线时保留最后配置。' \
     '节点升级会重启服务，请选择维护时间并确认现有连接可能中断。' \
-    '只读检查服务和面板连通性：--capability relay --server https://panel.example.com --diagnose。' \
-    '已有 keep_last Relay 保留原身份升级：--upgrade-in-place --acknowledge-relay-restart；不需要也不接受新注册令牌，升级会中断现有连接。' \
+    '只读检查服务和面板连通性：--capability relay|executor --server https://panel.example.com --diagnose。' \
+    '已有 keep_last Relay 保留原身份升级：--capability relay --upgrade-in-place --acknowledge-relay-restart；不需要也不接受新注册令牌，升级会中断现有连接。' \
+    '已有 Executor 保留原令牌升级：--capability executor --upgrade-in-place；不需要也不接受新注册令牌，并沿用既有并发槽位数。' \
     '旧 Relay v2 身份不会因粘贴新令牌自动替换。仅在确认旧转发全部可中断时，显式同时传 --fresh-reset --acknowledge-relay-restart；旧私有状态会留在备份。'
 }
 fail() { printf '错误：%s\n' "$*" >&2; exit 1; }
@@ -36,17 +37,23 @@ while (( $# )); do
   esac
 done
 if (( diagnose )); then
-  [[ $(id -u) == 0 && $capability == relay && $server =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?$ ]] || fail '检查连接需要在节点 VPS 使用 root，指定 relay 和 HTTPS 面板地址。'
-  printf '\n节点服务状态：\n'
-  systemctl show msboost-relay.service --property=ActiveState,SubState,Result --no-pager || true
+  [[ $(id -u) == 0 && ( $capability == relay || $capability == executor ) && $server =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?$ ]] || fail '检查连接需要在目标 VPS 使用 root，指定 relay 或 executor 和 HTTPS 面板地址。'
+  printf '\n%s 服务状态：\n' "$capability"
+  systemctl show "msboost-${capability}.service" --property=ActiveState,SubState,Result --no-pager || true
   printf '\n面板 HTTPS 连通性：\n'
   if curl --fail --silent --show-error --proto '=https' --tlsv1.2 --connect-timeout 8 --max-time 15 "$server/api/health" >/dev/null; then
-    printf '面板可访问。请回后台核对本节点管理连接；HTTPS 可访问本身不代表节点身份认证通过。\n'
+    printf '面板可访问。请回后台核对本机管理连接；HTTPS 可访问本身不代表身份认证通过。\n'
   else printf '无法访问面板，请检查域名、DNS、网络或防火墙。\n'; fi
-  if [[ -e /var/lib/msboost-relay/relay-v2-state.json || -e /var/lib/private/msboost-relay/relay-v2-state.json ]]; then
-    printf '已找到节点持久配置。日常升级请使用后台提供的保留配置命令。\n'
-  else printf '尚未找到新版节点配置，请确认节点是否安装完成。\n'; fi
-  printf '若面板是从备份恢复的，请在面板服务器运行 msboost relay-reconnect。\n'
+  if [[ $capability == relay ]]; then
+    if [[ -e /var/lib/msboost-relay/relay-v2-state.json || -e /var/lib/private/msboost-relay/relay-v2-state.json ]]; then
+      printf '已找到节点持久配置。日常升级请使用后台提供的保留配置命令。\n'
+    else printf '尚未找到新版节点配置，请确认节点是否安装完成。\n'; fi
+    printf '若面板是从备份恢复的，请在面板服务器运行 msboost relay-reconnect。\n'
+  else
+    if [[ -f /etc/msboost-executor.env ]]; then
+      printf '已找到执行机受管环境配置。日常升级可使用 --capability executor --upgrade-in-place。\n'
+    else printf '尚未找到执行机受管配置，请确认执行机是否安装完成。\n'; fi
+  fi
   exit 0
 fi
 [[ "$capability" == executor || "$capability" == relay ]] || fail '请选择 executor（控制执行机）或 relay（中转节点）。'
@@ -56,7 +63,8 @@ if [[ $capability == relay ]]; then
   [[ $fresh_reset == 0 || ( $offline_policy == keep_last && $acknowledge_restart == 1 ) ]] || fail '全新重置中转节点需要 keep_last，并同时传 --acknowledge-relay-restart 明确确认旧连接将断开。'
   [[ $upgrade_in_place == 0 || ( $fresh_reset == 0 && $offline_policy == keep_last && $acknowledge_restart == 1 && -z $token_file ) ]] || fail '原地升级仅用于已有 keep_last 中转节点：须传 --acknowledge-relay-restart，且不得传新注册令牌、--fresh-reset 或 lease。'
 else
-  [[ $offline_policy_set == 0 && $acknowledge_restart == 0 && $fresh_reset == 0 && $upgrade_in_place == 0 ]] || fail '离线策略、中转重启确认、原地升级和全新重置只适用于 relay。'
+  [[ $offline_policy_set == 0 && $acknowledge_restart == 0 && $fresh_reset == 0 ]] || fail '离线策略、中转重启确认和全新重置只适用于 relay。'
+  [[ $upgrade_in_place == 0 || -z $token_file ]] || fail '执行机原地升级保留原令牌，不得同时传 --token-file。'
   offline_policy=lease
 fi
 [[ $offline_policy == lease || $offline_policy == keep_last ]] || fail 'offline-policy 仅允许 lease 或 keep_last。'
@@ -70,7 +78,15 @@ fi
 case "${BASH_REMATCH[1]}:${BASH_REMATCH[2]}:${BASH_REMATCH[3]}" in
   0:0:*|0:1:*|0:2:[0-3]) fail '此入口仅支持 v0.2.4 或更新版本；旧 Agent 安装器缺少 v2 状态与共享程序保护，已在下载和系统操作前拒绝。网站历史版本及灾难恢复不受影响。' ;;
 esac
-[[ $upgrade_in_place == 0 || ${BASH_REMATCH[1]} != 0 ]] || fail '原地升级仅支持 v1.0.0 或更新版本；旧安装器不理解身份保留升级。'
+if (( upgrade_in_place )); then
+  if [[ $capability == relay ]]; then
+    [[ ${BASH_REMATCH[1]} != 0 ]] || fail '原地升级仅支持 v1.0.0 或更新版本；旧安装器不理解身份保留升级。'
+  else
+    case "${BASH_REMATCH[1]}:${BASH_REMATCH[2]}" in
+      0:*|1:*|2:[0-9]|2:1[0-9]) fail '执行机原地升级仅支持 v2.20.0 或更新版本；旧安装器不支持执行机保留令牌原地升级。' ;;
+    esac
+  fi
+fi
 [[ "$(uname -s)" == Linux && "$(id -u)" == 0 ]] || fail '请在需要注册的 Linux 服务器上以 root 运行。'
 for tool in curl sha256sum mktemp; do command -v "$tool" >/dev/null || fail "缺少 $tool，请先安装该依赖。"; done
 case "$(uname -m)" in x86_64) arch=amd64 ;; aarch64|arm64) arch=arm64 ;; *) fail '当前支持 amd64/arm64 架构。' ;; esac
