@@ -12,7 +12,7 @@ UI 样式和产品需求来自用户提供的 `msboost-v4.1-ui` 文件夹及后�
 
 | 文件 | SHA256 |
 |---|---|
-| `installers/node/msboost.sh` | `fa06ea04d09050039e9044fd4d0701bac49744b157b67b5e6007bd299d040c53` |
+| `installers/node/msboost.sh` | `ae831b461539a3e22c76ffca341aba383b234062cd8a94a63e9c7012f94e2316` |
 
 测速维护源码 `installers/node/tcp_probe.py` 的 SHA256 为 `ce15a2fe8e9fce7ab793ab0eddb526829c68a5ca669834330b4c91058e24a19a`。
 
