@@ -146,6 +146,7 @@ func RunWithOptions(ctx context.Context, serverURL, token string, engine *Engine
 		drainTimeout:      drainTimeout,
 		updaterAvail:      opts.UpdaterAvailable,
 		updaterTrigger:    opts.UpdaterTrigger,
+		upgradeWake:       make(chan struct{}, 1),
 		pending:           map[string]string{},
 	}
 	// Claims and heartbeats stop on revocation; executing jobs and result
@@ -189,6 +190,9 @@ type executorClient struct {
 	quick atomic.Bool
 	// upgradePanelOK is true once the panel advertises X-MSBOOST-Agent-Upgrade: 1.
 	upgradePanelOK atomic.Bool
+	// upgradePending is true while the panel advertises a blocking upgrade via header.
+	upgradePending atomic.Bool
+	upgradeWake    chan struct{}
 	// drainActive pauses new job claims while an upgrade waits for in-flight jobs.
 	drainActive atomic.Bool
 	activeJobs  atomic.Int32
@@ -223,6 +227,14 @@ func (c *executorClient) observeLanes(response *http.Response) {
 	if response.StatusCode == http.StatusOK || response.StatusCode == http.StatusNoContent {
 		c.quick.Store(response.Header.Get(ExecutorLanesHeader) == "quick")
 		c.upgradePanelOK.Store(response.Header.Get(PanelAgentUpgradeHeader) == "1")
+		pending := response.Header.Get(PanelAgentUpgradePendingHeader) == "1"
+		c.upgradePending.Store(pending)
+		if pending && c.upgradeWake != nil {
+			select {
+			case c.upgradeWake <- struct{}{}:
+			default:
+			}
+		}
 	}
 }
 

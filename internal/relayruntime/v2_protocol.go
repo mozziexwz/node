@@ -105,6 +105,7 @@ type V2SyncRequest struct {
 type V2SyncResponse struct {
 	FirewallStatusSupported bool                 `json:"-"` // Negotiated by HTTP header; old strict JSON peers remain compatible.
 	AgentUpgradeSupported   bool                 `json:"-"` // Negotiated by X-MSBOOST-Agent-Upgrade header.
+	AgentUpgradePending     bool                 `json:"-"` // Negotiated by X-MSBOOST-Agent-Upgrade-Pending header.
 	ProtocolVersion         int                  `json:"protocolVersion"`
 	AgentID                 string               `json:"agentId"`
 	RequestID               string               `json:"requestId"`

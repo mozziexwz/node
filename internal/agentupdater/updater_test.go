@@ -345,3 +345,55 @@ func TestServerRejectsTamperedSignatureBeforeInstallerRuns(t *testing.T) {
 		t.Fatal("installer ran despite invalid Ed25519 signature")
 	}
 }
+
+func TestServerRejectsTriggerWhenInitialStatusWriteFails(t *testing.T) {
+	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
+	releaseSrv := fakeReleaseServer(t, priv, "v2.20.1", "amd64", []byte("#!/usr/bin/env bash\nexit 0\n"), []byte("ok"), false)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	// Point StatusDir at a regular file so WriteStatus fails deterministically.
+	blockerFile := t.TempDir() + "/not-a-dir"
+	if err := os.WriteFile(blockerFile, []byte("x"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	installerRan := false
+	srv, err := NewServer(ServerConfig{
+		Listener:    ln,
+		StatusDir:   blockerFile,
+		BaseURL:     releaseSrv.URL,
+		PublicKeys:  []ed25519.PublicKey{pub},
+		Arch:        "amd64",
+		IdleTimeout: 10 * time.Second,
+		DiskVersion: func(context.Context) (string, error) { return "v2.20.0", nil },
+		VerifyPeer: func(context.Context, net.Conn) (PeerIdentity, error) {
+			return PeerIdentity{Role: "executor", PID: 4321}, nil
+		},
+		RunInstaller: func(context.Context, string, string, string, string) (bool, error) {
+			installerRan = true
+			return false, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = srv.Serve(ctx) }()
+
+	conn, err := net.DialTimeout("tcp", ln.Addr().String(), 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := TriggerOnConn(conn, TriggerRequest{RequestID: "upg_status_fail_1", TargetVersion: "v2.20.1", RunningVersion: "v2.20.0"})
+	if err == nil || resp.Accepted || resp.ErrorCode != "status_write_failed" {
+		t.Fatalf("expected status_write_failed rejection, got resp=%+v err=%v", resp, err)
+	}
+	if installerRan {
+		t.Fatal("installer ran despite failed initial status write")
+	}
+}

@@ -428,6 +428,7 @@ func (a *App) relaySyncAgentV2(w http.ResponseWriter, r *http.Request) {
 	out := relayruntime.V2SyncResponse{ProtocolVersion: relayruntime.ProtocolV2, AgentID: in.AgentID, RequestID: in.RequestID, PreviousRevision: in.AppliedRevision, OfflinePolicy: relayruntime.KeepLast, Status: "ready", Commands: []relayruntime.V2Command{}, TrafficAcks: []relayruntime.V2TrafficAck{}}
 	authFailure := false
 	probeAllowed := false
+	upgradePending := false
 	err := a.Store.Update(func(s *State) error {
 		agent, err := a.relayAgentIdentity(s, r)
 		if err != nil || agent.ID != in.AgentID {
@@ -617,6 +618,7 @@ func (a *App) relaySyncAgentV2(w http.ResponseWriter, r *http.Request) {
 		if err := SaveDoc(s, "relay_v2_catalogs", agent.ID, catalog); err != nil {
 			return err
 		}
+		upgradePending = agentHasBlockingUpgrade(s, "relay", agent.ID, now)
 		return SaveDoc(s, "relay_agents", agent.ID, agent)
 	})
 	if err != nil {
@@ -632,5 +634,8 @@ func (a *App) relaySyncAgentV2(w http.ResponseWriter, r *http.Request) {
 		a.relayDiagnostics.exchange(in.AgentID, in.TargetProbeResults, &out)
 	}
 	w.Header().Set(agentUpgradeHeader, "1")
+	if upgradePending {
+		w.Header().Set(agentUpgradePendingHeader, "1")
+	}
 	WriteJSON(w, 200, out)
 }

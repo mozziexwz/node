@@ -18,6 +18,7 @@ const (
 	agentUpgradeCollection      = "agent_upgrades"
 	agentUpgradeBatchCollection = "agent_upgrade_batches"
 	agentUpgradeHeader          = "X-MSBOOST-Agent-Upgrade"
+	agentUpgradePendingHeader   = "X-MSBOOST-Agent-Upgrade-Pending"
 
 	agentUpgradePickupTimeoutMS  int64 = 5 * 60 * 1000
 	agentUpgradeInstallTimeoutMS int64 = 10 * 60 * 1000
@@ -225,13 +226,17 @@ func sweepAgentUpgradeTimeoutsLocked(s *State, now int64) error {
 	return nil
 }
 
-func executorHasBlockingUpgrade(s *State, executorID string, now int64) bool {
-	rec, ok := LoadDoc[AgentUpgradeRecord](s, agentUpgradeCollection, agentUpgradeKey("executor", executorID))
+func agentHasBlockingUpgrade(s *State, role, agentID string, now int64) bool {
+	rec, ok := LoadDoc[AgentUpgradeRecord](s, agentUpgradeCollection, agentUpgradeKey(role, agentID))
 	if !ok {
 		return false
 	}
 	rec = evaluateUpgradeTimeoutCopy(rec, now)
 	return agentUpgradeBlockingState(rec.State)
+}
+
+func executorHasBlockingUpgrade(s *State, executorID string, now int64) bool {
+	return agentHasBlockingUpgrade(s, "executor", executorID, now)
 }
 
 func (a *App) RegisterAgentUpgrades(mux *http.ServeMux, tasks *TaskService) {
@@ -655,6 +660,31 @@ func (a *App) adminResolveAgentUpgrade(w http.ResponseWriter, r *http.Request) {
 			status = 500
 			return err
 		}
+		if current.BatchID != "" {
+			if b, ok := LoadDoc[AgentUpgradeBatch](s, agentUpgradeBatchCollection, current.BatchID); ok {
+				if b.Status == "running" && b.CurrentAgentID == current.AgentID {
+					_ = a.advanceAgentUpgradeBatchForAppLocked(s, current, now)
+				} else if b.Status == "paused" && b.FailedAgentID == current.AgentID {
+					b.UpdatedAt = now
+					if current.State == "succeeded" {
+						if !slices.Contains(b.Completed, current.AgentID) {
+							b.Completed = append(b.Completed, current.AgentID)
+						}
+						b.FailedAgentID = ""
+						if len(b.Queue) == 0 {
+							b.Status = "completed"
+							b.CurrentAgentID = ""
+							b.PauseReason = ""
+						} else {
+							b.PauseReason = "已人工核实完成，可点击「继续剩余」推进后续节点"
+						}
+					} else {
+						b.PauseReason = current.Message
+					}
+					_ = SaveDoc(s, agentUpgradeBatchCollection, b.ID, b)
+				}
+			}
+		}
 		_ = commerceAudit(s, actor.Email, "agent_upgrade.resolve", key+" "+current.RequestID+"->"+current.State)
 		rec = current
 		return nil
@@ -801,7 +831,7 @@ func advanceAgentUpgradeBatchLocked(s *State, finished AgentUpgradeRecord, now i
 	return nil
 }
 
-func (a *App) processAgentUpgradeSyncLocked(s *State, role, agentID string, in AgentUpgradeSyncRequest, now int64) (AgentUpgradeSyncResponse, error) {
+func (a *App) processAgentUpgradeSyncLocked(s *State, role, agentID string, in AgentUpgradeSyncRequest, serverClaimed int, now int64) (AgentUpgradeSyncResponse, error) {
 	key := agentUpgradeKey(role, agentID)
 	rec, ok := LoadDoc[AgentUpgradeRecord](s, agentUpgradeCollection, key)
 	if !ok {
@@ -809,8 +839,11 @@ func (a *App) processAgentUpgradeSyncLocked(s *State, role, agentID string, in A
 	}
 	rec = evaluateUpgradeTimeoutCopy(rec, now)
 
-	// Reconcile terminal or in-progress status reported from the host status file
-	// or observed running version after restart.
+	// Reconcile terminal or in-progress status reported from the host status file.
+	// Never declare success solely from a new process reporting targetVersion
+	// while install-agent.sh is still verifying/potentially rolling back: require
+	// BOTH the updater's terminal StateInstalled for this requestId AND a live
+	// running process matching targetVersion.
 	if in.LocalStatus != nil && in.LocalStatus.RequestID == rec.RequestID {
 		switch in.LocalStatus.State {
 		case agentupdater.StateDownloading:
@@ -845,7 +878,7 @@ func (a *App) processAgentUpgradeSyncLocked(s *State, role, agentID string, in A
 				_ = commerceAudit(s, role+":"+agentID, "agent_upgrade.result", key+" failed "+rec.ErrorCode)
 			}
 		case agentupdater.StateInstalled:
-			if agentUpgradeBlockingState(rec.State) && in.RunningVersion == rec.TargetVersion {
+			if agentUpgradeBlockingState(rec.State) && in.LocalStatus.TargetVersion == rec.TargetVersion && in.RunningVersion == rec.TargetVersion {
 				rec.State = "succeeded"
 				rec.Phase = "succeeded"
 				rec.ErrorCode = ""
@@ -856,19 +889,6 @@ func (a *App) processAgentUpgradeSyncLocked(s *State, role, agentID string, in A
 				_ = commerceAudit(s, role+":"+agentID, "agent_upgrade.result", key+" succeeded "+rec.TargetVersion)
 			}
 		}
-	}
-
-	// Even if localStatus was absent or stale, seeing the live process running
-	// targetVersion while this upgrade is installing/timeout_unknown confirms success.
-	if (rec.State == "installing" || rec.State == "downloading" || rec.State == "timeout_unknown") && in.RunningVersion == rec.TargetVersion {
-		rec.State = "succeeded"
-		rec.Phase = "succeeded"
-		rec.ErrorCode = ""
-		rec.RolledBack = false
-		rec.Message = "已成功升级至 " + rec.TargetVersion
-		rec.UpdatedAt = now
-		rec.FinishedAt = now
-		_ = commerceAudit(s, role+":"+agentID, "agent_upgrade.result", key+" succeeded "+rec.TargetVersion)
 	}
 
 	// Agent-reported drain timeout or immediate trigger failure.
@@ -894,7 +914,7 @@ func (a *App) processAgentUpgradeSyncLocked(s *State, role, agentID string, in A
 		} else if in.DrainState == "draining" && (rec.State == "queued" || rec.State == "draining") {
 			rec.State = "draining"
 			rec.Phase = "draining"
-			rec.ActiveTasks = in.ActiveTasks
+			rec.ActiveTasks = max(in.ActiveTasks, serverClaimed)
 			rec.Message = "正在等待执行机在跑任务结束"
 			rec.UpdatedAt = now
 		}
@@ -903,18 +923,29 @@ func (a *App) processAgentUpgradeSyncLocked(s *State, role, agentID string, in A
 	resp := AgentUpgradeSyncResponse{State: rec.State}
 
 	// Atomic claimInstall: grants installation authority iff the upgrade was NOT
-	// cancelled (or timed out) before the agent became ready to invoke updater.
+	// cancelled/timed out AND (for executors) no in-flight task is still claimed
+	// on the control plane (preventing a race when /next is in flight).
 	if in.ClaimInstall && in.RequestID == rec.RequestID {
 		switch rec.State {
 		case "queued", "draining":
-			rec.State = "installing"
-			rec.Phase = "installing"
-			rec.ActiveTasks = 0
-			rec.InstallingAt = now
-			rec.UpdatedAt = now
-			rec.Message = "已获准安装，节点正在触发本机更新器"
-			resp.InstallApproved = true
-			resp.State = rec.State
+			if role == "executor" && serverClaimed > 0 {
+				rec.State = "draining"
+				rec.Phase = "draining"
+				rec.ActiveTasks = serverClaimed
+				rec.UpdatedAt = now
+				rec.Message = "面板尚有已领取未结束的任务，继续等待排空"
+				resp.InstallApproved = false
+				resp.State = rec.State
+			} else {
+				rec.State = "installing"
+				rec.Phase = "installing"
+				rec.ActiveTasks = 0
+				rec.InstallingAt = now
+				rec.UpdatedAt = now
+				rec.Message = "已获准安装，节点正在触发本机更新器"
+				resp.InstallApproved = true
+				resp.State = rec.State
+			}
 		case "installing", "downloading":
 			resp.InstallApproved = true
 			resp.State = rec.State
@@ -927,7 +958,9 @@ func (a *App) processAgentUpgradeSyncLocked(s *State, role, agentID string, in A
 	if err := SaveDoc(s, agentUpgradeCollection, key, rec); err != nil {
 		return AgentUpgradeSyncResponse{}, err
 	}
-	if !agentUpgradeBlockingState(rec.State) && rec.BatchID != "" {
+	// Advance batch on terminal state OR immediately pause batch if sync
+	// transitioned the current agent into timeout_unknown.
+	if (!agentUpgradeBlockingState(rec.State) || rec.State == "timeout_unknown") && rec.BatchID != "" {
 		_ = a.advanceAgentUpgradeBatchForAppLocked(s, rec, now)
 	}
 
@@ -939,6 +972,30 @@ func (a *App) processAgentUpgradeSyncLocked(s *State, role, agentID string, in A
 		}
 	}
 	return resp, nil
+}
+
+func upgradeSyncNeedsWriteLocked(s *State, rec AgentUpgradeRecord, in AgentUpgradeSyncRequest) bool {
+	if !agentUpgradeBlockingState(rec.State) {
+		return false
+	}
+	if rec.State != "timeout_unknown" {
+		return true
+	}
+	// Already persisted as timeout_unknown: only mutate if the agent reports a
+	// terminal local status / explicit failure, or a linked batch still needs pausing.
+	if in.LocalStatus != nil && in.LocalStatus.RequestID == rec.RequestID &&
+		(in.LocalStatus.State == agentupdater.StateFailed || in.LocalStatus.State == agentupdater.StateInstalled) {
+		return true
+	}
+	if in.RequestID == rec.RequestID && (in.DrainTimeout || strings.TrimSpace(in.TriggerError) != "") {
+		return true
+	}
+	if rec.BatchID != "" {
+		if b, ok := LoadDoc[AgentUpgradeBatch](s, agentUpgradeBatchCollection, rec.BatchID); ok && b.Status == "running" {
+			return true
+		}
+	}
+	return false
 }
 
 func (a *App) executorUpgradeSync(t *TaskService, w http.ResponseWriter, r *http.Request) {
@@ -953,29 +1010,91 @@ func (a *App) executorUpgradeSync(t *TaskService, w http.ResponseWriter, r *http
 		return
 	}
 	now := time.Now().UnixMilli()
-	var out AgentUpgradeSyncResponse
+	runningVer := strings.TrimSpace(in.RunningVersion)
+	validVer := len(runningVer) <= 64 && runningVer != "" && !strings.ContainsAny(runningVer, "\x00\r\n\t ")
+
+	// Read-only fast path: idle polls with no active upgrade and no version
+	// change avoid acquiring the global store write lock or rewriting LastSeenAt.
+	var (
+		needWrite   bool
+		fastAuthErr bool
+		fastOut     AgentUpgradeSyncResponse
+	)
+	if err := a.Store.View(func(s *State) error {
+		current, ok := LoadDoc[ExecutorRecord](s, "executors", ex.ID)
+		if !ok || (current.Status != "active" && current.Status != "draining") {
+			fastAuthErr = true
+			return nil
+		}
+		if validVer && current.Version != runningVer {
+			needWrite = true
+		}
+		rec, hasRec := LoadDoc[AgentUpgradeRecord](s, agentUpgradeCollection, agentUpgradeKey("executor", ex.ID))
+		if !hasRec {
+			return nil
+		}
+		fastOut.State = rec.State
+		if upgradeSyncNeedsWriteLocked(s, rec, in) {
+			needWrite = true
+		}
+		return nil
+	}); err != nil {
+		Fail(w, 503, "控制面升级同步暂未提交，请稍后重试")
+		return
+	}
+	if fastAuthErr {
+		Fail(w, 401, "执行机令牌已撤销")
+		return
+	}
+	if !needWrite {
+		w.Header().Set(agentUpgradeHeader, "1")
+		if agentUpgradeBlockingState(fastOut.State) {
+			w.Header().Set(agentUpgradePendingHeader, "1")
+		}
+		WriteJSON(w, 200, fastOut)
+		return
+	}
+
+	var (
+		out         AgentUpgradeSyncResponse
+		authFailure bool
+	)
 	err = a.Store.Update(func(s *State) error {
 		current, ok := LoadDoc[ExecutorRecord](s, "executors", ex.ID)
 		if !ok || (current.Status != "active" && current.Status != "draining") {
-			return errors.New("令牌已撤销")
+			authFailure = true
+			return errors.New("执行机令牌已撤销")
 		}
-		if v := strings.TrimSpace(in.RunningVersion); len(v) <= 64 && v != "" && !strings.ContainsAny(v, "\x00\r\n\t ") {
-			current.Version = v
+		if validVer && current.Version != runningVer {
+			current.Version = runningVer
+			if err := SaveDoc(s, "executors", ex.ID, current); err != nil {
+				return err
+			}
 		}
-		current.LastSeenAt = now
-		current.Capabilities = executorCapabilitiesFromRequest(r)
-		if err := SaveDoc(s, "executors", ex.ID, current); err != nil {
-			return err
+		t.mu.Lock()
+		serverClaimed := 0
+		for _, env := range t.envelopes {
+			if env.AgentID == ex.ID {
+				serverClaimed++
+			}
 		}
+		t.mu.Unlock()
 		var e error
-		out, e = a.processAgentUpgradeSyncLocked(s, "executor", ex.ID, in, now)
+		out, e = a.processAgentUpgradeSyncLocked(s, "executor", ex.ID, in, serverClaimed, now)
 		return e
 	})
 	if err != nil {
-		Fail(w, 409, err.Error())
+		if authFailure {
+			Fail(w, 401, err.Error())
+		} else {
+			Fail(w, 503, "控制面升级同步暂未提交，请稍后重试")
+		}
 		return
 	}
 	w.Header().Set(agentUpgradeHeader, "1")
+	if agentUpgradeBlockingState(out.State) {
+		w.Header().Set(agentUpgradePendingHeader, "1")
+	}
 	WriteJSON(w, 200, out)
 }
 
@@ -996,10 +1115,55 @@ func (a *App) relayUpgradeSync(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	now := time.Now().UnixMilli()
-	var out AgentUpgradeSyncResponse
+
+	// Read-only fast path: skip Store.Update entirely when this relay has no
+	// active/blocking upgrade record.
+	var (
+		needWrite   bool
+		fastAuthErr bool
+		fastOut     AgentUpgradeSyncResponse
+	)
+	if err := a.Store.View(func(s *State) error {
+		agent, err := a.relayAgentIdentity(s, r)
+		if err != nil || agent.ID != in.AgentID {
+			fastAuthErr = true
+			return nil
+		}
+		rec, hasRec := LoadDoc[AgentUpgradeRecord](s, agentUpgradeCollection, agentUpgradeKey("relay", agent.ID))
+		if !hasRec {
+			return nil
+		}
+		fastOut.State = rec.State
+		if upgradeSyncNeedsWriteLocked(s, rec, in) {
+			needWrite = true
+		}
+		return nil
+	}); err != nil {
+		commerceError(w, 503, errors.New("控制面升级同步暂未提交，请稍后重试"))
+		return
+	}
+	if fastAuthErr {
+		a.agentAuthFailed(r)
+		Fail(w, 401, "relay authentication failed")
+		return
+	}
+	if !needWrite {
+		w.Header().Set(agentUpgradeHeader, "1")
+		if agentUpgradeBlockingState(fastOut.State) {
+			w.Header().Set(agentUpgradePendingHeader, "1")
+		}
+		WriteJSON(w, 200, fastOut)
+		return
+	}
+
+	var (
+		out         AgentUpgradeSyncResponse
+		authFailure bool
+	)
 	err := a.Store.Update(func(s *State) error {
 		agent, err := a.relayAgentIdentity(s, r)
 		if err != nil || agent.ID != in.AgentID {
+			authFailure = true
 			return errors.New("relay authentication failed")
 		}
 		if relayAgentRecoveryRequired(s, agent) || agent.AccountingDegraded {
@@ -1008,7 +1172,7 @@ func (a *App) relayUpgradeSync(w http.ResponseWriter, r *http.Request) {
 			in.ClaimInstall = false
 		}
 		var e error
-		out, e = a.processAgentUpgradeSyncLocked(s, "relay", agent.ID, in, now)
+		out, e = a.processAgentUpgradeSyncLocked(s, "relay", agent.ID, in, 0, now)
 		if e != nil {
 			return e
 		}
@@ -1019,9 +1183,17 @@ func (a *App) relayUpgradeSync(w http.ResponseWriter, r *http.Request) {
 		return nil
 	})
 	if err != nil {
-		Fail(w, 401, err.Error())
+		if authFailure {
+			a.agentAuthFailed(r)
+			Fail(w, 401, "relay authentication failed")
+		} else {
+			commerceError(w, 503, errors.New("控制面升级同步暂未提交，请稍后重试"))
+		}
 		return
 	}
 	w.Header().Set(agentUpgradeHeader, "1")
+	if agentUpgradeBlockingState(out.State) {
+		w.Header().Set(agentUpgradePendingHeader, "1")
+	}
 	WriteJSON(w, 200, out)
 }

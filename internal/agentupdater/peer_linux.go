@@ -18,6 +18,18 @@ import (
 
 const managedAgentBinary = "/usr/local/bin/msboost-agent"
 
+// configureInstallerCmd sends SIGTERM first on timeout so install-agent.sh can
+// run its EXIT rollback trap cleanly before Go escalates to SIGKILL after 30s.
+func configureInstallerCmd(cmd *exec.Cmd) {
+	cmd.Cancel = func() error {
+		if cmd.Process == nil {
+			return nil
+		}
+		return cmd.Process.Signal(unix.SIGTERM)
+	}
+	cmd.WaitDelay = 30 * time.Second
+}
+
 func defaultVerifyPeer(ctx context.Context, conn net.Conn) (PeerIdentity, error) {
 	uconn, ok := conn.(*net.UnixConn)
 	if !ok {

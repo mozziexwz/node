@@ -160,6 +160,7 @@ func defaultRunInstaller(ctx context.Context, role, installerPath, agentPath, ag
 		"--agent", agentPath,
 		"--agent-sha256", agentSHA256,
 	)
+	configureInstallerCmd(cmd)
 	cmd.Env = []string{
 		"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
 		"LC_ALL=C",
@@ -325,7 +326,7 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 	s.mu.Unlock()
 
 	now := time.Now().UnixMilli()
-	_ = WriteStatus(statusPath, Status{
+	if err := WriteStatus(statusPath, Status{
 		RequestID:     req.RequestID,
 		Role:          peer.Role,
 		FromVersion:   fromVer,
@@ -334,7 +335,17 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 		Phase:         "downloading",
 		StartedAt:     now,
 		UpdatedAt:     now,
-	})
+	}); err != nil {
+		s.mu.Lock()
+		s.busy = false
+		delete(s.active, peer.Role)
+		s.lastAct = time.Now()
+		s.mu.Unlock()
+		s.wg.Done()
+		log.Printf("agent-updater: failed to persist initial status for %s (%s): %v", peer.Role, req.RequestID, err)
+		writeTriggerResponse(conn, TriggerResponse{Accepted: false, RequestID: req.RequestID, ErrorCode: "status_write_failed", Message: "写入本机升级状态失败，已拒绝启动升级"})
+		return
+	}
 	writeTriggerResponse(conn, TriggerResponse{Accepted: true, RequestID: req.RequestID})
 
 	go func() {
@@ -400,7 +411,7 @@ func (s *Server) validateVersionTransition(ctx context.Context, peer PeerIdentit
 
 func (s *Server) executeUpgrade(ctx context.Context, role, fromVer string, req TriggerRequest, startedAt int64, statusPath string) {
 	failStatus := func(code, msg string, rolledBack bool) {
-		_ = WriteStatus(statusPath, Status{
+		if err := WriteStatus(statusPath, Status{
 			RequestID:     req.RequestID,
 			Role:          role,
 			FromVersion:   fromVer,
@@ -412,7 +423,9 @@ func (s *Server) executeUpgrade(ctx context.Context, role, fromVer string, req T
 			Message:       msg,
 			StartedAt:     startedAt,
 			UpdatedAt:     time.Now().UnixMilli(),
-		})
+		}); err != nil {
+			log.Printf("agent-updater: CRITICAL failed to persist failed status for %s (%s): %v", role, req.RequestID, err)
+		}
 	}
 
 	if len(s.cfg.PublicKeys) == 0 {
@@ -481,7 +494,7 @@ func (s *Server) executeUpgrade(ctx context.Context, role, fromVer string, req T
 		return
 	}
 
-	_ = WriteStatus(statusPath, Status{
+	if err := WriteStatus(statusPath, Status{
 		RequestID:     req.RequestID,
 		Role:          role,
 		FromVersion:   fromVer,
@@ -490,7 +503,11 @@ func (s *Server) executeUpgrade(ctx context.Context, role, fromVer string, req T
 		Phase:         "installing",
 		StartedAt:     startedAt,
 		UpdatedAt:     time.Now().UnixMilli(),
-	})
+	}); err != nil {
+		log.Printf("agent-updater: failed to persist installing status for %s (%s), aborting before installer run: %v", role, req.RequestID, err)
+		failStatus("status_write_failed", "无法写入安装阶段状态，已中止安装，原服务未受影响", false)
+		return
+	}
 
 	rolledBack, err := s.cfg.RunInstaller(ctx, role, installerPath, agentPath, agentExpected)
 	if err != nil {
@@ -499,7 +516,7 @@ func (s *Server) executeUpgrade(ctx context.Context, role, fromVer string, req T
 		return
 	}
 
-	_ = WriteStatus(statusPath, Status{
+	if err := WriteStatus(statusPath, Status{
 		RequestID:     req.RequestID,
 		Role:          role,
 		FromVersion:   fromVer,
@@ -508,7 +525,12 @@ func (s *Server) executeUpgrade(ctx context.Context, role, fromVer string, req T
 		Phase:         "installed",
 		StartedAt:     startedAt,
 		UpdatedAt:     time.Now().UnixMilli(),
-	})
+	}); err != nil {
+		// Installation already completed, but terminal state could not be
+		// persisted (e.g. disk full or read-only). Leave control plane without
+		// StateInstalled so it requires verification instead of guessing success.
+		log.Printf("agent-updater: CRITICAL failed to persist installed status for %s (%s); result stays unknown until verified: %v", role, req.RequestID, err)
+	}
 }
 
 func (s *Server) downloadBytes(ctx context.Context, rawURL string, maxBytes int64) ([]byte, error) {
