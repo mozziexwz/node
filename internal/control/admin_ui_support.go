@@ -412,7 +412,12 @@ func (a *App) adminSearch(w http.ResponseWriter, r *http.Request) {
 		for _, u := range s.Users {
 			users = append(users, u)
 		}
-		sort.Slice(users, func(i, j int) bool { return users[i].CreatedAt > users[j].CreatedAt })
+		sort.Slice(users, func(i, j int) bool {
+			if users[i].CreatedAt != users[j].CreatedAt {
+				return users[i].CreatedAt > users[j].CreatedAt
+			}
+			return users[i].ID < users[j].ID
+		})
 		for _, u := range users {
 			if len(groups["users"]) >= adminSearchPerGroup {
 				break
@@ -435,7 +440,12 @@ func (a *App) adminSearch(w http.ResponseWriter, r *http.Request) {
 
 		// 2. Orders (never returns PaymentURL or secrets)
 		orders := ListDocs[Order](s, "orders")
-		sort.Slice(orders, func(i, j int) bool { return orders[i].CreatedAt > orders[j].CreatedAt })
+		sort.Slice(orders, func(i, j int) bool {
+			if orders[i].CreatedAt != orders[j].CreatedAt {
+				return orders[i].CreatedAt > orders[j].CreatedAt
+			}
+			return orders[i].ID < orders[j].ID
+		})
 		for _, o := range orders {
 			if len(groups["orders"]) >= adminSearchPerGroup {
 				break
@@ -458,7 +468,12 @@ func (a *App) adminSearch(w http.ResponseWriter, r *http.Request) {
 
 		// 3. User rules (never returns SealedConfig or executor IPs)
 		rules := ListDocs[UserRule](s, "user_rules")
-		sort.Slice(rules, func(i, j int) bool { return rules[i].CreatedAt > rules[j].CreatedAt })
+		sort.Slice(rules, func(i, j int) bool {
+			if rules[i].CreatedAt != rules[j].CreatedAt {
+				return rules[i].CreatedAt > rules[j].CreatedAt
+			}
+			return rules[i].ID < rules[j].ID
+		})
 		for _, rule := range rules {
 			if len(groups["rules"]) >= adminSearchPerGroup {
 				break
@@ -485,9 +500,7 @@ func (a *App) adminSearch(w http.ResponseWriter, r *http.Request) {
 		}
 
 		// 4. Relay agents (never indexes executors; never returns tokens)
-		agents := ListDocs[RelayAgent](s, "relay_agents")
-		sort.Slice(agents, func(i, j int) bool { return agents[i].Name < agents[j].Name })
-		for _, ag := range agents {
+		for _, ag := range orderedRelayAgents(s) {
 			if ag.Archived || len(groups["agents"]) >= adminSearchPerGroup {
 				continue
 			}
@@ -535,7 +548,12 @@ func (a *App) adminSearch(w http.ResponseWriter, r *http.Request) {
 
 		// 6. Tickets
 		tickets := ListDocs[Ticket](s, "tickets")
-		sort.Slice(tickets, func(i, j int) bool { return tickets[i].UpdatedAt > tickets[j].UpdatedAt })
+		sort.Slice(tickets, func(i, j int) bool {
+			if tickets[i].UpdatedAt != tickets[j].UpdatedAt {
+				return tickets[i].UpdatedAt > tickets[j].UpdatedAt
+			}
+			return tickets[i].ID < tickets[j].ID
+		})
 		for _, t := range tickets {
 			if len(groups["tickets"]) >= adminSearchPerGroup {
 				break

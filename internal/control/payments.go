@@ -283,6 +283,12 @@ func (a *App) paymentChannels(w http.ResponseWriter, r *http.Request) {
 		commerceError(w, 500, err)
 		return
 	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Name != out[j].Name {
+			return out[i].Name < out[j].Name
+		}
+		return out[i].ID < out[j].ID
+	})
 	WriteJSON(w, 200, map[string]any{"channels": out})
 }
 

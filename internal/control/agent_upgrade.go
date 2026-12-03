@@ -260,7 +260,12 @@ func (a *App) agentUpgradeListMetaLocked(s *State, role string) map[string]any {
 	settings := loadAgentUpgradeSettings(s)
 	target, eligible := a.agentUpgradeTargetVersion()
 	batches := ListDocs[AgentUpgradeBatch](s, agentUpgradeBatchCollection)
-	sort.Slice(batches, func(i, j int) bool { return batches[i].CreatedAt > batches[j].CreatedAt })
+	sort.Slice(batches, func(i, j int) bool {
+		if batches[i].CreatedAt != batches[j].CreatedAt {
+			return batches[i].CreatedAt > batches[j].CreatedAt
+		}
+		return batches[i].ID < batches[j].ID
+	})
 	var activeBatch *AgentUpgradeBatch
 	for i := range batches {
 		if batches[i].Role == role && (batches[i].Status == "running" || batches[i].Status == "paused") {
@@ -294,8 +299,18 @@ func (a *App) adminListAgentUpgrades(w http.ResponseWriter, r *http.Request) {
 		batches = ListDocs[AgentUpgradeBatch](s, agentUpgradeBatchCollection)
 		return nil
 	})
-	sort.Slice(upgrades, func(i, j int) bool { return upgrades[i].UpdatedAt > upgrades[j].UpdatedAt })
-	sort.Slice(batches, func(i, j int) bool { return batches[i].CreatedAt > batches[j].CreatedAt })
+	sort.Slice(upgrades, func(i, j int) bool {
+		if upgrades[i].UpdatedAt != upgrades[j].UpdatedAt {
+			return upgrades[i].UpdatedAt > upgrades[j].UpdatedAt
+		}
+		return upgrades[i].RequestID < upgrades[j].RequestID
+	})
+	sort.Slice(batches, func(i, j int) bool {
+		if batches[i].CreatedAt != batches[j].CreatedAt {
+			return batches[i].CreatedAt > batches[j].CreatedAt
+		}
+		return batches[i].ID < batches[j].ID
+	})
 	target, eligible := a.agentUpgradeTargetVersion()
 	WriteJSON(w, 200, map[string]any{
 		"settings":      settings,

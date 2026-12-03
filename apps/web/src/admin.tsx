@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Plus } from "lucide-react";
+import { GripVertical, Plus } from "lucide-react";
 import { api, post, array, download, copyText, RecordData } from "./api";
 import { clearPageFilter, peekPageFilter, setPageFilter } from "./navigation";
 import {
@@ -67,6 +67,7 @@ type Input = {
 };
 type Resource = {
   title: string;
+  sub?: string;
   url: string;
   key: string;
   fields: Input[];
@@ -217,6 +218,7 @@ const schemas: Record<string, Resource> = {
   },
   executors: {
     title: "控制执行机",
+    sub: "固定排序，拖动行可调整顺序。",
     url: "/api/admin/executors",
     key: "executors",
     method: "PATCH",
@@ -261,6 +263,7 @@ const schemas: Record<string, Resource> = {
   },
   agents: {
     title: "节点",
+    sub: "固定排序，拖动行可调整顺序。",
     url: "/api/admin/relay-agents",
     key: "agents",
     fields: [
@@ -424,7 +427,9 @@ export function ResourcePage({
     [confirmCancelBatchId, setConfirmCancelBatchId] = useState(""),
     [selectedUpgradeIds, setSelectedUpgradeIds] = useState<string[]>([]),
     [batchUpgradeOpen, setBatchUpgradeOpen] = useState(false),
-    [upgradeActionBusy, setUpgradeActionBusy] = useState(false);
+    [upgradeActionBusy, setUpgradeActionBusy] = useState(false),
+    [orderedIds, setOrderedIds] = useState<string[] | null>(null),
+    [reordering, setReordering] = useState(false);
   const agentBootstrapCommand = `curl -fsSL --proto '=https' --tlsv1.2 https://raw.githubusercontent.com/mozziexwz/node/v2.20.0/agent.sh -o /tmp/msboost-agent-install.sh && bash /tmp/msboost-agent-install.sh --capability ${kind === "executors" ? "executor" : "relay"} --server '${location.origin}'${kind === "executors" ? "" : " --offline-policy keep_last"}`;
   const relayFreshResetCommand = `${agentBootstrapCommand} --fresh-reset --acknowledge-relay-restart`;
   const cleanupRole = kind === "executors" ? "executor" : "relay";
@@ -475,15 +480,47 @@ export function ResourcePage({
     setEditing(row);
   }
   const rawRows = array(data, s.key);
+  useEffect(() => {
+    setOrderedIds(null);
+  }, [data, kind, showArchived]);
+  const orderedRawRows = orderedIds
+    ? [
+        ...orderedIds
+          .map((id) => rawRows.find((r) => String(r.id) === id))
+          .filter((r): r is RecordData => Boolean(r)),
+        ...rawRows.filter((r) => !orderedIds.includes(String(r.id))),
+      ]
+    : rawRows;
   const rows =
     kind === "agents" && agentQuery.trim()
-      ? rawRows.filter((row) =>
+      ? orderedRawRows.filter((row) =>
           `${row.name} ${row.id} ${row.address}`
             .toLowerCase()
             .includes(agentQuery.trim().toLowerCase()),
         )
-      : rawRows;
+      : orderedRawRows;
   const isAgentKind = kind === "executors" || kind === "agents";
+  const canReorder =
+    isAgentKind && !(kind === "agents" && agentQuery.trim() !== "");
+  async function handleReorder(fromIndex: number, toIndex: number) {
+    if (!canReorder || reordering || fromIndex === toIndex) return;
+    const next = rows.slice();
+    const [moved] = next.splice(fromIndex, 1);
+    next.splice(toIndex, 0, moved);
+    const ids = next.map((r) => String(r.id));
+    setOrderedIds(ids);
+    setReordering(true);
+    setMessage("");
+    try {
+      await post(`${s.url}/order`, { ids }, "PUT");
+      reload();
+    } catch (e) {
+      setOrderedIds(null);
+      setMessage((e as Error).message);
+    } finally {
+      setReordering(false);
+    }
+  }
   const upgradeMeta = isAgentKind
     ? (data?.agentUpgrade as AgentUpgradeMeta | undefined)
     : undefined;
@@ -516,7 +553,7 @@ export function ResourcePage({
       upgradeMeta?.activeBatch?.status === "running");
   useVisibleInterval(
     reload,
-    isAgentKind ? (hasActiveUpgrade ? 4000 : 10000) : null,
+    isAgentKind && !reordering ? (hasActiveUpgrade ? 4000 : 10000) : null,
   );
   async function confirmCancelUpgrade() {
     if (!confirmCancelRow || upgradeActionBusy) return;
@@ -586,10 +623,13 @@ export function ResourcePage({
   );
   return (
     <>
-      <Header title={s.title}>
+      <Header title={s.title} sub={s.sub}>
+        {isAgentKind && (
+          <Button onClick={() => setCleanupHelp(true)}>本机清理说明</Button>
+        )}
         {showBatchSelect && (
           <Button
-            primary
+            className="soft"
             disabled={
               selectedUpgradeIds.length === 0 ||
               upgradeMeta?.activeBatch?.status === "running"
@@ -601,9 +641,6 @@ export function ResourcePage({
               ? `（${selectedUpgradeIds.length}）`
               : ""}
           </Button>
-        )}
-        {isAgentKind && (
-          <Button onClick={() => setCleanupHelp(true)}>本机清理说明</Button>
         )}
         <Button primary onClick={() => open()}>
           <Plus size={16} />
@@ -669,6 +706,13 @@ export function ResourcePage({
         <Table
           loading={loading}
           error={error}
+          rowKeys={rows.map((row) => String(row.id))}
+          onReorder={
+            isAgentKind
+              ? (from, to) => void handleReorder(from, to)
+              : undefined
+          }
+          dragDisabled={!canReorder || reordering}
           headers={[
             ...(showBatchSelect
               ? [
@@ -729,7 +773,16 @@ export function ResourcePage({
                   ]
                 : []),
               ...s.columns.map(([key]) =>
-                kind === "agents" && key === "lifecycle" ? (
+                isAgentKind && key === "name" ? (
+                  <span className="drag-name">
+                    <GripVertical
+                      size={14}
+                      aria-hidden="true"
+                      className={`drag-handle${!canReorder || reordering || rows.length < 2 ? " disabled" : ""}`}
+                    />
+                    <span>{show(row[key], key, row)}</span>
+                  </span>
+                ) : kind === "agents" && key === "lifecycle" ? (
                   <div>
                     <div>{show(row[key], key, row)}</div>
                     {row.accountingDegraded && (

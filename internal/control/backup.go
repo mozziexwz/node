@@ -213,6 +213,12 @@ func (b *BackupService) targets(w http.ResponseWriter, r *http.Request) {
 	for i := range out {
 		out[i] = publicBackupTarget(out[i])
 	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Name != out[j].Name {
+			return out[i].Name < out[j].Name
+		}
+		return out[i].ID < out[j].ID
+	})
 	WriteJSON(w, 200, map[string]any{"targets": out})
 }
 func (b *BackupService) saveTarget(w http.ResponseWriter, r *http.Request) {
@@ -721,7 +727,12 @@ func (b *BackupService) list(w http.ResponseWriter, r *http.Request) {
 	}
 	out := []BackupRecord{}
 	_ = b.app.Store.View(func(s *State) error { out = ListDocs[BackupRecord](s, "backups"); return nil })
-	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt > out[j].CreatedAt })
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].CreatedAt != out[j].CreatedAt {
+			return out[i].CreatedAt > out[j].CreatedAt
+		}
+		return out[i].ID < out[j].ID
+	})
 	WriteJSON(w, 200, map[string]any{"backups": out, "localDirectory": filepath.Join(b.app.Config.DataDir, "backups"), "deleteScope": "仅本机副本；远程文件不删除，历史记录保留"})
 }
 func (b *BackupService) create(w http.ResponseWriter, r *http.Request) {
