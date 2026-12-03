@@ -282,12 +282,26 @@ test(
         );
       });
 
-      await t.test("Nodes drag-and-drop reorder persists via PUT /api/admin/relay-agents/order", async () => {
+      await t.test("Nodes drag-and-drop via handle persists, row text stays selectable, and external text drop is ignored", async () => {
         const rows = page.locator("tbody tr");
         await expect(rows.nth(0)).toContainText("广港ix");
         await expect(rows.nth(2)).toContainText("jpggv");
 
-        await rows.nth(2).dragTo(rows.nth(0));
+        // Rows themselves are not draggable so users can select and copy IPs/names.
+        assert.equal(await rows.nth(0).getAttribute("draggable"), null);
+
+        // External text/plain drop (e.g. dragging selected "2" onto row 0) must not reorder.
+        const callsBeforeDrop = reorderCalls.length;
+        await rows.nth(0).evaluate((tr) => {
+          const dt = new DataTransfer();
+          dt.setData("text/plain", "2");
+          tr.dispatchEvent(new DragEvent("dragover", { bubbles: true, cancelable: true, dataTransfer: dt }));
+          tr.dispatchEvent(new DragEvent("drop", { bubbles: true, cancelable: true, dataTransfer: dt }));
+        });
+        await expect(rows.nth(0)).toContainText("广港ix");
+        assert.equal(reorderCalls.length, callsBeforeDrop);
+
+        await rows.nth(2).locator("[data-drag-handle]").dragTo(rows.nth(0));
         await expect(rows.nth(0)).toContainText("jpggv");
         await expect(rows.nth(1)).toContainText("广港ix");
         await expect(rows.nth(2)).toContainText("dmithus780");
@@ -297,12 +311,12 @@ test(
         );
         assert.deepEqual(agentCall?.ids, ["ag-3", "ag-1", "ag-2"]);
 
-        // Searching disables dragging while filtered.
+        // Searching disables the drag handle while filtered.
         const searchInput = page.getByRole("searchbox", { name: "搜索节点" });
         await searchInput.fill("jpggv");
         await expect(page.locator("tbody tr")).toHaveCount(1);
         assert.equal(
-          await page.locator("tbody tr").first().getAttribute("draggable"),
+          await page.locator("tbody tr").first().locator("[data-drag-handle]").getAttribute("draggable"),
           "false",
         );
         await searchInput.fill("");
@@ -326,7 +340,7 @@ test(
 
         const rows = page.locator("tbody tr");
         await expect(rows.nth(0)).toContainText("执行机 A");
-        await rows.nth(1).dragTo(rows.nth(0));
+        await rows.nth(1).locator("[data-drag-handle]").dragTo(rows.nth(0));
         await expect(rows.nth(0)).toContainText("执行机 B");
         await expect(rows.nth(1)).toContainText("执行机 A");
 
@@ -344,7 +358,7 @@ test(
         await expect(rows.nth(0)).toContainText("广港专线");
         await expect(rows.nth(2)).toContainText("美西优化");
 
-        await rows.nth(2).dragTo(rows.nth(0));
+        await rows.nth(2).locator("[data-drag-handle]").dragTo(rows.nth(0));
         await expect(rows.nth(0)).toContainText("美西优化");
         await expect(rows.nth(1)).toContainText("广港专线");
         await expect(rows.nth(2)).toContainText("沪日专线");

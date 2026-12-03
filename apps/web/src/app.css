@@ -38,11 +38,11 @@
 .page-heading-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap;justify-content:flex-end;flex-shrink:0}
 .filterbar .check{margin:0;align-items:center}
 .filterbar .check input{min-width:0;width:auto;padding:0;margin-top:0;border:0;background:transparent}
-.drag-name{display:inline-flex;align-items:center;gap:6px}
-.drag-handle{color:var(--sub);cursor:grab;flex-shrink:0}
+.drag-name{display:inline-flex;align-items:center;gap:4px}
+.drag-handle{display:inline-flex;align-items:center;justify-content:center;padding:4px 2px;margin-left:-4px;border-radius:5px;color:var(--sub);cursor:grab;flex-shrink:0;user-select:none}
+.drag-handle:hover:not(.disabled){color:var(--orange-dark);background:var(--pale)}
+.drag-handle:active:not(.disabled){cursor:grabbing}
 .drag-handle.disabled{opacity:.35;cursor:not-allowed}
-tr.row-draggable{cursor:grab}
-tr.row-draggable:active{cursor:grabbing}
 tr.row-dragging{opacity:.45}
 tr.row-drag-over td{box-shadow:inset 0 2px 0 var(--orange);background:var(--pale)}
 @media(max-width:760px){.page-heading-actions{justify-content:flex-start}.cmdk-trigger span{display:none}.mobile-quickbar{display:flex;gap:6px;overflow-x:auto;padding:8px 14px;border-bottom:1px solid var(--line);background:var(--soft)}.mobile-quickbar .btn{flex-shrink:0}.step-strip{grid-template-columns:1fr}.card>.table-wrap table,.users-table{min-width:0!important}.card>.table-wrap thead,.users-table thead{display:none}.card>.table-wrap table,.card>.table-wrap tbody,.card>.table-wrap tr,.card>.table-wrap td,.users-table,.users-table tbody,.users-table tr,.users-table td{display:block;width:100%}.card>.table-wrap tr,.users-table tr{padding:12px 14px;border-bottom:1px solid var(--line)}.card>.table-wrap td,.users-table td{padding:5px 0;border:0;display:flex;justify-content:space-between;align-items:flex-start;gap:10px;flex-wrap:wrap}.card>.table-wrap td[data-label]::before,.users-table td[data-label]::before{content:attr(data-label);content:attr(data-label)/"";font-size:12px;color:var(--sub);font-weight:600;flex-shrink:0}}
