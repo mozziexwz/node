@@ -1,5 +1,53 @@
 # 发布说明
 
+## v2.20.0 · 执行机原地升级、Ed25519 发布签名与面板一键升级 Agent
+
+本版新增执行机保留配置原地升级与健康验收，上线首版 Ed25519 发布签名与本机受限更新器（`msboost-agent-updater`）驱动的面板一键升级/批量顺序升级能力，并一并修复 v2.19.0 复查中发现的 3 处后台与交互小问题。业务 Agent 服务（`msboost-executor` / `msboost-relay`）继续保持 `DynamicUser=true` 与 `ProtectSystem=strict` 沙箱，不向业务进程授予 root 权限。
+
+### 执行机原地升级与健康验收
+
+- **保留配置原地升级**：执行机支持在目标 VPS 上运行 `agent.sh --capability executor --upgrade-in-place` 原地升级，保留原身份与环境配置，不再需要重新生成安装令牌重装；同时提供只读连接与健康诊断命令 `--capability executor --diagnose`。
+- **重启后真实心跳验收**：执行机在运行目录写入 `executor-health.json`，`install-agent.sh` 重启后最多 30 秒内通过 `--capability executor-health` 核验当前 `InvocationID` 真实连上控制面，验收失败自动回滚。
+- **双角色原子替换**：共享二进制 `/usr/local/bin/msboost-agent` 改为同目录临时文件原子替换，避免同机双角色主机升级时触发 `ETXTBSY`。
+
+### 首版 Ed25519 发布签名与本机受限更新器
+
+- **Ed25519 发布签名（首版强制）**：CI 发布资产新增 `SHA256SUMS.sig`（由独立工具 `cmd/release-sign` 对绑定版本号与 `SHA256SUMS` 的载荷签名）；本机更新器仅信任编译期固化的官方发布源与可轮换公钥列表，不接受环境变量或配置文件覆盖，验签失败保持原服务运行。
+- **本机受限更新器（`msboost-agent-updater.{socket,service}`）**：通过本机 Unix 套接字按需拉起，配置 `TriggerLimitIntervalSec=60s` / `TriggerLimitBurst=20`；在读取请求前即完成 `SO_PEERCRED`、`MainPID`、`ActiveState=active` 与 `/proc/<pid>/exe` 身份核验。
+- **固定兼容入口与单方持锁**：更新器统一调用目标版本安装脚本的固定入口 `install-agent.sh --updater-upgrade --capability <role> --agent <path> --agent-sha256 <sha>`，安装锁统一由 `install-agent.sh` 独占持有；版本检查按调用角色运行版本与磁盘版本联合判定，严格禁止降级并支持同机双角色依次升级；安装变更前先执行 `agent-updater --self-test`，卸载仅在移除本机最后一个受管角色时清理更新器。
+
+### 面板一键升级编排、门禁与管理端 UI
+
+- **默认关闭、灰度可控**：「系统设置 → 节点维护 → Agent 一键升级」新增单台升级与批量顺序升级开关，默认均为关闭；仅正式稳定版面板（`>= v2.20.0`）允许下发同版本目标。
+- **执行机优雅排空与原子取消互斥**：执行机升级进入最长 60 分钟优雅排空，阻塞态（含 `timeout_unknown`）期间 `/api/executor/next` 一律返回 204 不派新单；在跑任务与内存待补报结果清零后经 `claimInstall` 与管理员「取消升级」在同一写事务内原子互斥；超时进入 `timeout_unknown` 时持续阻断重复升级、派单与整站停站备份，直到节点回报新版本或管理员在界面核实解除。
+- **中转节点影响面提示与安全保护**：控制面仅经响应头 `X-MSBOOST-Agent-Upgrade: 1` 协商、不修改 `V2SyncResponse` JSON（兼容 `strictV2JSON` 与旧节点）；发起单台或批量中转节点升级须确认维护窗口（约 2–5 秒短暂断流），`recovery_required` 或 `accounting_degraded` 节点禁止一键升级；批量顺序升级一次仅升一台，遇错立即暂停剩余队列并支持「继续剩余 / 取消剩余」。
+- **审计日志**：补齐 `agent_upgrade.*` 系列动作的中文操作标题。
+
+### v2.19.0 遗留小问题修复
+
+- **后台旧版入口计费统计性能**：`admin_overview` 与线路列表改为单次遍历汇总全部用户规则，避免在全局存储锁内按多跳线路重复解析规则。
+- **`Ctrl+K` 同页跳转**：目标页即当前页时强制刷新视图并即时消费页面筛选，不再残留筛选条件到下次访问。
+- **会员「中转线路」页轮询**：移除每 5 秒对 `/api/user/traffic` 的独立轮询（避免关闭流量监控时持续返回 500），改由 `GET /api/user/rules` 直接返回用户流量摘要。
+
+**升级顺序**：
+
+1. **网站（必须）**：执行 `sudo msboost upgrade --version v2.20.0`。面板升级后「Agent 一键升级」开关默认保持关闭，不影响现有在线 Agent。
+2. **执行机与中转节点（首次一次性 SSH 原地升级）**：低于 v2.20.0 的旧节点尚无本机更新器，需通过后台「SSH 原地升级」/「升级 / 检查连接」在对应 VPS 执行一次保留配置的原地升级至 `v2.20.0`。安装好本机更新器后，后续版本（如 `v2.20.1`）即可直接在面板发起一键升级。
+3. **游戏节点与客户前置机**：无需升级。
+
+**验收步骤**：
+
+- 升级网站至 `v2.20.0` 后，检查「系统设置 → 节点维护 → Agent 一键升级」默认关闭，确认「控制执行机」每行提供「SSH 原地升级」弹窗。
+- 在一台同机部署执行机与中转节点的 Debian systemd 主机上，先经 SSH 原地升级至 `v2.20.0`，确认 `msboost-agent-updater.socket` 处于 listening 且 `msboost-executor`、`msboost-relay` 保持 `DynamicUser=yes` 与在线状态。
+- 后续发布测试版（如 `v2.20.1`）并开启单台灰度开关，分别测试执行机优雅排空升级、中转节点维护窗口确认升级、双角色先后升级以及断联/回滚与 `timeout_unknown` 核实解除，再按需开启批量顺序升级。
+
+**回退**：
+
+- 网站可直接回退到 `v2.19.0`；新增设置与升级记录位于独立文档集合，不影响旧版读写，旧版控制面自动忽略新增请求头。
+- Agent 侧升级/安装失败会自动回滚到升级前版本与原 systemd 单元。
+
+验证：已完成全部 Go 单元与集成测试（`internal/agentupdater`、`internal/executor`、`internal/relayruntime`、`internal/control`）、`gofmt`、`go vet`（Windows 与 Linux 交叉检查）、Linux `amd64`/`arm64` 交叉编译（含 `cmd/release-sign`）、`agent-updater --self-test`（内置生产公钥稳定版构建自检）、全部 Shell 脚本语法与安装器契约测试（`version_test.sh`、`bootstrap_test.sh`、`agent_bootstrap_test.sh`、`agent_migration_test.sh`），以及前端 TypeScript/Vite 构建与 22 项 Playwright 浏览器回归测试（含新增 `agent-upgrade.test.mjs` 与 375px 窄屏检查）。完整 Linux/Docker/systemd/真实 GOST 矩阵与发布资产签名由 GitHub Actions CI 验证。
+
 ## v2.19.0 · 全站界面与交互升级（管理端与会员端）
 
 本版沿用既有视觉风格与侧栏导航结构，围绕日常运维效率、多级隧道排障、会员中转配置与手机端应急操作进行界面与交互升级；后端仅新增向后兼容的只读展示字段和只读汇总/速搜接口，不改动 Agent v2 协议，也不改变业务计费与鉴权规则；同时修复中转 Agent 在 GOST 短暂就绪后立即崩溃时未触发重启退避的边界稳定性问题。
