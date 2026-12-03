@@ -85,11 +85,7 @@ func TestExecutorGracefulDrainAndAtomicClaimBeforeUpgradeTrigger(t *testing.T) {
 			if !claimedInstall {
 				_ = json.NewEncoder(w).Encode(upgradeSyncResponse{
 					State: "queued",
-					Command: &struct {
-						RequestID     string `json:"requestId"`
-						TargetVersion string `json:"targetVersion"`
-						State         string `json:"state"`
-					}{
+					Command: &upgradeSyncCommand{
 						RequestID:     "upg_drain_test_1",
 						TargetVersion: "v9.9.9",
 						State:         "queued",
@@ -227,11 +223,7 @@ func TestExecutorResumesClaimingWhenUpdaterFailsBeforeRestart(t *testing.T) {
 			if phase == "queued" {
 				_ = json.NewEncoder(w).Encode(upgradeSyncResponse{
 					State: "queued",
-					Command: &struct {
-						RequestID     string `json:"requestId"`
-						TargetVersion string `json:"targetVersion"`
-						State         string `json:"state"`
-					}{
+					Command: &upgradeSyncCommand{
 						RequestID:     "upg_fail_pre_restart",
 						TargetVersion: "v9.9.9",
 						State:         "queued",
@@ -349,11 +341,7 @@ func TestExecutorStaysPausedOnTimeoutUnknownAndResumesOnResolve(t *testing.T) {
 			if panelState == "queued" {
 				_ = json.NewEncoder(w).Encode(upgradeSyncResponse{
 					State: "queued",
-					Command: &struct {
-						RequestID     string `json:"requestId"`
-						TargetVersion string `json:"targetVersion"`
-						State         string `json:"state"`
-					}{
+					Command: &upgradeSyncCommand{
 						RequestID:     "upg_unknown_wait_1",
 						TargetVersion: "v9.9.9",
 						State:         "queued",
@@ -453,11 +441,7 @@ func TestExecutorUncertainTriggerReceiptKeepsPauseAndRetriesIdempotently(t *test
 			if panelState == "queued" {
 				_ = json.NewEncoder(w).Encode(upgradeSyncResponse{
 					State: "queued",
-					Command: &struct {
-						RequestID     string `json:"requestId"`
-						TargetVersion string `json:"targetVersion"`
-						State         string `json:"state"`
-					}{
+					Command: &upgradeSyncCommand{
 						RequestID:     "upg_lost_reply_1",
 						TargetVersion: "v9.9.9",
 						State:         "queued",
@@ -530,6 +514,331 @@ func TestExecutorUncertainTriggerReceiptKeepsPauseAndRetriesIdempotently(t *test
 	}
 	if len(gotCalls) < 2 || gotCalls[0] != "upg_lost_reply_1" || gotCalls[1] != "upg_lost_reply_1" {
 		t.Fatalf("expected idempotent retry with same requestId, got %v", gotCalls)
+	}
+
+	cancel()
+	<-done
+}
+
+func TestExecutorUncertainTriggerDoesNotRetryAfterPanelTimeoutUnknown(t *testing.T) {
+	statusPath := t.TempDir() + "/status-executor.json"
+	var mu sync.Mutex
+	panelState := "queued"
+	var triggerCalls int
+	var nextAfterClaim int
+	var timeoutSyncs int
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set(ExecutorLanesHeader, "quick")
+		w.Header().Set(PanelAgentUpgradeHeader, "1")
+		w.Header().Set(PanelAgentUpgradePendingHeader, "1")
+		switch r.URL.Path {
+		case "/api/executor/heartbeat":
+			w.WriteHeader(200)
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		case "/api/executor/next":
+			mu.Lock()
+			if panelState == "timeout_unknown" {
+				nextAfterClaim++
+			}
+			mu.Unlock()
+			w.WriteHeader(204)
+		case "/api/executor/upgrade-sync":
+			var req upgradeSyncRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			mu.Lock()
+			defer mu.Unlock()
+			if panelState == "queued" {
+				if req.ClaimInstall {
+					// First claim succeeds, then panel enters timeout_unknown
+					// before the next poll cycle.
+					panelState = "timeout_unknown"
+					_ = json.NewEncoder(w).Encode(upgradeSyncResponse{InstallApproved: true, State: "installing"})
+					return
+				}
+				_ = json.NewEncoder(w).Encode(upgradeSyncResponse{
+					State: "queued",
+					Command: &upgradeSyncCommand{
+						RequestID:     "upg_no_retry_unknown",
+						TargetVersion: "v9.9.9",
+						State:         "queued",
+					},
+				})
+				return
+			}
+			timeoutSyncs++
+			// In timeout_unknown, panel refuses ClaimInstall!
+			_ = json.NewEncoder(w).Encode(upgradeSyncResponse{InstallApproved: false, State: "timeout_unknown"})
+		default:
+			w.WriteHeader(404)
+		}
+	}))
+	defer srv.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- RunWithOptions(ctx, srv.URL, "exec_tok_0123456789abcdef0123456789abcdef", NewEngine(), RunOptions{
+			Slots:             1,
+			UpdaterStatusPath: statusPath,
+			UpdaterAvailable:  func() bool { return true },
+			UpdaterTrigger: func(_ context.Context, _ agentupdater.TriggerRequest) (agentupdater.TriggerResponse, error) {
+				mu.Lock()
+				triggerCalls++
+				mu.Unlock()
+				return agentupdater.TriggerResponse{}, errors.New("本机更新器返回格式无效")
+			},
+		})
+	}()
+
+	// Wait until at least 2 syncs occurred under timeout_unknown.
+	deadline := time.Now().Add(12 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		syncs := timeoutSyncs
+		mu.Unlock()
+		if syncs >= 2 {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	mu.Lock()
+	gotTriggers := triggerCalls
+	gotNext := nextAfterClaim
+	gotSyncs := timeoutSyncs
+	mu.Unlock()
+	if gotSyncs < 2 {
+		t.Fatalf("expected >= 2 timeout_unknown syncs, got %d", gotSyncs)
+	}
+	if gotTriggers != 1 {
+		t.Fatalf("updater was retried after panel entered timeout_unknown (%d calls)", gotTriggers)
+	}
+	if gotNext != 0 {
+		t.Fatalf("executor resumed /next (%d calls) during timeout_unknown", gotNext)
+	}
+
+	cancel()
+	<-done
+}
+
+func TestExecutorRetriesTriggerErrorReportAfterTransient503(t *testing.T) {
+	statusPath := t.TempDir() + "/status-executor.json"
+	var mu sync.Mutex
+	panelState := "queued"
+	failAttempts := 0
+	reportedOK := make(chan string, 1)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set(ExecutorLanesHeader, "quick")
+		w.Header().Set(PanelAgentUpgradeHeader, "1")
+		w.Header().Set(PanelAgentUpgradePendingHeader, "1")
+		switch r.URL.Path {
+		case "/api/executor/heartbeat":
+			w.WriteHeader(200)
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		case "/api/executor/next":
+			w.WriteHeader(204)
+		case "/api/executor/upgrade-sync":
+			var req upgradeSyncRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			mu.Lock()
+			defer mu.Unlock()
+			if req.TriggerError != "" {
+				failAttempts++
+				if failAttempts == 1 {
+					// Transient 503 on first failure report.
+					w.WriteHeader(503)
+					return
+				}
+				panelState = "failed"
+				select {
+				case reportedOK <- req.RequestID + ":" + req.TriggerError:
+				default:
+				}
+				_ = json.NewEncoder(w).Encode(upgradeSyncResponse{State: "failed"})
+				return
+			}
+			if req.ClaimInstall {
+				panelState = "installing"
+				_ = json.NewEncoder(w).Encode(upgradeSyncResponse{InstallApproved: true, State: "installing"})
+				return
+			}
+			if panelState == "queued" {
+				_ = json.NewEncoder(w).Encode(upgradeSyncResponse{
+					State: "queued",
+					Command: &upgradeSyncCommand{
+						RequestID:     "upg_503_retry_1",
+						TargetVersion: "v9.9.9",
+						State:         "queued",
+					},
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(upgradeSyncResponse{State: panelState})
+		default:
+			w.WriteHeader(404)
+		}
+	}))
+	defer srv.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- RunWithOptions(ctx, srv.URL, "exec_tok_0123456789abcdef0123456789abcdef", NewEngine(), RunOptions{
+			Slots:             1,
+			UpdaterStatusPath: statusPath,
+			UpdaterAvailable:  func() bool { return true },
+			UpdaterTrigger: func(_ context.Context, _ agentupdater.TriggerRequest) (agentupdater.TriggerResponse, error) {
+				return agentupdater.TriggerResponse{Accepted: false, ErrorCode: "status_write_failed", Message: "磁盘满"},
+					&agentupdater.TriggerRejectedError{Code: "status_write_failed", Message: "磁盘满"}
+			},
+		})
+	}()
+
+	select {
+	case msg := <-reportedOK:
+		if msg != "upg_503_retry_1:磁盘满" {
+			t.Fatalf("unexpected retried TriggerError report: %q", msg)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("executor lost definite TriggerError report after transient 503")
+	}
+
+	cancel()
+	<-done
+}
+
+func TestExecutorSwitchesToReplacementUpgradeAfterCancelDuringDrain(t *testing.T) {
+	var mu sync.Mutex
+	jobDelivered := false
+	releaseJob := make(chan struct{})
+	jobDone := make(chan struct{})
+	activeReqID := "upg_drain_A"
+	drainingA := make(chan struct{})
+	triggeredCh := make(chan agentupdater.TriggerRequest, 2)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set(ExecutorLanesHeader, "quick")
+		w.Header().Set(PanelAgentUpgradeHeader, "1")
+		w.Header().Set(PanelAgentUpgradePendingHeader, "1")
+		switch r.URL.Path {
+		case "/api/executor/heartbeat":
+			w.WriteHeader(200)
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		case "/api/executor/next":
+			if r.URL.Query().Get("lane") == "quick" {
+				w.WriteHeader(204)
+				return
+			}
+			mu.Lock()
+			if !jobDelivered {
+				jobDelivered = true
+				mu.Unlock()
+				_ = json.NewEncoder(w).Encode(Job{
+					ID:       "job-switch-1",
+					Lease:    "lease-switch-1",
+					Deadline: time.Now().Add(time.Minute).UnixMilli(),
+					Request:  Request{Kind: "fingerprint", SSH: SSH{Host: "198.51.100.3", Port: 22}},
+				})
+				return
+			}
+			mu.Unlock()
+			w.WriteHeader(204)
+		case "/api/executor/result":
+			w.WriteHeader(200)
+			_, _ = w.Write([]byte(`{"ok":true}`))
+			select {
+			case <-jobDone:
+			default:
+				close(jobDone)
+			}
+		case "/api/executor/upgrade-sync":
+			var req upgradeSyncRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			mu.Lock()
+			defer mu.Unlock()
+			if req.DrainState == "draining" && req.RequestID == "upg_drain_A" {
+				select {
+				case <-drainingA:
+				default:
+					close(drainingA)
+				}
+			}
+			if req.ClaimInstall {
+				if req.RequestID == activeReqID {
+					activeReqID = ""
+					_ = json.NewEncoder(w).Encode(upgradeSyncResponse{InstallApproved: true, State: "installing"})
+					return
+				}
+				// Old requestId A rejected; panel returns replacement command B!
+				_ = json.NewEncoder(w).Encode(upgradeSyncResponse{
+					InstallApproved: false,
+					State:           "queued",
+					Command: &upgradeSyncCommand{
+						RequestID:     activeReqID,
+						TargetVersion: "v9.9.9",
+						State:         "queued",
+					},
+				})
+				return
+			}
+			if activeReqID != "" {
+				_ = json.NewEncoder(w).Encode(upgradeSyncResponse{
+					State: "queued",
+					Command: &upgradeSyncCommand{
+						RequestID:     activeReqID,
+						TargetVersion: "v9.9.9",
+						State:         "queued",
+					},
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(upgradeSyncResponse{State: "installing"})
+		default:
+			w.WriteHeader(404)
+		}
+	}))
+	defer srv.Close()
+
+	engine := NewEngine()
+	engine.Remote = blockingProbeRemote{release: releaseJob}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- RunWithOptions(ctx, srv.URL, "exec_tok_0123456789abcdef0123456789abcdef", engine, RunOptions{
+			Slots:            1,
+			UpdaterAvailable: func() bool { return true },
+			UpdaterTrigger: func(_ context.Context, req agentupdater.TriggerRequest) (agentupdater.TriggerResponse, error) {
+				triggeredCh <- req
+				return agentupdater.TriggerResponse{Accepted: true, RequestID: req.RequestID}, nil
+			},
+		})
+	}()
+
+	// Wait until executor is draining A with the job active.
+	select {
+	case <-drainingA:
+	case <-time.After(8 * time.Second):
+		t.Fatal("executor never entered draining for upg_drain_A")
+	}
+
+	// Admin cancels A and immediately issues replacement upgrade B before job ends.
+	mu.Lock()
+	activeReqID = "upg_drain_B"
+	mu.Unlock()
+	close(releaseJob)
+
+	select {
+	case req := <-triggeredCh:
+		if req.RequestID != "upg_drain_B" {
+			t.Fatalf("expected replacement upgrade upg_drain_B, got %+v", req)
+		}
+	case <-time.After(8 * time.Second):
+		t.Fatal("executor stayed stuck claiming old upg_drain_A instead of switching to upg_drain_B")
 	}
 
 	cancel()
