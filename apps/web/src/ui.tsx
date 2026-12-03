@@ -1,5 +1,12 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { X, Info, LoaderCircle, Check as CheckIcon, Copy } from "lucide-react";
+import {
+  X,
+  Info,
+  LoaderCircle,
+  Check as CheckIcon,
+  Copy,
+  GripVertical,
+} from "lucide-react";
 import DOMPurify from "dompurify";
 import { renderMarkdown } from "./markdown";
 import { api, APIError, copyText, RecordData } from "./api";
@@ -291,6 +298,27 @@ export function ConfirmModal({
     </Modal>
   );
 }
+const tableDragMime = "application/x-msboost-table-row";
+
+export function DragHandle({
+  disabled = false,
+  title = "拖动调整顺序",
+}: {
+  disabled?: boolean;
+  title?: string;
+}) {
+  return (
+    <span
+      data-drag-handle="true"
+      draggable={!disabled}
+      title={disabled ? "当前不可拖动排序" : title}
+      className={`drag-handle${disabled ? " disabled" : ""}`}
+    >
+      <GripVertical size={14} aria-hidden="true" />
+    </span>
+  );
+}
+
 export function Table({
   headers,
   labels,
@@ -310,10 +338,11 @@ export function Table({
   loading?: boolean;
   error?: string;
 }) {
-  const dragFromRef = useRef<number | null>(null);
-  const [dragFrom, setDragFrom] = useState<number | null>(null);
-  const [dragOver, setDragOver] = useState<number | null>(null);
+  const dragKeyRef = useRef<string | null>(null);
+  const [dragKey, setDragKey] = useState<string | null>(null);
+  const [dragOverKey, setDragOverKey] = useState<string | null>(null);
   const canDrag = !!onReorder && !dragDisabled && rows.length > 1;
+  const effectiveKeys = rows.map((_, i) => rowKeys?.[i] ?? String(i));
   const cellLabel = (index: number): string => {
     if (labels && typeof labels[index] === "string") return labels[index];
     const h = headers[index];
@@ -331,81 +360,64 @@ export function Table({
         </thead>
         <tbody>
           {rows.map((cells, i) => {
+            const rowKey = effectiveKeys[i];
             const rowClass = canDrag
               ? [
-                  "row-draggable",
-                  dragFrom === i ? "row-dragging" : "",
-                  dragOver === i && dragFrom !== null && dragFrom !== i
+                  dragKey === rowKey ? "row-dragging" : "",
+                  dragOverKey === rowKey &&
+                  dragKey !== null &&
+                  dragKey !== rowKey
                     ? "row-drag-over"
                     : "",
                 ]
                   .filter(Boolean)
-                  .join(" ")
+                  .join(" ") || undefined
               : undefined;
             return (
               <tr
-                key={rowKeys?.[i] ?? i}
-                draggable={canDrag}
+                key={rowKey}
                 className={rowClass}
                 onDragStart={(e) => {
                   if (!canDrag) return;
                   const target = e.target as HTMLElement | null;
-                  if (
-                    target &&
-                    target.closest("button, a, input, select, textarea")
-                  ) {
-                    e.preventDefault();
+                  if (!target || !target.closest("[data-drag-handle]")) {
                     return;
                   }
-                  dragFromRef.current = i;
-                  setDragFrom(i);
-                  setDragOver(i);
+                  dragKeyRef.current = rowKey;
+                  setDragKey(rowKey);
+                  setDragOverKey(rowKey);
                   e.dataTransfer.effectAllowed = "move";
                   try {
-                    e.dataTransfer.setData("text/plain", String(i));
+                    e.dataTransfer.setData(tableDragMime, rowKey);
+                    e.dataTransfer.setDragImage?.(e.currentTarget, 24, 20);
                   } catch {
                     // Some synthetic drag events omit mutable dataTransfer.
                   }
                 }}
                 onDragOver={(e) => {
-                  if (!canDrag) return;
+                  if (!canDrag || dragKeyRef.current === null) return;
                   e.preventDefault();
                   e.dataTransfer.dropEffect = "move";
-                  if (dragFromRef.current !== null && dragOver !== i) {
-                    setDragOver(i);
+                  if (dragOverKey !== rowKey) {
+                    setDragOverKey(rowKey);
                   }
                 }}
                 onDrop={(e) => {
-                  if (!canDrag) return;
+                  if (!canDrag || dragKeyRef.current === null) return;
                   e.preventDefault();
-                  let from = dragFromRef.current;
-                  if (from === null) {
-                    try {
-                      const raw = e.dataTransfer.getData("text/plain");
-                      if (raw !== "") {
-                        const parsed = Number(raw);
-                        if (Number.isInteger(parsed)) from = parsed;
-                      }
-                    } catch {
-                      // Ignore unreadable dataTransfer.
-                    }
-                  }
-                  dragFromRef.current = null;
-                  setDragFrom(null);
-                  setDragOver(null);
-                  if (
-                    from !== null &&
-                    from >= 0 &&
-                    from < rows.length &&
-                    from !== i
-                  ) {
+                  const fromKey = dragKeyRef.current;
+                  dragKeyRef.current = null;
+                  setDragKey(null);
+                  setDragOverKey(null);
+                  const from = effectiveKeys.indexOf(fromKey);
+                  if (from >= 0 && from < rows.length && from !== i) {
                     onReorder?.(from, i);
                   }
                 }}
                 onDragEnd={() => {
-                  dragFromRef.current = null;
-                  setDragFrom(null);
-                  setDragOver(null);
+                  dragKeyRef.current = null;
+                  setDragKey(null);
+                  setDragOverKey(null);
                 }}
               >
                 {cells.map((c, j) => {

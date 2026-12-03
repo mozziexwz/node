@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Plus, ArrowUp, ArrowDown, GripVertical, X } from "lucide-react";
+import { Plus, ArrowUp, ArrowDown, X } from "lucide-react";
 import { api, post, array, RecordData } from "./api";
 import { clearPageFilter, peekPageFilter } from "./navigation";
 import {
@@ -10,6 +10,7 @@ import {
   Check,
   Notice,
   Table,
+  DragHandle,
   Modal,
   Badge,
   Empty,
@@ -426,7 +427,7 @@ export function RouteBuilder() {
     <>
       <Header
         title="隧道管理"
-        sub="先新增节点，再创建端口中转或多级隧道；支持拖动行或上下按钮调整顺序。"
+        sub="先新增节点，再创建端口中转或多级隧道；支持桌面端拖动手柄或上下按钮调整顺序。"
       >
         <Button primary onClick={() => open()} disabled={!nodes.length}>
           <Plus size={16} />
@@ -477,10 +478,8 @@ export function RouteBuilder() {
           ]}
           rows={filteredRoutes.map((route, index) => [
             <span className="drag-name">
-              <GripVertical
-                size={14}
-                aria-hidden="true"
-                className={`drag-handle${!canDragReorder || filteredRoutes.length < 2 ? " disabled" : ""}`}
+              <DragHandle
+                disabled={!canDragReorder || filteredRoutes.length < 2}
               />
               <span>{route.name}</span>
             </span>,
