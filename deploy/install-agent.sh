@@ -397,10 +397,26 @@ semver_cmp() {
 # dual-role host can catch up after the first role replaced the shared binary.
 updater_in_lock_version_guard() {
   local installed_bin=$1 candidate_bin=$2 disk_ver cand_ver cmp
-  [[ -x $installed_bin && ! -L $installed_bin ]] || return 0
-  disk_ver=$("$installed_bin" --version 2>/dev/null | tr -d '\r\n' || true)
-  cand_ver=$("$candidate_bin" --version 2>/dev/null | tr -d '\r\n' || true)
-  semver_is_canonical "$disk_ver" && semver_is_canonical "$cand_ver" || return 0
+  if [[ ! -x $installed_bin || -L $installed_bin ]]; then
+    printf '锁内版本复核失败：本机受管程序不存在或不可执行，拒绝自动升级。\n' >&2
+    return 1
+  fi
+  if [[ ! -x $candidate_bin || -L $candidate_bin ]]; then
+    printf '锁内版本复核失败：候选程序不存在或不可执行，拒绝自动升级。\n' >&2
+    return 1
+  fi
+  disk_ver=$("$installed_bin" --version 2>/dev/null | tr -d '\r\n') || {
+    printf '锁内版本复核失败：无法读取本机已安装程序版本，拒绝自动升级。\n' >&2
+    return 1
+  }
+  cand_ver=$("$candidate_bin" --version 2>/dev/null | tr -d '\r\n') || {
+    printf '锁内版本复核失败：无法读取候选程序版本，拒绝自动升级。\n' >&2
+    return 1
+  }
+  if ! semver_is_canonical "$disk_ver" || ! semver_is_canonical "$cand_ver"; then
+    printf '锁内版本复核失败：已安装版本（%s）或候选版本（%s）不是规范稳定版本 vX.Y.Z，拒绝自动升级。\n' "$disk_ver" "$cand_ver" >&2
+    return 1
+  fi
   cmp=$(semver_cmp "$disk_ver" "$cand_ver")
   if [[ $cmp == 1 ]]; then
     printf '锁内版本复核失败：本机磁盘版本 %s 高于目标版本 %s，拒绝降级覆盖共享程序。\n' "$disk_ver" "$cand_ver" >&2

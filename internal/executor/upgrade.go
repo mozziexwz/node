@@ -25,6 +25,7 @@ const (
 	DefaultUpgradeDrainTimeout = 60 * time.Minute
 
 	idleUpgradeSyncInterval   = 60 * time.Second
+	drainUpgradeSyncInterval  = 15 * time.Second
 	activeUpgradeSyncInterval = 3 * time.Second
 )
 
@@ -117,8 +118,14 @@ func (c *executorClient) pendingCount() int {
 
 func (c *executorClient) triggerLocalUpgrade(ctx context.Context, req agentupdater.TriggerRequest) error {
 	if c.updaterTrigger != nil {
-		_, err := c.updaterTrigger(ctx, req)
-		return err
+		resp, err := c.updaterTrigger(ctx, req)
+		if err != nil {
+			return err
+		}
+		if !resp.Accepted {
+			return &agentupdater.TriggerRejectedError{Code: resp.ErrorCode, Message: resp.Message}
+		}
+		return nil
 	}
 	_, err := agentupdater.Trigger(ctx, c.updaterSocket, req)
 	return err
@@ -129,19 +136,22 @@ func (c *executorClient) triggerLocalUpgrade(ctx context.Context, req agentupdat
 //   - When idle, syncs once at startup (to report any freshly written updater
 //     status) and thereafter wakes immediately on X-MSBOOST-Agent-Upgrade-Pending
 //     with a low-frequency 60s safety fallback.
-//   - While draining, stops claiming new jobs, waits until all active slots and
-//     pending result deliveries drain (up to drainTimeout), atomically claims
-//     install approval from the control plane, and only then triggers the local
-//     root updater.
-//   - After triggering the updater, remembers awaitingReqID and keeps pausing
-//     new claims until systemd restarts this process OR the updater / control
-//     plane reports a definite failure/cancellation (never resuming while state
-//     is timeout_unknown).
+//   - While draining, stops claiming new jobs, checks local active==0 every 1s,
+//     syncs drain progress to control plane only on activeTasks change or every
+//     15s, atomically claims install approval, and then triggers the local updater.
+//   - Only a definite updater rejection (never connected or Accepted:false with
+//     no local status for this requestId) reports trigger_failed and resumes
+//     claiming. An uncertain trigger error (e.g. lost/corrupt reply after write)
+//     keeps drainActive=true and idempotently queries/retries with the same
+//     requestId until a confirmed outcome arrives.
 func (c *executorClient) upgradeLoop(ctx context.Context) {
 	var drainingReqID string
 	var drainingTarget string
 	var drainStarted time.Time
+	lastDrainActive := -1
 	var awaitingReqID string
+	var awaitingTarget string
+	var uncertainTrigger bool
 	reportedStartup := false
 	lastLocalKey := ""
 	var lastPoll time.Time
@@ -157,12 +167,43 @@ func (c *executorClient) upgradeLoop(ctx context.Context) {
 		localSt := c.readLocalUpgradeStatus()
 		curLocalKey := localUpgradeStatusKey(localSt)
 
-		// Case 1: Updater has accepted a trigger and we are waiting for restart.
-		// If the updater fails before restarting this process (e.g. download,
-		// signature, checksum, or preflight failure), report the terminal status
-		// and resume claiming jobs. If state is timeout_unknown, stay paused
-		// until resolved on the panel or restarted.
+		// Case 1: Updater trigger was issued and we are awaiting restart or a
+		// confirmed terminal outcome. Keep drainActive=true throughout.
 		if awaitingReqID != "" {
+			if localSt != nil && localSt.RequestID == awaitingReqID {
+				uncertainTrigger = false
+			} else if uncertainTrigger && awaitingTarget != "" {
+				// Reply from the first trigger was lost/corrupted and no status
+				// file exists yet for awaitingReqID: retry idempotently with the
+				// exact same requestId before ever deciding it failed.
+				retryErr := c.triggerLocalUpgrade(ctx, agentupdater.TriggerRequest{
+					RequestID:      awaitingReqID,
+					TargetVersion:  awaitingTarget,
+					RunningVersion: buildinfo.Version,
+				})
+				localSt = c.readLocalUpgradeStatus()
+				curLocalKey = localUpgradeStatusKey(localSt)
+				if retryErr == nil {
+					uncertainTrigger = false
+				} else if localSt != nil && localSt.RequestID == awaitingReqID {
+					uncertainTrigger = false
+				} else if agentupdater.IsDefiniteTriggerRejection(retryErr) && agentupdater.TriggerRejectionCode(retryErr) != "updater_busy" {
+					log.Printf("executor upgrade %s definitely rejected on idempotent retry: %v", awaitingReqID, retryErr)
+					_, _ = c.postUpgradeSync(ctx, upgradeSyncRequest{
+						RunningVersion: buildinfo.Version,
+						RequestID:      awaitingReqID,
+						TriggerError:   retryErr.Error(),
+						LocalStatus:    localSt,
+					})
+					awaitingReqID, awaitingTarget, uncertainTrigger = "", "", false
+					c.drainActive.Store(false)
+					if !waitUpgradeSignal(ctx, c.upgradeWake, activeUpgradeSyncInterval) {
+						return
+					}
+					continue
+				}
+			}
+
 			localFailed := localSt != nil && localSt.RequestID == awaitingReqID && localSt.State == agentupdater.StateFailed
 			resp, ok := c.postUpgradeSync(ctx, upgradeSyncRequest{
 				RunningVersion: buildinfo.Version,
@@ -176,7 +217,7 @@ func (c *executorClient) upgradeLoop(ctx context.Context) {
 			}
 			if localFailed {
 				log.Printf("executor upgrade %s failed before restart; resuming task claims", awaitingReqID)
-				awaitingReqID = ""
+				awaitingReqID, awaitingTarget, uncertainTrigger = "", "", false
 				c.drainActive.Store(false)
 				if !waitUpgradeSignal(ctx, c.upgradeWake, activeUpgradeSyncInterval) {
 					return
@@ -187,7 +228,7 @@ func (c *executorClient) upgradeLoop(ctx context.Context) {
 				switch resp.State {
 				case "failed", "cancelled", "succeeded", "":
 					log.Printf("executor upgrade %s reached terminal state %q while process still running; resuming task claims", awaitingReqID, resp.State)
-					awaitingReqID = ""
+					awaitingReqID, awaitingTarget, uncertainTrigger = "", "", false
 					c.drainActive.Store(false)
 				case "timeout_unknown", "installing", "downloading":
 					// Keep drainActive=true so no jobs start while outcome is
@@ -215,7 +256,7 @@ func (c *executorClient) upgradeLoop(ctx context.Context) {
 				lastLocalKey = curLocalKey
 				lastPoll = time.Now()
 			}
-			drainingReqID, drainingTarget = "", ""
+			drainingReqID, drainingTarget, lastDrainActive = "", "", -1
 			c.drainActive.Store(false)
 			if !waitUpgradeSignal(ctx, c.upgradeWake, 5*time.Second) {
 				return
@@ -247,11 +288,11 @@ func (c *executorClient) upgradeLoop(ctx context.Context) {
 					// Control plane still sees an in-flight claimed task; stay
 					// draining and retry claimInstall shortly.
 				case "timeout_unknown":
-					awaitingReqID = drainingReqID
-					drainingReqID, drainingTarget = "", ""
+					awaitingReqID, awaitingTarget, uncertainTrigger = drainingReqID, drainingTarget, false
+					drainingReqID, drainingTarget, lastDrainActive = "", "", -1
 				default:
 					// Cancelled or superseded before install started: resume work!
-					drainingReqID, drainingTarget = "", ""
+					drainingReqID, drainingTarget, lastDrainActive = "", "", -1
 					c.drainActive.Store(false)
 				}
 				if !waitUpgradeSignal(ctx, c.upgradeWake, activeUpgradeSyncInterval) {
@@ -259,25 +300,39 @@ func (c *executorClient) upgradeLoop(ctx context.Context) {
 				}
 				continue
 			}
+			reqID, targetVer := drainingReqID, drainingTarget
 			err := c.triggerLocalUpgrade(ctx, agentupdater.TriggerRequest{
-				RequestID:      drainingReqID,
-				TargetVersion:  drainingTarget,
+				RequestID:      reqID,
+				TargetVersion:  targetVer,
 				RunningVersion: buildinfo.Version,
 			})
 			if err != nil {
-				log.Printf("executor upgrade trigger failed (%s): %v", drainingReqID, err)
-				_, _ = c.postUpgradeSync(ctx, upgradeSyncRequest{
-					RunningVersion: buildinfo.Version,
-					RequestID:      drainingReqID,
-					TriggerError:   err.Error(),
-				})
-				drainingReqID, drainingTarget = "", ""
-				c.drainActive.Store(false)
+				postSt := c.readLocalUpgradeStatus()
+				if agentupdater.IsDefiniteTriggerRejection(err) &&
+					agentupdater.TriggerRejectionCode(err) != "updater_busy" &&
+					(postSt == nil || postSt.RequestID != reqID) {
+					log.Printf("executor upgrade trigger rejected (%s): %v", reqID, err)
+					_, _ = c.postUpgradeSync(ctx, upgradeSyncRequest{
+						RunningVersion: buildinfo.Version,
+						RequestID:      reqID,
+						TriggerError:   err.Error(),
+						LocalStatus:    postSt,
+					})
+					drainingReqID, drainingTarget, lastDrainActive = "", "", -1
+					c.drainActive.Store(false)
+				} else {
+					// Uncertain outcome (lost/corrupt reply, updater_busy, or
+					// status file already written): NEVER report trigger_failed
+					// or resume claiming while the updater may be installing!
+					log.Printf("executor upgrade trigger uncertain (%s), keeping drain pause and monitoring status: %v", reqID, err)
+					awaitingReqID, awaitingTarget, uncertainTrigger = reqID, targetVer, true
+					drainingReqID, drainingTarget, lastDrainActive = "", "", -1
+				}
 			} else {
 				// Remember triggered requestId so if the updater fails before
 				// restarting this process, we detect the failure and resume.
-				awaitingReqID = drainingReqID
-				drainingReqID, drainingTarget = "", ""
+				awaitingReqID, awaitingTarget, uncertainTrigger = reqID, targetVer, false
+				drainingReqID, drainingTarget, lastDrainActive = "", "", -1
 			}
 			if !waitUpgradeSignal(ctx, c.upgradeWake, activeUpgradeSyncInterval) {
 				return
@@ -285,9 +340,43 @@ func (c *executorClient) upgradeLoop(ctx context.Context) {
 			continue
 		}
 
-		// Case 4: Idle or actively draining with active > 0.
+		// Case 4: Actively draining with active > 0. Check local active==0 every
+		// 1s with zero network calls, and sync to control plane only when active
+		// count changes or every 15s (to detect admin cancel without spamming DB).
+		if drainingReqID != "" && active > 0 {
+			if active != lastDrainActive || time.Since(lastPoll) >= drainUpgradeSyncInterval {
+				resp, ok := c.postUpgradeSync(ctx, upgradeSyncRequest{
+					RunningVersion: buildinfo.Version,
+					ActiveTasks:    active,
+					RequestID:      drainingReqID,
+					DrainState:     "draining",
+					LocalStatus:    localSt,
+				})
+				if ok {
+					reportedStartup = true
+					lastLocalKey = curLocalKey
+					lastDrainActive = active
+					lastPoll = time.Now()
+					if resp.Command == nil {
+						if resp.State == "timeout_unknown" {
+							awaitingReqID, awaitingTarget, uncertainTrigger = drainingReqID, drainingTarget, false
+							drainingReqID, drainingTarget, lastDrainActive = "", "", -1
+						} else {
+							drainingReqID, drainingTarget, lastDrainActive = "", "", -1
+							c.drainActive.Store(false)
+						}
+						continue
+					}
+				}
+			}
+			if !waitUpgradeSignal(ctx, c.upgradeWake, time.Second) {
+				return
+			}
+			continue
+		}
+
+		// Case 5: Idle.
 		shouldSync := !reportedStartup ||
-			drainingReqID != "" ||
 			c.upgradePending.Load() ||
 			curLocalKey != lastLocalKey ||
 			time.Since(lastPoll) >= idleUpgradeSyncInterval
@@ -298,16 +387,11 @@ func (c *executorClient) upgradeLoop(ctx context.Context) {
 			continue
 		}
 
-		req := upgradeSyncRequest{
+		resp, ok := c.postUpgradeSync(ctx, upgradeSyncRequest{
 			RunningVersion: buildinfo.Version,
 			ActiveTasks:    active,
 			LocalStatus:    localSt,
-		}
-		if drainingReqID != "" {
-			req.RequestID = drainingReqID
-			req.DrainState = "draining"
-		}
-		resp, ok := c.postUpgradeSync(ctx, req)
+		})
 		if ok {
 			reportedStartup = true
 			lastLocalKey = curLocalKey
@@ -316,24 +400,19 @@ func (c *executorClient) upgradeLoop(ctx context.Context) {
 				alreadyDone := localSt != nil && localSt.RequestID == resp.Command.RequestID &&
 					(localSt.State == agentupdater.StateInstalled || localSt.State == agentupdater.StateFailed)
 				if !alreadyDone && resp.Command.TargetVersion != buildinfo.Version {
-					if drainingReqID != resp.Command.RequestID {
-						drainingReqID = resp.Command.RequestID
-						drainingTarget = resp.Command.TargetVersion
-						drainStarted = time.Now()
-						c.drainActive.Store(true)
-						// Immediately loop to either report draining or claimInstall if idle.
-						continue
-					}
+					drainingReqID = resp.Command.RequestID
+					drainingTarget = resp.Command.TargetVersion
+					drainStarted = time.Now()
+					lastDrainActive = -1
+					c.drainActive.Store(true)
+					// Immediately loop to either report draining or claimInstall if idle.
+					continue
 				}
-			} else if drainingReqID != "" {
-				// Command was cancelled or cleared on control plane.
-				drainingReqID, drainingTarget = "", ""
-				c.drainActive.Store(false)
 			}
 		}
 
 		wait := idleUpgradeSyncInterval
-		if drainingReqID != "" || !reportedStartup || c.upgradePending.Load() {
+		if !reportedStartup || c.upgradePending.Load() {
 			wait = activeUpgradeSyncInterval
 		}
 		if !waitUpgradeSignal(ctx, c.upgradeWake, wait) {

@@ -901,16 +901,22 @@ func (a *App) processAgentUpgradeSyncLocked(s *State, role, agentID string, in A
 			rec.UpdatedAt = now
 			rec.FinishedAt = now
 		} else if strings.TrimSpace(in.TriggerError) != "" {
-			rec.State = "failed"
-			rec.Phase = "trigger_failed"
-			rec.ErrorCode = "trigger_failed"
-			msg := strings.TrimSpace(in.TriggerError)
-			if len(msg) > 200 {
-				msg = msg[:200]
+			// Defense in depth: never let a trigger error overwrite an active or
+			// installed local updater state for this same requestId.
+			localActive := in.LocalStatus != nil && in.LocalStatus.RequestID == rec.RequestID &&
+				(in.LocalStatus.State == agentupdater.StateDownloading || in.LocalStatus.State == agentupdater.StateInstalling || in.LocalStatus.State == agentupdater.StateInstalled)
+			if !localActive {
+				rec.State = "failed"
+				rec.Phase = "trigger_failed"
+				rec.ErrorCode = "trigger_failed"
+				msg := strings.TrimSpace(in.TriggerError)
+				if len(msg) > 200 {
+					msg = msg[:200]
+				}
+				rec.Message = "触发本机更新器失败：" + msg
+				rec.UpdatedAt = now
+				rec.FinishedAt = now
 			}
-			rec.Message = "触发本机更新器失败：" + msg
-			rec.UpdatedAt = now
-			rec.FinishedAt = now
 		} else if in.DrainState == "draining" && (rec.State == "queued" || rec.State == "draining") {
 			rec.State = "draining"
 			rec.Phase = "draining"
@@ -974,8 +980,21 @@ func (a *App) processAgentUpgradeSyncLocked(s *State, role, agentID string, in A
 	return resp, nil
 }
 
-func upgradeSyncNeedsWriteLocked(s *State, rec AgentUpgradeRecord, in AgentUpgradeSyncRequest) bool {
+func upgradeSyncNeedsWriteLocked(s *State, rec AgentUpgradeRecord, in AgentUpgradeSyncRequest, serverClaimed int, now int64) bool {
 	if !agentUpgradeBlockingState(rec.State) {
+		return false
+	}
+	// If timeout threshold was just crossed, enter Store.Update to persist it.
+	if evaluateUpgradeTimeoutCopy(rec, now).State != rec.State {
+		return true
+	}
+	// Draining steady-state: skip Store.Update when activeTasks hasn't changed
+	// and no claim/timeout/error/localStatus transition is reported, avoiding a
+	// whole-state rewrite on every poll during a 45-minute job.
+	if rec.State == "draining" && !in.ClaimInstall && !in.DrainTimeout && strings.TrimSpace(in.TriggerError) == "" &&
+		in.RequestID == rec.RequestID && in.DrainState == "draining" &&
+		(in.LocalStatus == nil || in.LocalStatus.RequestID != rec.RequestID) &&
+		rec.ActiveTasks == max(in.ActiveTasks, serverClaimed) {
 		return false
 	}
 	if rec.State != "timeout_unknown" {
@@ -1034,7 +1053,22 @@ func (a *App) executorUpgradeSync(t *TaskService, w http.ResponseWriter, r *http
 			return nil
 		}
 		fastOut.State = rec.State
-		if upgradeSyncNeedsWriteLocked(s, rec, in) {
+		if rec.State == "queued" || rec.State == "draining" {
+			fastOut.Command = &AgentUpgradeCommand{
+				RequestID:     rec.RequestID,
+				TargetVersion: rec.TargetVersion,
+				State:         rec.State,
+			}
+		}
+		t.mu.Lock()
+		viewClaimed := 0
+		for _, env := range t.envelopes {
+			if env.AgentID == ex.ID {
+				viewClaimed++
+			}
+		}
+		t.mu.Unlock()
+		if upgradeSyncNeedsWriteLocked(s, rec, in, viewClaimed, now) {
 			needWrite = true
 		}
 		return nil
@@ -1134,7 +1168,7 @@ func (a *App) relayUpgradeSync(w http.ResponseWriter, r *http.Request) {
 			return nil
 		}
 		fastOut.State = rec.State
-		if upgradeSyncNeedsWriteLocked(s, rec, in) {
+		if upgradeSyncNeedsWriteLocked(s, rec, in, 0, now) {
 			needWrite = true
 		}
 		return nil

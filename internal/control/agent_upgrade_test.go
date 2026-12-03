@@ -580,6 +580,41 @@ func TestExecutorClaimInstallBlockedWhileServerHasClaimedEnvelopeAndIdleFastPath
 		t.Fatalf("expected heartbeat pending header=1, got code=%d hdr=%q", hbRec.Code, hbRec.Header().Get(agentUpgradePendingHeader))
 	}
 
+	// 2b. Draining steady-state sync with unchanged activeTasks skips DB write!
+	drainBody, _ := json.Marshal(AgentUpgradeSyncRequest{RunningVersion: "v2.20.0", RequestID: startResp.Upgrade.RequestID, DrainState: "draining", ActiveTasks: 1})
+	drainReq1 := httptest.NewRequest(http.MethodPost, "/api/executor/upgrade-sync", bytes.NewReader(drainBody))
+	drainReq1.Header.Set("Content-Type", "application/json")
+	drainReq1.Header.Set("Authorization", "Bearer "+execToken)
+	drainRec1 := httptest.NewRecorder()
+	mux.ServeHTTP(drainRec1, drainReq1)
+	if drainRec1.Code != 200 {
+		t.Fatalf("drain sync 1 failed: %d", drainRec1.Code)
+	}
+	var drainUpdatedAt int64
+	_ = app.Store.Update(func(s *State) error {
+		u, _ := LoadDoc[AgentUpgradeRecord](s, agentUpgradeCollection, agentUpgradeKey("executor", execID))
+		u.UpdatedAt -= 10000
+		drainUpdatedAt = u.UpdatedAt
+		return SaveDoc(s, agentUpgradeCollection, agentUpgradeKey("executor", execID), u)
+	})
+	drainReq2 := httptest.NewRequest(http.MethodPost, "/api/executor/upgrade-sync", bytes.NewReader(drainBody))
+	drainReq2.Header.Set("Content-Type", "application/json")
+	drainReq2.Header.Set("Authorization", "Bearer "+execToken)
+	drainRec2 := httptest.NewRecorder()
+	mux.ServeHTTP(drainRec2, drainReq2)
+	var drainOut2 AgentUpgradeSyncResponse
+	_ = json.Unmarshal(drainRec2.Body.Bytes(), &drainOut2)
+	if drainRec2.Code != 200 || drainOut2.Command == nil || drainOut2.Command.State != "draining" {
+		t.Fatalf("unexpected steady-state drain resp: code=%d %+v", drainRec2.Code, drainOut2)
+	}
+	_ = app.Store.View(func(s *State) error {
+		u, _ := LoadDoc[AgentUpgradeRecord](s, agentUpgradeCollection, agentUpgradeKey("executor", execID))
+		if u.UpdatedAt != drainUpdatedAt {
+			t.Fatalf("steady-state drain sync rewrote UpdatedAt (%d -> %d)", drainUpdatedAt, u.UpdatedAt)
+		}
+		return nil
+	})
+
 	// 3. Put a claimed envelope on the server for execID -> claimInstall MUST be
 	// refused with state=draining until the envelope clears!
 	tasks.mu.Lock()
