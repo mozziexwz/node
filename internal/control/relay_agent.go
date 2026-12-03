@@ -91,6 +91,7 @@ func (a *App) relayFreshResetAgent(w http.ResponseWriter, r *http.Request) {
 			Addresses:  append([]string(nil), old.Addresses...),
 			PortRanges: append([]PortRange(nil), old.PortRanges...),
 			Enabled:    true, Capability: "relay",
+			Order:          old.Order,
 			EnrollmentHash: commerceHash(token), EnrollmentExpires: expires,
 		}
 		if control, ok := LoadDoc[RelayV2Control](s, "relay_v2_control", "default"); ok {

@@ -108,7 +108,12 @@ func relayCodeUses(s *State, codeID string) []relayCodeUseView {
 			rows = append(rows, relayCodeUseView{ID: use.ID, UserEmail: use.UserEmail, MaskedIP: maskIP(use.TargetHost), ListenPort: use.ListenPort, ViaFront: use.ViaFront, Result: use.Result, FailReason: use.FailReason, CreatedAt: use.CreatedAt, Verify: use.Verify, VerifiedAt: use.VerifiedAt})
 		}
 	}
-	sort.Slice(rows, func(i, j int) bool { return rows[i].CreatedAt > rows[j].CreatedAt })
+	sort.Slice(rows, func(i, j int) bool {
+		if rows[i].CreatedAt != rows[j].CreatedAt {
+			return rows[i].CreatedAt > rows[j].CreatedAt
+		}
+		return rows[i].ID < rows[j].ID
+	})
 	return rows
 }
 

@@ -183,7 +183,7 @@ export function Header({
         <h1>{title}</h1>
         {sub && <p>{sub}</p>}
       </div>
-      {children}
+      {children && <div className="page-heading-actions">{children}</div>}
     </div>
   );
 }
@@ -295,15 +295,25 @@ export function Table({
   headers,
   labels,
   rows,
+  rowKeys,
+  onReorder,
+  dragDisabled = false,
   loading = false,
   error = "",
 }: {
   headers: React.ReactNode[];
   labels?: string[];
   rows: React.ReactNode[][];
+  rowKeys?: string[];
+  onReorder?: (fromIndex: number, toIndex: number) => void;
+  dragDisabled?: boolean;
   loading?: boolean;
   error?: string;
 }) {
+  const dragFromRef = useRef<number | null>(null);
+  const [dragFrom, setDragFrom] = useState<number | null>(null);
+  const [dragOver, setDragOver] = useState<number | null>(null);
+  const canDrag = !!onReorder && !dragDisabled && rows.length > 1;
   const cellLabel = (index: number): string => {
     if (labels && typeof labels[index] === "string") return labels[index];
     const h = headers[index];
@@ -320,18 +330,95 @@ export function Table({
           </tr>
         </thead>
         <tbody>
-          {rows.map((cells, i) => (
-            <tr key={i}>
-              {cells.map((c, j) => {
-                const label = cellLabel(j);
-                return (
-                  <td key={j} data-label={label || undefined}>
-                    {c}
-                  </td>
-                );
-              })}
-            </tr>
-          ))}
+          {rows.map((cells, i) => {
+            const rowClass = canDrag
+              ? [
+                  "row-draggable",
+                  dragFrom === i ? "row-dragging" : "",
+                  dragOver === i && dragFrom !== null && dragFrom !== i
+                    ? "row-drag-over"
+                    : "",
+                ]
+                  .filter(Boolean)
+                  .join(" ")
+              : undefined;
+            return (
+              <tr
+                key={rowKeys?.[i] ?? i}
+                draggable={canDrag}
+                className={rowClass}
+                onDragStart={(e) => {
+                  if (!canDrag) return;
+                  const target = e.target as HTMLElement | null;
+                  if (
+                    target &&
+                    target.closest("button, a, input, select, textarea")
+                  ) {
+                    e.preventDefault();
+                    return;
+                  }
+                  dragFromRef.current = i;
+                  setDragFrom(i);
+                  setDragOver(i);
+                  e.dataTransfer.effectAllowed = "move";
+                  try {
+                    e.dataTransfer.setData("text/plain", String(i));
+                  } catch {
+                    // Some synthetic drag events omit mutable dataTransfer.
+                  }
+                }}
+                onDragOver={(e) => {
+                  if (!canDrag) return;
+                  e.preventDefault();
+                  e.dataTransfer.dropEffect = "move";
+                  if (dragFromRef.current !== null && dragOver !== i) {
+                    setDragOver(i);
+                  }
+                }}
+                onDrop={(e) => {
+                  if (!canDrag) return;
+                  e.preventDefault();
+                  let from = dragFromRef.current;
+                  if (from === null) {
+                    try {
+                      const raw = e.dataTransfer.getData("text/plain");
+                      if (raw !== "") {
+                        const parsed = Number(raw);
+                        if (Number.isInteger(parsed)) from = parsed;
+                      }
+                    } catch {
+                      // Ignore unreadable dataTransfer.
+                    }
+                  }
+                  dragFromRef.current = null;
+                  setDragFrom(null);
+                  setDragOver(null);
+                  if (
+                    from !== null &&
+                    from >= 0 &&
+                    from < rows.length &&
+                    from !== i
+                  ) {
+                    onReorder?.(from, i);
+                  }
+                }}
+                onDragEnd={() => {
+                  dragFromRef.current = null;
+                  setDragFrom(null);
+                  setDragOver(null);
+                }}
+              >
+                {cells.map((c, j) => {
+                  const label = cellLabel(j);
+                  return (
+                    <td key={j} data-label={label || undefined}>
+                      {c}
+                    </td>
+                  );
+                })}
+              </tr>
+            );
+          })}
         </tbody>
       </table>
       {!rows.length && (loading ? <Loading /> : error ? null : <Empty />)}

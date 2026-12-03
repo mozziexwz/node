@@ -1108,7 +1108,12 @@ func (a *App) adminUsers(w http.ResponseWriter, r *http.Request) {
 		Fail(w, 500, "数据库读取失败")
 		return
 	}
-	sort.Slice(users, func(i, j int) bool { return users[i].CreatedAt > users[j].CreatedAt })
+	sort.Slice(users, func(i, j int) bool {
+		if users[i].CreatedAt != users[j].CreatedAt {
+			return users[i].CreatedAt > users[j].CreatedAt
+		}
+		return users[i].ID < users[j].ID
+	})
 	WriteJSON(w, 200, map[string]any{"users": users})
 }
 func (a *App) adminUser(w http.ResponseWriter, r *http.Request) {
@@ -1480,7 +1485,12 @@ func (a *App) invitations(w http.ResponseWriter, r *http.Request) {
 			Fail(w, 500, "数据库读取失败")
 			return
 		}
-		sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt > out[j].CreatedAt })
+		sort.Slice(out, func(i, j int) bool {
+			if out[i].CreatedAt != out[j].CreatedAt {
+				return out[i].CreatedAt > out[j].CreatedAt
+			}
+			return out[i].ID < out[j].ID
+		})
 		WriteJSON(w, 200, map[string]any{"invitations": out})
 		return
 	}

@@ -60,6 +60,7 @@ type RelayAgent struct {
 	EnrollmentRetryHash   string `json:"enrollmentRetryHash,omitempty"`
 	EnrollmentRetryUntil  int64  `json:"enrollmentRetryUntil,omitempty"`
 	EnrollmentSealedToken string `json:"enrollmentSealedToken,omitempty"`
+	Order                 int    `json:"order,omitempty"`
 }
 type RouteStage struct {
 	AgentIDs  []string `json:"agentIds"`
@@ -638,6 +639,20 @@ func orderedRoutes(s *State) []Route {
 	return routes
 }
 
+func orderedRelayAgents(s *State) []RelayAgent {
+	agents := ListDocs[RelayAgent](s, "relay_agents")
+	sort.Slice(agents, func(i, j int) bool {
+		if agents[i].Order != agents[j].Order {
+			return agents[i].Order < agents[j].Order
+		}
+		if agents[i].Name != agents[j].Name {
+			return agents[i].Name < agents[j].Name
+		}
+		return agents[i].ID < agents[j].ID
+	})
+	return agents
+}
+
 func routeLevel(level int) int { return entitlementLevel(level) }
 func userCanUseRoute(user *User, route Route) bool {
 	return user != nil && entitlementLevel(user.Level) >= routeLevel(route.Level)
@@ -696,6 +711,7 @@ func (a *App) RegisterRelay(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/user/probe", a.relayProbeView)
 	mux.HandleFunc("GET /api/admin/relay-agents", a.relayAgents)
 	mux.HandleFunc("POST /api/admin/relay-agents", a.relaySaveAgent)
+	mux.HandleFunc("PUT /api/admin/relay-agents/order", a.relayReorderAgents)
 	mux.HandleFunc("PUT /api/admin/relay-agents/{id}", a.relaySaveAgent)
 	mux.HandleFunc("DELETE /api/admin/relay-agents/{id}", a.relayDeleteAgent)
 	mux.HandleFunc("POST /api/admin/relay-agents/{id}/enrollment", a.relayRenewEnrollment)
@@ -703,6 +719,7 @@ func (a *App) RegisterRelay(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/admin/relay-agents/{id}/archive", a.relayArchiveAgent)
 	mux.HandleFunc("GET /api/admin/routes", a.relayRoutes)
 	mux.HandleFunc("POST /api/admin/routes", a.relaySaveRoute)
+	mux.HandleFunc("PUT /api/admin/routes/order", a.relayReorderRoutes)
 	mux.HandleFunc("PUT /api/admin/routes/{id}", a.relaySaveRoute)
 	mux.HandleFunc("DELETE /api/admin/routes/{id}", a.relayDeleteRoute)
 	mux.HandleFunc("POST /api/admin/routes/{id}/move", a.relayMoveRoute)
@@ -814,7 +831,7 @@ func (a *App) relayAgents(w http.ResponseWriter, r *http.Request) {
 	var upgradeMeta map[string]any
 	now := time.Now().UnixMilli()
 	err := a.Store.View(func(s *State) error {
-		for _, agent := range ListDocs[RelayAgent](s, "relay_agents") {
+		for _, agent := range orderedRelayAgents(s) {
 			if agent.Archived && r.URL.Query().Get("includeArchived") != "1" {
 				continue
 			}
@@ -947,9 +964,14 @@ func (a *App) relaySaveAgent(w http.ResponseWriter, r *http.Request) {
 			in.KeepLastConfirmed, in.ReconcileState, in.ControlStatus, in.AccountingDegraded = old.KeepLastConfirmed, old.ReconcileState, old.ControlStatus, old.AccountingDegraded
 			// An administrator's own enable or disable replaces the restore's.
 			in.RestoreFrozen = old.RestoreFrozen && in.Enabled == old.Enabled
+			in.Order = old.Order
 		} else {
 			in.ID = commerceID()
 			in.Archived = false
+			in.Order = 1
+			for _, existing := range ListDocs[RelayAgent](s, "relay_agents") {
+				in.Order = max(in.Order, existing.Order+1)
+			}
 			clearRelayEnrollmentRetry(&in)
 			control, found := LoadDoc[RelayV2Control](s, "relay_v2_control", "default")
 			if !found {
@@ -981,6 +1003,50 @@ func (a *App) relaySaveAgent(w http.ResponseWriter, r *http.Request) {
 	in.EnrollmentHash = ""
 	clearRelayEnrollmentRetry(&in)
 	WriteJSON(w, 200, map[string]any{"agent": in, "enrollmentToken": enrollment, "installArgs": a.relayInstallationInstructions()})
+}
+
+func (a *App) relayReorderAgents(w http.ResponseWriter, r *http.Request) {
+	if _, err := a.Admin(r); err != nil {
+		commerceError(w, 403, err)
+		return
+	}
+	var in struct {
+		IDs []string `json:"ids"`
+	}
+	if err := Decode(r, &in); err != nil {
+		commerceError(w, 400, errors.New("请提供有效的排序 ID 列表"))
+		return
+	}
+	var finalIDs []string
+	err := a.Store.Update(func(s *State) error {
+		ordered, ids, err := applyCustomOrder(
+			orderedRelayAgents(s),
+			in.IDs,
+			func(agent RelayAgent) string { return agent.ID },
+			func(agent *RelayAgent, order int) { agent.Order = order },
+			"排序列表包含无效或已删除的节点",
+		)
+		if err != nil {
+			return err
+		}
+		for _, agent := range ordered {
+			if err := SaveDoc(s, "relay_agents", agent.ID, agent); err != nil {
+				return err
+			}
+		}
+		finalIDs = ids
+		return nil
+	})
+	if err != nil {
+		var inputErr orderInputError
+		if errors.As(err, &inputErr) {
+			commerceError(w, 400, err)
+			return
+		}
+		commerceError(w, 500, err)
+		return
+	}
+	WriteJSON(w, 200, map[string]any{"ok": true, "ids": finalIDs})
 }
 
 func (a *App) relayInstallationInstructions() map[string]any {
@@ -1218,6 +1284,50 @@ func (a *App) relayMoveRoute(w http.ResponseWriter, r *http.Request) {
 	WriteJSON(w, 200, moved)
 }
 
+func (a *App) relayReorderRoutes(w http.ResponseWriter, r *http.Request) {
+	if _, err := a.Admin(r); err != nil {
+		commerceError(w, 403, err)
+		return
+	}
+	var in struct {
+		IDs []string `json:"ids"`
+	}
+	if err := Decode(r, &in); err != nil {
+		commerceError(w, 400, errors.New("请提供有效的排序 ID 列表"))
+		return
+	}
+	var finalIDs []string
+	err := a.Store.Update(func(s *State) error {
+		ordered, ids, err := applyCustomOrder(
+			orderedRoutes(s),
+			in.IDs,
+			func(route Route) string { return route.ID },
+			func(route *Route, order int) { route.Order = order },
+			"排序列表包含无效或已删除的线路",
+		)
+		if err != nil {
+			return err
+		}
+		for _, route := range ordered {
+			if err := SaveDoc(s, "routes", route.ID, route); err != nil {
+				return err
+			}
+		}
+		finalIDs = ids
+		return nil
+	})
+	if err != nil {
+		var inputErr orderInputError
+		if errors.As(err, &inputErr) {
+			commerceError(w, 400, err)
+			return
+		}
+		commerceError(w, 500, err)
+		return
+	}
+	WriteJSON(w, 200, map[string]any{"ok": true, "ids": finalIDs})
+}
+
 func (a *App) relayPurgeRouteRules(w http.ResponseWriter, r *http.Request) {
 	admin, err := a.Admin(r)
 	if err != nil {
@@ -1336,7 +1446,12 @@ func (a *App) relayUserRules(w http.ResponseWriter, r *http.Request) {
 		commerceError(w, 500, err)
 		return
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt > out[j].CreatedAt })
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].CreatedAt != out[j].CreatedAt {
+			return out[i].CreatedAt > out[j].CreatedAt
+		}
+		return out[i].ID < out[j].ID
+	})
 	WriteJSON(w, 200, map[string]any{
 		"rules":            out,
 		"userRateMbps":     userRate,

@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -280,11 +281,56 @@ func SaveDoc(s *State, collection, id string, v any) error {
 func DeleteDoc(s *State, collection, id string) { delete(s.Docs[collection], id) }
 
 func ListDocs[T any](s *State, collection string) []T {
-	items := make([]T, 0, len(s.Docs[collection]))
-	for id := range s.Docs[collection] {
+	docs := s.Docs[collection]
+	ids := make([]string, 0, len(docs))
+	for id := range docs {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	items := make([]T, 0, len(ids))
+	for _, id := range ids {
 		if v, ok := LoadDoc[T](s, collection, id); ok {
 			items = append(items, v)
 		}
 	}
 	return items
+}
+
+type orderInputError struct{ msg string }
+
+func (e orderInputError) Error() string { return e.msg }
+
+func applyCustomOrder[T any](items []T, ids []string, getID func(T) string, setOrder func(*T, int), notFoundMsg string) ([]T, []string, error) {
+	if len(ids) == 0 {
+		return nil, nil, orderInputError{msg: "请提供有效的排序 ID 列表"}
+	}
+	byID := make(map[string]T, len(items))
+	for _, item := range items {
+		byID[getID(item)] = item
+	}
+	seen := make(map[string]bool, len(ids))
+	ordered := make([]T, 0, len(items))
+	for _, raw := range ids {
+		id := strings.TrimSpace(raw)
+		if id == "" || seen[id] {
+			return nil, nil, orderInputError{msg: "排序列表包含无效或重复的 ID"}
+		}
+		item, ok := byID[id]
+		if !ok {
+			return nil, nil, orderInputError{msg: notFoundMsg}
+		}
+		seen[id] = true
+		ordered = append(ordered, item)
+	}
+	for _, item := range items {
+		if !seen[getID(item)] {
+			ordered = append(ordered, item)
+		}
+	}
+	finalIDs := make([]string, len(ordered))
+	for i := range ordered {
+		setOrder(&ordered[i], i+1)
+		finalIDs[i] = getID(ordered[i])
+	}
+	return ordered, finalIDs, nil
 }

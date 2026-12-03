@@ -543,7 +543,12 @@ func (a *App) commercePlans(w http.ResponseWriter, r *http.Request) {
 		commerceError(w, 500, err)
 		return
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt < out[j].CreatedAt })
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].CreatedAt != out[j].CreatedAt {
+			return out[i].CreatedAt < out[j].CreatedAt
+		}
+		return out[i].ID < out[j].ID
+	})
 	WriteJSON(w, 200, map[string]any{"plans": out, "purchasedCounts": purchasedCounts, "purchaseRequireVerifiedEmail": requireVerifiedEmail})
 }
 func (a *App) commerceSavePlan(w http.ResponseWriter, r *http.Request) {
@@ -681,7 +686,12 @@ func (a *App) commerceWallet(w http.ResponseWriter, r *http.Request) {
 		commerceError(w, 500, err)
 		return
 	}
-	sort.Slice(entries, func(i, j int) bool { return entries[i].CreatedAt > entries[j].CreatedAt })
+	sort.Slice(entries, func(i, j int) bool {
+		if entries[i].CreatedAt != entries[j].CreatedAt {
+			return entries[i].CreatedAt > entries[j].CreatedAt
+		}
+		return entries[i].ID < entries[j].ID
+	})
 	WriteJSON(w, 200, map[string]any{"balanceCents": u.BalanceCents, "ledger": entries})
 }
 func (a *App) commerceRedeem(w http.ResponseWriter, r *http.Request) {
@@ -803,6 +813,12 @@ func (a *App) commerceCards(w http.ResponseWriter, r *http.Request) {
 		commerceError(w, 500, err)
 		return
 	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].CreatedAt != out[j].CreatedAt {
+			return out[i].CreatedAt > out[j].CreatedAt
+		}
+		return out[i].ID < out[j].ID
+	})
 	WriteJSON(w, 200, map[string]any{"cards": out})
 }
 func (a *App) commerceGenerateCards(w http.ResponseWriter, r *http.Request) {
@@ -949,7 +965,12 @@ func (a *App) commerceOrders(w http.ResponseWriter, r *http.Request) {
 		commerceError(w, 500, err)
 		return
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt > out[j].CreatedAt })
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].CreatedAt != out[j].CreatedAt {
+			return out[i].CreatedAt > out[j].CreatedAt
+		}
+		return out[i].ID < out[j].ID
+	})
 	WriteJSON(w, 200, map[string]any{"orders": out})
 }
 

@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Plus, ArrowUp, ArrowDown, X } from "lucide-react";
+import { Plus, ArrowUp, ArrowDown, GripVertical, X } from "lucide-react";
 import { api, post, array, RecordData } from "./api";
 import { clearPageFilter, peekPageFilter } from "./navigation";
 import {
@@ -252,13 +252,26 @@ export function RouteBuilder() {
     );
   const [editing, setEditing] = useState<RecordData | null>(null);
   const [message, setMessage] = useState("");
+  const [orderedIds, setOrderedIds] = useState<string[] | null>(null);
+  const [reordering, setReordering] = useState(false);
   const [search, setSearch] = useState(() => peekPageFilter("routes")?.q || "");
   useEffect(() => {
     clearPageFilter("routes");
   }, []);
+  useEffect(() => {
+    setOrderedIds(null);
+  }, [data]);
+  const orderedRoutesList = orderedIds
+    ? [
+        ...orderedIds
+          .map((id) => routes.find((r) => String(r.id) === id))
+          .filter((r): r is RecordData => Boolean(r)),
+        ...routes.filter((r) => !orderedIds.includes(String(r.id))),
+      ]
+    : routes;
   const nodeName = (id: string) =>
     nodes.find((node) => node.id === id)?.name || "节点不可用";
-  const filteredRoutes = routes.filter((r) => {
+  const filteredRoutes = orderedRoutesList.filter((r) => {
     const q = search.trim().toLowerCase();
     if (!q) return true;
     const chainNames = [
@@ -270,6 +283,26 @@ export function RouteBuilder() {
     ].join(" ");
     return `${r.name} ${r.id} ${chainNames}`.toLowerCase().includes(q);
   });
+  const canDragReorder = !search.trim() && !reordering;
+  async function handleReorder(fromIndex: number, toIndex: number) {
+    if (!canDragReorder || fromIndex === toIndex) return;
+    const next = filteredRoutes.slice();
+    const [moved] = next.splice(fromIndex, 1);
+    next.splice(toIndex, 0, moved);
+    const ids = next.map((r) => String(r.id));
+    setOrderedIds(ids);
+    setReordering(true);
+    setMessage("");
+    try {
+      await post("/api/admin/routes/order", { ids }, "PUT");
+      reload();
+    } catch (e) {
+      setOrderedIds(null);
+      setMessage((e as Error).message);
+    } finally {
+      setReordering(false);
+    }
+  }
   function open(route?: RecordData) {
     setEditing(
       route
@@ -391,7 +424,10 @@ export function RouteBuilder() {
   }
   return (
     <>
-      <Header title="隧道管理" sub="先新增节点，再创建端口中转或多级隧道。">
+      <Header
+        title="隧道管理"
+        sub="先新增节点，再创建端口中转或多级隧道；支持拖动行或上下按钮调整顺序。"
+      >
         <Button primary onClick={() => open()} disabled={!nodes.length}>
           <Plus size={16} />
           新增隧道
@@ -426,6 +462,9 @@ export function RouteBuilder() {
         <Table
           loading={loading}
           error={error}
+          rowKeys={filteredRoutes.map((r) => String(r.id))}
+          onReorder={(from, to) => void handleReorder(from, to)}
+          dragDisabled={!canDragReorder}
           headers={[
             "隧道",
             "权益等级",
@@ -437,7 +476,14 @@ export function RouteBuilder() {
             "操作",
           ]}
           rows={filteredRoutes.map((route, index) => [
-            route.name,
+            <span className="drag-name">
+              <GripVertical
+                size={14}
+                aria-hidden="true"
+                className={`drag-handle${!canDragReorder || filteredRoutes.length < 2 ? " disabled" : ""}`}
+              />
+              <span>{route.name}</span>
+            </span>,
             <Badge>L{Math.max(1, Number(route.level) || 1)}</Badge>,
             route.type === "port_forward" ? "端口中转" : "隧道中转",
             nodeName(route.entryAgentId),

@@ -121,7 +121,12 @@ func (t *TaskService) adminRelayCodes(w http.ResponseWriter, r *http.Request) {
 			}
 			deletions = append(deletions, relayCodeDeletionRow{ID: event.ID, CreatedAt: event.CreatedAt, OwnerEmail: owner, CodeTail: event.CodeTail, Reason: event.Reason, Actor: relayCodeActor(s, event.Actor)})
 		}
-		sort.Slice(deletions, func(i, j int) bool { return deletions[i].CreatedAt > deletions[j].CreatedAt })
+		sort.Slice(deletions, func(i, j int) bool {
+			if deletions[i].CreatedAt != deletions[j].CreatedAt {
+				return deletions[i].CreatedAt > deletions[j].CreatedAt
+			}
+			return deletions[i].ID < deletions[j].ID
+		})
 		if len(deletions) > 500 {
 			deletions = deletions[:500]
 		}

@@ -80,6 +80,7 @@ type ExecutorRecord struct {
 	// RelayPriority "preferred" gets relay installs first ("" = normal).
 	RelayPushEnabled bool   `json:"relayPushEnabled"`
 	RelayPriority    string `json:"relayPriority,omitempty"`
+	Order            int    `json:"order,omitempty"`
 	// ActiveTasks is computed for the admin list only.
 	ActiveTasks int `json:"activeTasks,omitempty"`
 }
@@ -188,6 +189,7 @@ func (t *TaskService) Register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/admin/tasks", t.adminTasks)
 	mux.HandleFunc("GET /api/admin/executors", t.listExecutors)
 	mux.HandleFunc("POST /api/admin/executors", t.addExecutor)
+	mux.HandleFunc("PUT /api/admin/executors/order", t.reorderExecutors)
 	mux.HandleFunc("PATCH /api/admin/executors/{id}", t.editExecutor)
 	mux.HandleFunc("POST /api/admin/executors/{id}/enrollment", t.renewExecutor)
 	mux.HandleFunc("DELETE /api/admin/executors/{id}", t.deleteExecutor)
@@ -938,7 +940,12 @@ func (t *TaskService) list(w http.ResponseWriter, r *http.Request) {
 		}
 		return nil
 	})
-	sort.Slice(rows, func(i, j int) bool { return rows[i].CreatedAt > rows[j].CreatedAt })
+	sort.Slice(rows, func(i, j int) bool {
+		if rows[i].CreatedAt != rows[j].CreatedAt {
+			return rows[i].CreatedAt > rows[j].CreatedAt
+		}
+		return rows[i].ID < rows[j].ID
+	})
 	t.mu.Lock()
 	for i := range rows {
 		c, ok := t.configs[rows[i].ID]
@@ -1048,7 +1055,12 @@ func (t *TaskService) adminTasks(w http.ResponseWriter, r *http.Request) {
 		rows[i].ConfigAvailable = rows[i].UserID == u.ID && ok && c.UserID == u.ID && time.Now().Before(c.Expires)
 	}
 	t.mu.Unlock()
-	sort.Slice(rows, func(i, j int) bool { return rows[i].CreatedAt > rows[j].CreatedAt })
+	sort.Slice(rows, func(i, j int) bool {
+		if rows[i].CreatedAt != rows[j].CreatedAt {
+			return rows[i].CreatedAt > rows[j].CreatedAt
+		}
+		return rows[i].ID < rows[j].ID
+	})
 	WriteJSON(w, 200, map[string]any{"tasks": rows})
 }
 
@@ -1721,6 +1733,23 @@ func cleanTaskHealth(in *executor.Health) *executor.Health {
 	return &executor.Health{Service: clean(in.Service), LocalSelfTest: clean(in.LocalSelfTest), PublicTCP: clean(in.PublicTCP), PublicUDP: udp, Game: clean(in.Game), BBR: bbr, Fail2ban: guard}
 }
 
+func orderedExecutors(s *State) []ExecutorRecord {
+	rows := ListDocs[ExecutorRecord](s, "executors")
+	sort.Slice(rows, func(i, j int) bool {
+		if rows[i].Order != rows[j].Order {
+			return rows[i].Order < rows[j].Order
+		}
+		if rows[i].CreatedAt != rows[j].CreatedAt {
+			return rows[i].CreatedAt < rows[j].CreatedAt
+		}
+		if rows[i].Name != rows[j].Name {
+			return rows[i].Name < rows[j].Name
+		}
+		return rows[i].ID < rows[j].ID
+	})
+	return rows
+}
+
 func (t *TaskService) listExecutors(w http.ResponseWriter, r *http.Request) {
 	if _, err := t.app.Admin(r); err != nil {
 		Fail(w, 403, "需要管理员权限")
@@ -1737,7 +1766,7 @@ func (t *TaskService) listExecutors(w http.ResponseWriter, r *http.Request) {
 	out := []executorAdminView{}
 	var upgradeMeta map[string]any
 	_ = t.app.Store.View(func(s *State) error {
-		rows = ListDocs[ExecutorRecord](s, "executors")
+		rows = orderedExecutors(s)
 		t.mu.Lock()
 		for i := range rows {
 			rows[i].TokenHash = ""
@@ -1776,13 +1805,63 @@ func (t *TaskService) addExecutor(w http.ResponseWriter, r *http.Request) {
 	token := ID() + ID()
 	sum := sha256.Sum256([]byte(token))
 	a := ExecutorRecord{ID: ID(), Name: in.Name, Status: "active", TokenHash: hex.EncodeToString(sum[:]), CreatedAt: time.Now().UnixMilli()}
-	if err := t.app.Store.Update(func(s *State) error { return SaveDoc(s, "executors", a.ID, a) }); err != nil {
+	if err := t.app.Store.Update(func(s *State) error {
+		a.Order = 1
+		for _, existing := range ListDocs[ExecutorRecord](s, "executors") {
+			a.Order = max(a.Order, existing.Order+1)
+		}
+		return SaveDoc(s, "executors", a.ID, a)
+	}); err != nil {
 		Fail(w, 500, "保存执行机失败")
 		return
 	}
 	a.TokenHash = ""
 	w.Header().Set("Cache-Control", "no-store")
 	WriteJSON(w, 201, map[string]any{"executor": a, "token": token})
+}
+
+func (t *TaskService) reorderExecutors(w http.ResponseWriter, r *http.Request) {
+	if _, err := t.app.Admin(r); err != nil {
+		Fail(w, 403, "需要管理员权限")
+		return
+	}
+	var in struct {
+		IDs []string `json:"ids"`
+	}
+	if err := Decode(r, &in); err != nil {
+		Fail(w, 400, "请提供有效的排序 ID 列表")
+		return
+	}
+	var finalIDs []string
+	err := t.app.Store.Update(func(s *State) error {
+		ordered, ids, err := applyCustomOrder(
+			orderedExecutors(s),
+			in.IDs,
+			func(exec ExecutorRecord) string { return exec.ID },
+			func(exec *ExecutorRecord, order int) { exec.Order = order },
+			"排序列表包含无效或已删除的执行机",
+		)
+		if err != nil {
+			return err
+		}
+		for _, exec := range ordered {
+			if err := SaveDoc(s, "executors", exec.ID, exec); err != nil {
+				return err
+			}
+		}
+		finalIDs = ids
+		return nil
+	})
+	if err != nil {
+		var inputErr orderInputError
+		if errors.As(err, &inputErr) {
+			Fail(w, 400, err.Error())
+			return
+		}
+		Fail(w, 500, "保存执行机排序失败")
+		return
+	}
+	WriteJSON(w, 200, map[string]any{"ok": true, "ids": finalIDs})
 }
 func (t *TaskService) renewExecutor(w http.ResponseWriter, r *http.Request) {
 	if _, err := t.app.Admin(r); err != nil {
