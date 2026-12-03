@@ -103,6 +103,8 @@ func (s *runtimeState) runV2UpgradeLoop(ctx context.Context, instanceID string) 
 	awaitingReqID := ""
 	awaitingTarget := ""
 	uncertainTrigger := false
+	pendingErrReqID := ""
+	pendingErrMsg := ""
 	reportedStartup := false
 	lastLocalKey := ""
 	var lastPoll time.Time
@@ -137,35 +139,36 @@ func (s *runtimeState) runV2UpgradeLoop(ctx context.Context, instanceID string) 
 		localSt := readLocal()
 		curLocalKey := relayLocalStatusKey(localSt)
 
-		// If the previous trigger returned an uncertain receipt (e.g. EOF or
-		// garbled reply after write) and no status file exists yet, retry
-		// idempotently with the same requestId before declaring failure.
-		if awaitingReqID != "" && uncertainTrigger {
-			if localSt != nil && localSt.RequestID == awaitingReqID {
-				uncertainTrigger = false
-			} else if awaitingTarget != "" && !frozen && !degraded {
-				_, retryErr := agentupdater.Trigger(ctx, cfg.UpdaterSocket, agentupdater.TriggerRequest{
-					RequestID:      awaitingReqID,
-					TargetVersion:  awaitingTarget,
+		// Deliver any unacknowledged definite TriggerError until panel confirms.
+		if pendingErrReqID != "" {
+			if localSt != nil && localSt.RequestID == pendingErrReqID &&
+				(localSt.State == agentupdater.StateDownloading || localSt.State == agentupdater.StateInstalling || localSt.State == agentupdater.StateInstalled) {
+				pendingErrReqID, pendingErrMsg = "", ""
+			} else {
+				_, ok := callV2UpgradeSync(ctx, cfg, token, relayUpgradeSyncRequest{
+					AgentID:        agentID,
+					InstanceID:     instanceID,
 					RunningVersion: cfg.Version,
+					RequestID:      pendingErrReqID,
+					TriggerError:   pendingErrMsg,
+					LocalStatus:    localSt,
 				})
-				localSt = readLocal()
-				curLocalKey = relayLocalStatusKey(localSt)
-				if retryErr == nil || (localSt != nil && localSt.RequestID == awaitingReqID) {
-					uncertainTrigger = false
-				} else if agentupdater.IsDefiniteTriggerRejection(retryErr) && agentupdater.TriggerRejectionCode(retryErr) != "updater_busy" {
-					log.Printf("relay upgrade %s definitely rejected on idempotent retry: %v", awaitingReqID, retryErr)
-					_, _ = callV2UpgradeSync(ctx, cfg, token, relayUpgradeSyncRequest{
-						AgentID:        agentID,
-						InstanceID:     instanceID,
-						RunningVersion: cfg.Version,
-						RequestID:      awaitingReqID,
-						TriggerError:   retryErr.Error(),
-						LocalStatus:    localSt,
-					})
-					awaitingReqID, awaitingTarget, uncertainTrigger = "", "", false
+				if ok {
+					reportedStartup = true
+					lastLocalKey = curLocalKey
+					lastPoll = time.Now()
+					pendingErrReqID, pendingErrMsg = "", ""
+				} else {
+					if !waitRelayUpgradeWake(ctx, wake, relayActiveUpgradeSyncInterval) {
+						return
+					}
+					continue
 				}
 			}
+		}
+
+		if awaitingReqID != "" && localSt != nil && localSt.RequestID == awaitingReqID {
+			uncertainTrigger = false
 		}
 
 		// Avoid extra control-plane traffic when completely idle: sync once at
@@ -185,11 +188,16 @@ func (s *runtimeState) runV2UpgradeLoop(ctx context.Context, instanceID string) 
 			continue
 		}
 
+		// ALWAYS query the control plane BEFORE any uncertain-trigger retry.
+		// Passing ClaimInstall: uncertainTrigger asks the panel to re-confirm
+		// install authority (returns InstallApproved=false if timeout_unknown).
+		reclaim := awaitingReqID != "" && uncertainTrigger && !frozen && !degraded
 		resp, ok := callV2UpgradeSync(ctx, cfg, token, relayUpgradeSyncRequest{
 			AgentID:        agentID,
 			InstanceID:     instanceID,
 			RunningVersion: cfg.Version,
 			RequestID:      awaitingReqID,
+			ClaimInstall:   reclaim,
 			LocalStatus:    localSt,
 		})
 		if ok {
@@ -202,13 +210,43 @@ func (s *runtimeState) runV2UpgradeLoop(ctx context.Context, instanceID string) 
 			pending = resp.Pending
 			if awaitingReqID != "" {
 				localFailed := localSt != nil && localSt.RequestID == awaitingReqID && localSt.State == agentupdater.StateFailed
-				if localFailed || resp.State == "failed" || resp.State == "cancelled" || resp.State == "succeeded" || resp.State == "" {
+				switch {
+				case localFailed || resp.State == "failed" || resp.State == "cancelled" || resp.State == "succeeded" || resp.State == "":
 					awaitingReqID, awaitingTarget, uncertainTrigger = "", "", false
+				case resp.State == "timeout_unknown":
+					// Panel entered timeout_unknown: stop retrying updater, keep
+					// reporting status until resolved.
+					uncertainTrigger = false
+				case (resp.State == "installing" || resp.State == "downloading") && uncertainTrigger && resp.InstallApproved && awaitingTarget != "" && !frozen && !degraded && (localSt == nil || localSt.RequestID != awaitingReqID):
+					_, retryErr := agentupdater.Trigger(ctx, cfg.UpdaterSocket, agentupdater.TriggerRequest{
+						RequestID:      awaitingReqID,
+						TargetVersion:  awaitingTarget,
+						RunningVersion: cfg.Version,
+					})
+					postSt := readLocal()
+					if retryErr == nil || (postSt != nil && postSt.RequestID == awaitingReqID) {
+						uncertainTrigger = false
+					} else if agentupdater.IsDefiniteTriggerRejection(retryErr) && agentupdater.TriggerRejectionCode(retryErr) != "updater_busy" {
+						log.Printf("relay upgrade %s definitely rejected on idempotent retry: %v", awaitingReqID, retryErr)
+						reqID := awaitingReqID
+						awaitingReqID, awaitingTarget, uncertainTrigger = "", "", false
+						if _, repOK := callV2UpgradeSync(ctx, cfg, token, relayUpgradeSyncRequest{
+							AgentID:        agentID,
+							InstanceID:     instanceID,
+							RunningVersion: cfg.Version,
+							RequestID:      reqID,
+							TriggerError:   retryErr.Error(),
+							LocalStatus:    postSt,
+						}); !repOK {
+							pendingErrReqID = reqID
+							pendingErrMsg = retryErr.Error()
+						}
+					}
 				}
 			}
 		}
 
-		if ok && resp.Command != nil && !frozen && !degraded {
+		if ok && resp.Command != nil && !frozen && !degraded && pendingErrReqID == "" {
 			cmd := resp.Command
 			alreadyDone := localSt != nil && localSt.RequestID == cmd.RequestID &&
 				(localSt.State == agentupdater.StateInstalled || localSt.State == agentupdater.StateFailed)
@@ -234,16 +272,19 @@ func (s *runtimeState) runV2UpgradeLoop(ctx context.Context, instanceID string) 
 							agentupdater.TriggerRejectionCode(err) != "updater_busy" &&
 							(postSt == nil || postSt.RequestID != cmd.RequestID) {
 							log.Printf("relay upgrade trigger rejected (%s): %v", cmd.RequestID, err)
-							_, _ = callV2UpgradeSync(ctx, cfg, token, relayUpgradeSyncRequest{
+							if _, repOK := callV2UpgradeSync(ctx, cfg, token, relayUpgradeSyncRequest{
 								AgentID:        agentID,
 								InstanceID:     instanceID,
 								RunningVersion: cfg.Version,
 								RequestID:      cmd.RequestID,
 								TriggerError:   err.Error(),
 								LocalStatus:    postSt,
-							})
+							}); !repOK {
+								pendingErrReqID = cmd.RequestID
+								pendingErrMsg = err.Error()
+							}
 						} else {
-							log.Printf("relay upgrade trigger uncertain (%s), keeping requestId for idempotent monitoring: %v", cmd.RequestID, err)
+							log.Printf("relay upgrade trigger uncertain (%s), keeping requestId for panel-gated retry: %v", cmd.RequestID, err)
 							awaitingReqID, awaitingTarget, uncertainTrigger = cmd.RequestID, cmd.TargetVersion, true
 						}
 					} else {
@@ -254,7 +295,7 @@ func (s *runtimeState) runV2UpgradeLoop(ctx context.Context, instanceID string) 
 		}
 
 		wait := relayIdleUpgradeSyncInterval
-		if !reportedStartup || pending || awaitingReqID != "" {
+		if !reportedStartup || pending || awaitingReqID != "" || pendingErrReqID != "" {
 			wait = relayActiveUpgradeSyncInterval
 		}
 		if !waitRelayUpgradeWake(ctx, wake, wait) {
