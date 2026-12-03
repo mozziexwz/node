@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { GripVertical, Plus } from "lucide-react";
+import { Plus } from "lucide-react";
 import { api, post, array, download, copyText, RecordData } from "./api";
 import { clearPageFilter, peekPageFilter, setPageFilter } from "./navigation";
 import {
@@ -42,6 +42,7 @@ import {
   Check,
   Notice,
   Table,
+  DragHandle,
   Modal,
   Badge,
   ConfirmModal,
@@ -218,7 +219,7 @@ const schemas: Record<string, Resource> = {
   },
   executors: {
     title: "控制执行机",
-    sub: "固定排序，拖动行可调整顺序。",
+    sub: "固定排序，桌面端可拖动手柄调整顺序。",
     url: "/api/admin/executors",
     key: "executors",
     method: "PATCH",
@@ -263,7 +264,7 @@ const schemas: Record<string, Resource> = {
   },
   agents: {
     title: "节点",
-    sub: "固定排序，拖动行可调整顺序。",
+    sub: "固定排序，桌面端可拖动手柄调整顺序。",
     url: "/api/admin/relay-agents",
     key: "agents",
     fields: [
@@ -430,12 +431,12 @@ export function ResourcePage({
     [upgradeActionBusy, setUpgradeActionBusy] = useState(false),
     [orderedIds, setOrderedIds] = useState<string[] | null>(null),
     [reordering, setReordering] = useState(false);
-  const agentBootstrapCommand = `curl -fsSL --proto '=https' --tlsv1.2 https://raw.githubusercontent.com/mozziexwz/node/v2.20.0/agent.sh -o /tmp/msboost-agent-install.sh && bash /tmp/msboost-agent-install.sh --capability ${kind === "executors" ? "executor" : "relay"} --server '${location.origin}'${kind === "executors" ? "" : " --offline-policy keep_last"}`;
+  const agentBootstrapCommand = `curl -fsSL --proto '=https' --tlsv1.2 https://raw.githubusercontent.com/mozziexwz/node/v2.20.1/agent.sh -o /tmp/msboost-agent-install.sh && bash /tmp/msboost-agent-install.sh --capability ${kind === "executors" ? "executor" : "relay"} --server '${location.origin}'${kind === "executors" ? "" : " --offline-policy keep_last"}`;
   const relayFreshResetCommand = `${agentBootstrapCommand} --fresh-reset --acknowledge-relay-restart`;
   const cleanupRole = kind === "executors" ? "executor" : "relay";
-  const cleanupCommand = `curl -fsSL --proto '=https' --tlsv1.2 https://raw.githubusercontent.com/mozziexwz/node/v2.20.0/deploy/cleanup-agent.sh -o /tmp/msboost-cleanup-agent.sh && bash /tmp/msboost-cleanup-agent.sh --capability ${cleanupRole} --check`;
+  const cleanupCommand = `curl -fsSL --proto '=https' --tlsv1.2 https://raw.githubusercontent.com/mozziexwz/node/v2.20.1/deploy/cleanup-agent.sh -o /tmp/msboost-cleanup-agent.sh && bash /tmp/msboost-cleanup-agent.sh --capability ${cleanupRole} --check`;
   const relayUninstallCommand = (id: string) =>
-    `curl -fsSL --proto '=https' --tlsv1.2 https://raw.githubusercontent.com/mozziexwz/node/v2.20.0/deploy/uninstall-agent.sh -o /tmp/msboost-relay-uninstall.sh && bash /tmp/msboost-relay-uninstall.sh --agent-id '${id}' --server '${location.origin}' --acknowledge-stop`;
+    `curl -fsSL --proto '=https' --tlsv1.2 https://raw.githubusercontent.com/mozziexwz/node/v2.20.1/deploy/uninstall-agent.sh -o /tmp/msboost-relay-uninstall.sh && bash /tmp/msboost-relay-uninstall.sh --agent-id '${id}' --server '${location.origin}' --acknowledge-stop`;
   async function freshResetAgent(row: RecordData) {
     if (
       !confirm(
@@ -775,10 +776,8 @@ export function ResourcePage({
               ...s.columns.map(([key]) =>
                 isAgentKind && key === "name" ? (
                   <span className="drag-name">
-                    <GripVertical
-                      size={14}
-                      aria-hidden="true"
-                      className={`drag-handle${!canReorder || reordering || rows.length < 2 ? " disabled" : ""}`}
+                    <DragHandle
+                      disabled={!canReorder || reordering || rows.length < 2}
                     />
                     <span>{show(row[key], key, row)}</span>
                   </span>
@@ -1308,7 +1307,7 @@ export function ResourcePage({
             </a>
             <a
               className="btn"
-              href="https://github.com/mozziexwz/node/blob/v2.20.0/docs/relay-recovery.md"
+              href="https://github.com/mozziexwz/node/blob/v2.20.1/docs/relay-recovery.md"
               target="_blank"
               rel="noopener noreferrer"
             >
