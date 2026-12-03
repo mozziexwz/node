@@ -101,6 +101,8 @@ func callV2UpgradeSync(ctx context.Context, cfg Config, token string, reqBody re
 
 func (s *runtimeState) runV2UpgradeLoop(ctx context.Context, instanceID string) {
 	awaitingReqID := ""
+	awaitingTarget := ""
+	uncertainTrigger := false
 	reportedStartup := false
 	lastLocalKey := ""
 	var lastPoll time.Time
@@ -123,13 +125,48 @@ func (s *runtimeState) runV2UpgradeLoop(ctx context.Context, instanceID string) 
 			continue
 		}
 
-		var localSt *agentupdater.Status
-		if cfg.UpdaterStatusPath != "" {
+		readLocal := func() *agentupdater.Status {
+			if cfg.UpdaterStatusPath == "" {
+				return nil
+			}
 			if st, err := agentupdater.ReadStatus(cfg.UpdaterStatusPath); err == nil {
-				localSt = st
+				return st
+			}
+			return nil
+		}
+		localSt := readLocal()
+		curLocalKey := relayLocalStatusKey(localSt)
+
+		// If the previous trigger returned an uncertain receipt (e.g. EOF or
+		// garbled reply after write) and no status file exists yet, retry
+		// idempotently with the same requestId before declaring failure.
+		if awaitingReqID != "" && uncertainTrigger {
+			if localSt != nil && localSt.RequestID == awaitingReqID {
+				uncertainTrigger = false
+			} else if awaitingTarget != "" && !frozen && !degraded {
+				_, retryErr := agentupdater.Trigger(ctx, cfg.UpdaterSocket, agentupdater.TriggerRequest{
+					RequestID:      awaitingReqID,
+					TargetVersion:  awaitingTarget,
+					RunningVersion: cfg.Version,
+				})
+				localSt = readLocal()
+				curLocalKey = relayLocalStatusKey(localSt)
+				if retryErr == nil || (localSt != nil && localSt.RequestID == awaitingReqID) {
+					uncertainTrigger = false
+				} else if agentupdater.IsDefiniteTriggerRejection(retryErr) && agentupdater.TriggerRejectionCode(retryErr) != "updater_busy" {
+					log.Printf("relay upgrade %s definitely rejected on idempotent retry: %v", awaitingReqID, retryErr)
+					_, _ = callV2UpgradeSync(ctx, cfg, token, relayUpgradeSyncRequest{
+						AgentID:        agentID,
+						InstanceID:     instanceID,
+						RunningVersion: cfg.Version,
+						RequestID:      awaitingReqID,
+						TriggerError:   retryErr.Error(),
+						LocalStatus:    localSt,
+					})
+					awaitingReqID, awaitingTarget, uncertainTrigger = "", "", false
+				}
 			}
 		}
-		curLocalKey := relayLocalStatusKey(localSt)
 
 		// Avoid extra control-plane traffic when completely idle: sync once at
 		// startup (to report any freshly completed/failed local status), whenever
@@ -166,7 +203,7 @@ func (s *runtimeState) runV2UpgradeLoop(ctx context.Context, instanceID string) 
 			if awaitingReqID != "" {
 				localFailed := localSt != nil && localSt.RequestID == awaitingReqID && localSt.State == agentupdater.StateFailed
 				if localFailed || resp.State == "failed" || resp.State == "cancelled" || resp.State == "succeeded" || resp.State == "" {
-					awaitingReqID = ""
+					awaitingReqID, awaitingTarget, uncertainTrigger = "", "", false
 				}
 			}
 		}
@@ -192,16 +229,25 @@ func (s *runtimeState) runV2UpgradeLoop(ctx context.Context, instanceID string) 
 						RunningVersion: cfg.Version,
 					})
 					if err != nil {
-						log.Printf("relay upgrade trigger failed (%s): %v", cmd.RequestID, err)
-						_, _ = callV2UpgradeSync(ctx, cfg, token, relayUpgradeSyncRequest{
-							AgentID:        agentID,
-							InstanceID:     instanceID,
-							RunningVersion: cfg.Version,
-							RequestID:      cmd.RequestID,
-							TriggerError:   err.Error(),
-						})
+						postSt := readLocal()
+						if agentupdater.IsDefiniteTriggerRejection(err) &&
+							agentupdater.TriggerRejectionCode(err) != "updater_busy" &&
+							(postSt == nil || postSt.RequestID != cmd.RequestID) {
+							log.Printf("relay upgrade trigger rejected (%s): %v", cmd.RequestID, err)
+							_, _ = callV2UpgradeSync(ctx, cfg, token, relayUpgradeSyncRequest{
+								AgentID:        agentID,
+								InstanceID:     instanceID,
+								RunningVersion: cfg.Version,
+								RequestID:      cmd.RequestID,
+								TriggerError:   err.Error(),
+								LocalStatus:    postSt,
+							})
+						} else {
+							log.Printf("relay upgrade trigger uncertain (%s), keeping requestId for idempotent monitoring: %v", cmd.RequestID, err)
+							awaitingReqID, awaitingTarget, uncertainTrigger = cmd.RequestID, cmd.TargetVersion, true
+						}
 					} else {
-						awaitingReqID = cmd.RequestID
+						awaitingReqID, awaitingTarget, uncertainTrigger = cmd.RequestID, cmd.TargetVersion, false
 					}
 				}
 			}

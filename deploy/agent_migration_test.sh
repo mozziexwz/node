@@ -414,11 +414,18 @@ version_fixture_bin "$TEST_WORK/ver-2200" 'v2.20.0'
 version_fixture_bin "$TEST_WORK/ver-2201" 'v2.20.1'
 version_fixture_bin "$TEST_WORK/ver-2210" 'v2.21.0'
 version_fixture_bin "$TEST_WORK/ver-huge" 'v2.999999999999999999999999999.0'
+version_fixture_bin "$TEST_WORK/ver-dev" 'dev'
+printf '#!/usr/bin/env bash\nexit 1\n' > "$TEST_WORK/ver-broken"; chmod 755 "$TEST_WORK/ver-broken"
 [[ $(semver_cmp v2.20.0 v2.20.1) == -1 && $(semver_cmp v2.20.1 v2.20.0) == 1 && $(semver_cmp v2.20.1 v2.20.1) == 0 ]] || test_fail 'semver_cmp broken'
 updater_in_lock_version_guard "$TEST_WORK/ver-2200" "$TEST_WORK/ver-2201" || test_fail 'in-lock guard rejected normal upgrade'
 updater_in_lock_version_guard "$TEST_WORK/ver-2201" "$TEST_WORK/ver-2201" || test_fail 'in-lock guard rejected dual-role equal-version catch-up'
 reject updater_in_lock_version_guard "$TEST_WORK/ver-2210" "$TEST_WORK/ver-2201"
 reject updater_in_lock_version_guard "$TEST_WORK/ver-huge" "$TEST_WORK/ver-2201"
+reject updater_in_lock_version_guard "$TEST_WORK/ver-broken" "$TEST_WORK/ver-2201"
+reject updater_in_lock_version_guard "$TEST_WORK/ver-2200" "$TEST_WORK/ver-broken"
+reject updater_in_lock_version_guard "$TEST_WORK/ver-dev" "$TEST_WORK/ver-2201"
+reject updater_in_lock_version_guard "$TEST_WORK/ver-2200" "$TEST_WORK/ver-dev"
+reject updater_in_lock_version_guard "$TEST_WORK/ver-missing" "$TEST_WORK/ver-2201"
 guard_line=$(grep -n 'updater_in_lock_version_guard "\$binary" "\$stage/msboost-agent"' "$installer" | tail -n 1 | cut -d: -f1)
 mutation_line=$(grep -n '^mutation=1$' "$installer" | head -n 1 | cut -d: -f1)
 [[ $lock_line -lt $guard_line && $guard_line -lt $mutation_line ]] || test_fail 'in-lock version guard is not ordered between install.lock and mutation=1'

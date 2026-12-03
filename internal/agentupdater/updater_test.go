@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -395,5 +396,20 @@ func TestServerRejectsTriggerWhenInitialStatusWriteFails(t *testing.T) {
 	}
 	if installerRan {
 		t.Fatal("installer ran despite failed initial status write")
+	}
+	if !IsDefiniteTriggerRejection(err) || TriggerRejectionCode(err) != "status_write_failed" {
+		t.Fatalf("expected definite TriggerRejectedError(status_write_failed), got %T %v", err, err)
+	}
+
+	// Corrupted reply after request write MUST NOT be classified as a definite rejection.
+	c1, c2 := net.Pipe()
+	go func() {
+		var tmp TriggerRequest
+		_ = json.NewDecoder(c2).Decode(&tmp)
+		_, _ = c2.Write([]byte("not-json"))
+		_ = c2.Close()
+	}()
+	if _, rerr := TriggerOnConn(c1, TriggerRequest{RequestID: "upg_corrupt_reply", TargetVersion: "v2.20.1", RunningVersion: "v2.20.0"}); rerr == nil || IsDefiniteTriggerRejection(rerr) {
+		t.Fatalf("corrupted reply should be uncertain (not definite rejection), got %T %v", rerr, rerr)
 	}
 }

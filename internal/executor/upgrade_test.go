@@ -3,6 +3,7 @@ package executor
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -405,6 +406,130 @@ func TestExecutorStaysPausedOnTimeoutUnknownAndResumesOnResolve(t *testing.T) {
 	case <-resumedNext:
 	case <-time.After(8 * time.Second):
 		t.Fatal("executor did not resume /next after timeout_unknown resolved to failed")
+	}
+
+	cancel()
+	<-done
+}
+
+func TestExecutorUncertainTriggerReceiptKeepsPauseAndRetriesIdempotently(t *testing.T) {
+	statusPath := t.TempDir() + "/status-executor.json"
+	var mu sync.Mutex
+	panelState := "queued"
+	var triggerErrors []string
+	var nextCallsAfterClaim int
+	var triggerCalls []string
+	secondTriggerDone := make(chan struct{})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set(ExecutorLanesHeader, "quick")
+		w.Header().Set(PanelAgentUpgradeHeader, "1")
+		w.Header().Set(PanelAgentUpgradePendingHeader, "1")
+		switch r.URL.Path {
+		case "/api/executor/heartbeat":
+			w.WriteHeader(200)
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		case "/api/executor/next":
+			mu.Lock()
+			if panelState == "installing" {
+				nextCallsAfterClaim++
+			}
+			mu.Unlock()
+			w.WriteHeader(204)
+		case "/api/executor/upgrade-sync":
+			var req upgradeSyncRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			mu.Lock()
+			defer mu.Unlock()
+			if req.TriggerError != "" {
+				triggerErrors = append(triggerErrors, req.TriggerError)
+				panelState = "failed"
+			}
+			if req.ClaimInstall {
+				panelState = "installing"
+				_ = json.NewEncoder(w).Encode(upgradeSyncResponse{InstallApproved: true, State: "installing"})
+				return
+			}
+			if panelState == "queued" {
+				_ = json.NewEncoder(w).Encode(upgradeSyncResponse{
+					State: "queued",
+					Command: &struct {
+						RequestID     string `json:"requestId"`
+						TargetVersion string `json:"targetVersion"`
+						State         string `json:"state"`
+					}{
+						RequestID:     "upg_lost_reply_1",
+						TargetVersion: "v9.9.9",
+						State:         "queued",
+					},
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(upgradeSyncResponse{State: panelState})
+		default:
+			w.WriteHeader(404)
+		}
+	}))
+	defer srv.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- RunWithOptions(ctx, srv.URL, "exec_tok_0123456789abcdef0123456789abcdef", NewEngine(), RunOptions{
+			Slots:             1,
+			UpdaterStatusPath: statusPath,
+			UpdaterAvailable:  func() bool { return true },
+			UpdaterTrigger: func(_ context.Context, req agentupdater.TriggerRequest) (agentupdater.TriggerResponse, error) {
+				mu.Lock()
+				triggerCalls = append(triggerCalls, req.RequestID)
+				attempt := len(triggerCalls)
+				mu.Unlock()
+				if attempt == 1 {
+					// Simulate corrupted/lost reply after sending request (NOT a
+					// TriggerRejectedError).
+					return agentupdater.TriggerResponse{}, errors.New("本机更新器返回格式无效")
+				}
+				// Second idempotent call sees the updater write StateInstalling
+				// and return Accepted: true.
+				_ = agentupdater.WriteStatus(statusPath, agentupdater.Status{
+					RequestID:     req.RequestID,
+					Role:          "executor",
+					TargetVersion: req.TargetVersion,
+					State:         agentupdater.StateInstalling,
+					UpdatedAt:     time.Now().UnixMilli(),
+				})
+				select {
+				case <-secondTriggerDone:
+				default:
+					close(secondTriggerDone)
+				}
+				return agentupdater.TriggerResponse{Accepted: true, RequestID: req.RequestID}, nil
+			},
+		})
+	}()
+
+	select {
+	case <-secondTriggerDone:
+	case <-time.After(10 * time.Second):
+		t.Fatal("executor did not idempotently retry after uncertain trigger receipt")
+	}
+
+	// Give one more poll cycle to confirm zero /next calls and zero TriggerError reports.
+	time.Sleep(1500 * time.Millisecond)
+	mu.Lock()
+	gotErrors := append([]string(nil), triggerErrors...)
+	gotNext := nextCallsAfterClaim
+	gotCalls := append([]string(nil), triggerCalls...)
+	mu.Unlock()
+	if len(gotErrors) != 0 {
+		t.Fatalf("executor erroneously reported TriggerError on uncertain receipt: %v", gotErrors)
+	}
+	if gotNext != 0 {
+		t.Fatalf("executor resumed /next (%d calls) after uncertain trigger receipt", gotNext)
+	}
+	if len(gotCalls) < 2 || gotCalls[0] != "upg_lost_reply_1" || gotCalls[1] != "upg_lost_reply_1" {
+		t.Fatalf("expected idempotent retry with same requestId, got %v", gotCalls)
 	}
 
 	cancel()
