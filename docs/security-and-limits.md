@@ -88,5 +88,5 @@
 
 - **Ed25519 发布签名（首版强制）**：CI 发布作业使用独立工具 `cmd/release-sign`（从仓库 Secret `MSBOOST_RELEASE_SIGNING_KEY` 读取私钥，绝不入库）对绑定目标版本号与 `SHA256SUMS` 内容的载荷生成 `SHA256SUMS.sig`。本机更新器仅信任编译时写死在二进制内的公钥列表（支持双钥平滑轮换）与固定官方发布源前缀，**不接受任何环境变量或运行时配置覆盖下载地址或公钥**；公钥为空或验签失败一律 fail-closed 拒绝并保持原服务运行。
 - **本机 Unix Socket 对端身份核验**：`msboost-agent-updater.socket` 配置 `TriggerLimitIntervalSec=60s` 与 `TriggerLimitBurst=20` 防止本机触发洪水。更新器在读取任何请求字节前先通过 `SO_PEERCRED` 获取对端 PID，核对 `systemctl show` 对应受管服务的 `MainPID` 与 `ActiveState=active`，并核验 `/proc/<pid>/exe` 指向受管二进制路径（允许同机双角色中另一角色先替换二进制后产生的 ` (deleted)` 路径），单连接限 4 KiB / 5 秒。
-- **单方持锁与防降级边界**：本机更新器不直接获取 `/run/msboost-agent-install/install.lock`，安装锁统一由 `install-agent.sh` 独占持有并覆盖锁内版本复核、安装、健康验收与失败回滚全过程，杜绝重复持锁冲突。版本比较以调用角色当前运行版本为准，同时对照磁盘共享二进制版本：严格禁止降级；同机双角色中第二个角色可切换到已验证且高于自身运行版本的目标版本。
+- **单方持锁、锁内复核与防降级边界**：本机更新器不直接获取 `/run/msboost-agent-install/install.lock`，安装锁统一由 `install-agent.sh` 独占持有；初始状态文件落盘成功后才受理请求，超时先发 `SIGTERM` 让安装脚本触发回滚陷阱、30 秒后升级 `SIGKILL`。版本比较以调用角色当前运行版本为准，同时对照磁盘共享二进制版本，且 `install-agent.sh --updater-upgrade` 在持锁后、任何文件变更前再次复核磁盘版本，严格禁止并发手动升级后的降级覆盖；同机双角色中第二个角色可切换到已验证且不低于磁盘版本的目标版本。
 - **保守灰度默认**：面板「Agent 一键升级」与「批量顺序升级」默认均为关闭，且仅正式稳定版面板（`>= v2.20.0`）允许下发同版本目标；取消与开始安装原子互斥，超时状态不明（`timeout_unknown`）持续阻断重复升级、任务派发与停站备份，直至节点回报新版本或管理员显式核实解除。

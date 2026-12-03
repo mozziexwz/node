@@ -402,4 +402,24 @@ grep -Fq '"$stage/msboost-agent" --capability agent-updater --self-test' "$insta
 grep -Fq 'atomic_install_file 0755 "$stage/msboost-agent" "$binary"' "$installer" || test_fail 'shared agent binary replacement is not atomic (risk of ETXTBSY on dual-role hosts)'
 grep -Fq 'if [[ ${MSBOOST_UPDATER_SELF:-0} == 1 ]]; then' "$installer" || test_fail 'installer could stop active agent-updater during self-triggered upgrade'
 grep -Fq 'TriggerLimitIntervalSec=60s' "$installer" && grep -Fq 'TriggerLimitBurst=20' "$installer" || test_fail 'agent-updater socket missing trigger rate limit'
+grep -Fq "trap 'exit 143' TERM INT" "$installer" || test_fail 'installer missing TERM/INT trap for graceful rollback on timeout'
+
+# Exercise in-lock semver downgrade protection (including equal-version dual-role
+# catch-up and overflow-safe large semver components).
+version_fixture_bin() {
+  printf '#!/usr/bin/env bash\n[[ ${1:-} == --version ]] || exit 2\nprintf "%%s\\n" %q\n' "$2" > "$1"
+  chmod 755 "$1"
+}
+version_fixture_bin "$TEST_WORK/ver-2200" 'v2.20.0'
+version_fixture_bin "$TEST_WORK/ver-2201" 'v2.20.1'
+version_fixture_bin "$TEST_WORK/ver-2210" 'v2.21.0'
+version_fixture_bin "$TEST_WORK/ver-huge" 'v2.999999999999999999999999999.0'
+[[ $(semver_cmp v2.20.0 v2.20.1) == -1 && $(semver_cmp v2.20.1 v2.20.0) == 1 && $(semver_cmp v2.20.1 v2.20.1) == 0 ]] || test_fail 'semver_cmp broken'
+updater_in_lock_version_guard "$TEST_WORK/ver-2200" "$TEST_WORK/ver-2201" || test_fail 'in-lock guard rejected normal upgrade'
+updater_in_lock_version_guard "$TEST_WORK/ver-2201" "$TEST_WORK/ver-2201" || test_fail 'in-lock guard rejected dual-role equal-version catch-up'
+reject updater_in_lock_version_guard "$TEST_WORK/ver-2210" "$TEST_WORK/ver-2201"
+reject updater_in_lock_version_guard "$TEST_WORK/ver-huge" "$TEST_WORK/ver-2201"
+guard_line=$(grep -n 'updater_in_lock_version_guard "\$binary" "\$stage/msboost-agent"' "$installer" | tail -n 1 | cut -d: -f1)
+mutation_line=$(grep -n '^mutation=1$' "$installer" | head -n 1 | cut -d: -f1)
+[[ $lock_line -lt $guard_line && $guard_line -lt $mutation_line ]] || test_fail 'in-lock version guard is not ordered between install.lock and mutation=1'
 printf '%s\n' 'PASS: Agent migration parser/bootstrap, unsupported feature refusal, global v2 evidence, shared installation lock, strict unit rollback and no v1 resurrection'

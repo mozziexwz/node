@@ -157,3 +157,256 @@ func TestExecutorGracefulDrainAndAtomicClaimBeforeUpgradeTrigger(t *testing.T) {
 	cancel()
 	<-done
 }
+
+func TestExecutorResumesClaimingWhenUpdaterFailsBeforeRestart(t *testing.T) {
+	statusPath := t.TempDir() + "/status-executor.json"
+	var mu sync.Mutex
+	phase := "queued"
+	var reportedFail bool
+	var postFailNextCalls int
+	postFailJobDone := make(chan struct{})
+	triggered := make(chan string, 1)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set(ExecutorLanesHeader, "quick")
+		w.Header().Set(PanelAgentUpgradeHeader, "1")
+		mu.Lock()
+		curPhase := phase
+		mu.Unlock()
+		if curPhase == "queued" || curPhase == "installing" {
+			w.Header().Set(PanelAgentUpgradePendingHeader, "1")
+		}
+		switch r.URL.Path {
+		case "/api/executor/heartbeat":
+			w.WriteHeader(200)
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		case "/api/executor/next":
+			if r.URL.Query().Get("lane") == "quick" {
+				w.WriteHeader(204)
+				return
+			}
+			mu.Lock()
+			if phase == "failed" && postFailNextCalls == 0 {
+				postFailNextCalls++
+				mu.Unlock()
+				_ = json.NewEncoder(w).Encode(Job{
+					ID:       "job-after-fail-1",
+					Lease:    "lease-after-fail-1",
+					Deadline: time.Now().Add(time.Minute).UnixMilli(),
+					Request:  Request{Kind: "fingerprint", SSH: SSH{Host: "198.51.100.2", Port: 22}},
+				})
+				return
+			}
+			mu.Unlock()
+			w.WriteHeader(204)
+		case "/api/executor/result":
+			w.WriteHeader(200)
+			_, _ = w.Write([]byte(`{"ok":true}`))
+			select {
+			case <-postFailJobDone:
+			default:
+				close(postFailJobDone)
+			}
+		case "/api/executor/upgrade-sync":
+			var req upgradeSyncRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			mu.Lock()
+			defer mu.Unlock()
+			if req.LocalStatus != nil && req.LocalStatus.RequestID == "upg_fail_pre_restart" && req.LocalStatus.State == agentupdater.StateFailed {
+				reportedFail = true
+				phase = "failed"
+				_ = json.NewEncoder(w).Encode(upgradeSyncResponse{State: "failed"})
+				return
+			}
+			if req.ClaimInstall {
+				phase = "installing"
+				_ = json.NewEncoder(w).Encode(upgradeSyncResponse{InstallApproved: true, State: "installing"})
+				return
+			}
+			if phase == "queued" {
+				_ = json.NewEncoder(w).Encode(upgradeSyncResponse{
+					State: "queued",
+					Command: &struct {
+						RequestID     string `json:"requestId"`
+						TargetVersion string `json:"targetVersion"`
+						State         string `json:"state"`
+					}{
+						RequestID:     "upg_fail_pre_restart",
+						TargetVersion: "v9.9.9",
+						State:         "queued",
+					},
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(upgradeSyncResponse{State: phase})
+		default:
+			w.WriteHeader(404)
+		}
+	}))
+	defer srv.Close()
+
+	closedRelease := make(chan struct{})
+	close(closedRelease)
+	engine := NewEngine()
+	engine.Remote = blockingProbeRemote{release: closedRelease}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- RunWithOptions(ctx, srv.URL, "exec_tok_0123456789abcdef0123456789abcdef", engine, RunOptions{
+			Slots:             1,
+			UpdaterStatusPath: statusPath,
+			UpdaterAvailable:  func() bool { return true },
+			UpdaterTrigger: func(_ context.Context, req agentupdater.TriggerRequest) (agentupdater.TriggerResponse, error) {
+				// Updater accepts, then fails during download/signature before
+				// restarting the executor process.
+				_ = agentupdater.WriteStatus(statusPath, agentupdater.Status{
+					RequestID:     req.RequestID,
+					Role:          "executor",
+					TargetVersion: req.TargetVersion,
+					State:         agentupdater.StateFailed,
+					ErrorCode:     "download_failed",
+					Message:       "下载失败，原服务未受影响",
+					UpdatedAt:     time.Now().UnixMilli(),
+				})
+				triggered <- req.RequestID
+				return agentupdater.TriggerResponse{Accepted: true, RequestID: req.RequestID}, nil
+			},
+		})
+	}()
+
+	select {
+	case id := <-triggered:
+		if id != "upg_fail_pre_restart" {
+			t.Fatalf("unexpected requestId: %s", id)
+		}
+	case <-time.After(8 * time.Second):
+		t.Fatal("upgrade was not triggered")
+	}
+
+	// Executor MUST report the local failure and resume claiming jobs without restart!
+	select {
+	case <-postFailJobDone:
+	case <-time.After(10 * time.Second):
+		t.Fatal("executor stayed permanently paused after pre-restart updater failure")
+	}
+	mu.Lock()
+	gotReported := reportedFail
+	mu.Unlock()
+	if !gotReported {
+		t.Fatal("executor did not report local failed status to control plane")
+	}
+
+	cancel()
+	<-done
+}
+
+func TestExecutorStaysPausedOnTimeoutUnknownAndResumesOnResolve(t *testing.T) {
+	var mu sync.Mutex
+	panelState := "queued"
+	triggered := make(chan struct{}, 1)
+	var nextDuringUnknown int
+	resumedNext := make(chan struct{}, 1)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set(ExecutorLanesHeader, "quick")
+		w.Header().Set(PanelAgentUpgradeHeader, "1")
+		mu.Lock()
+		st := panelState
+		mu.Unlock()
+		if st == "queued" || st == "installing" || st == "timeout_unknown" {
+			w.Header().Set(PanelAgentUpgradePendingHeader, "1")
+		}
+		switch r.URL.Path {
+		case "/api/executor/heartbeat":
+			w.WriteHeader(200)
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		case "/api/executor/next":
+			mu.Lock()
+			if panelState == "timeout_unknown" {
+				nextDuringUnknown++
+			}
+			if panelState == "failed" {
+				select {
+				case resumedNext <- struct{}{}:
+				default:
+				}
+			}
+			mu.Unlock()
+			w.WriteHeader(204)
+		case "/api/executor/upgrade-sync":
+			var req upgradeSyncRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			mu.Lock()
+			defer mu.Unlock()
+			if req.ClaimInstall {
+				panelState = "timeout_unknown"
+				_ = json.NewEncoder(w).Encode(upgradeSyncResponse{InstallApproved: true, State: "installing"})
+				return
+			}
+			if panelState == "queued" {
+				_ = json.NewEncoder(w).Encode(upgradeSyncResponse{
+					State: "queued",
+					Command: &struct {
+						RequestID     string `json:"requestId"`
+						TargetVersion string `json:"targetVersion"`
+						State         string `json:"state"`
+					}{
+						RequestID:     "upg_unknown_wait_1",
+						TargetVersion: "v9.9.9",
+						State:         "queued",
+					},
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(upgradeSyncResponse{State: panelState})
+		default:
+			w.WriteHeader(404)
+		}
+	}))
+	defer srv.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- RunWithOptions(ctx, srv.URL, "exec_tok_0123456789abcdef0123456789abcdef", NewEngine(), RunOptions{
+			Slots:            1,
+			UpdaterAvailable: func() bool { return true },
+			UpdaterTrigger: func(_ context.Context, req agentupdater.TriggerRequest) (agentupdater.TriggerResponse, error) {
+				select {
+				case triggered <- struct{}{}:
+				default:
+				}
+				return agentupdater.TriggerResponse{Accepted: true, RequestID: req.RequestID}, nil
+			},
+		})
+	}()
+
+	select {
+	case <-triggered:
+	case <-time.After(8 * time.Second):
+		t.Fatal("upgrade was not triggered")
+	}
+
+	// Wait across a poll cycle while panel reports timeout_unknown: executor MUST stay paused!
+	time.Sleep(4 * time.Second)
+	mu.Lock()
+	badCalls := nextDuringUnknown
+	panelState = "failed" // Admin resolved timeout_unknown -> failed.
+	mu.Unlock()
+	if badCalls != 0 {
+		t.Fatalf("executor called /next %d times while state was timeout_unknown", badCalls)
+	}
+
+	// After panel resolves to failed, executor MUST resume calling /next.
+	select {
+	case <-resumedNext:
+	case <-time.After(8 * time.Second):
+		t.Fatal("executor did not resume /next after timeout_unknown resolved to failed")
+	}
+
+	cancel()
+	<-done
+}

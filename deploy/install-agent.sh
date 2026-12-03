@@ -364,6 +364,51 @@ atomic_install_file() {
   mv -f -- "$tmp" "$dst"
 }
 
+semver_is_canonical() {
+  [[ ${1:-} =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+}
+
+semver_cmp_uint() {
+  local a=$1 b=$2
+  if (( ${#a} != ${#b} )); then
+    if (( ${#a} > ${#b} )); then printf '%s' 1; else printf '%s' -1; fi
+    return 0
+  fi
+  if [[ $a > $b ]]; then printf '%s' 1
+  elif [[ $a < $b ]]; then printf '%s' -1
+  else printf '%s' 0
+  fi
+}
+
+semver_cmp() {
+  local a=${1#v} b=${2#v} a1 a2 a3 b1 b2 b3 r
+  IFS=. read -r a1 a2 a3 <<< "$a"
+  IFS=. read -r b1 b2 b3 <<< "$b"
+  r=$(semver_cmp_uint "$a1" "$b1")
+  if [[ $r != 0 ]]; then printf '%s' "$r"; return 0; fi
+  r=$(semver_cmp_uint "$a2" "$b2")
+  if [[ $r != 0 ]]; then printf '%s' "$r"; return 0; fi
+  semver_cmp_uint "$a3" "$b3"
+}
+
+# Re-check the shared on-disk binary version under install.lock before mutating
+# any file, so a concurrent manual upgrade cannot be downgraded by an in-flight
+# updater invocation. Equal versions are allowed so the second role on a
+# dual-role host can catch up after the first role replaced the shared binary.
+updater_in_lock_version_guard() {
+  local installed_bin=$1 candidate_bin=$2 disk_ver cand_ver cmp
+  [[ -x $installed_bin && ! -L $installed_bin ]] || return 0
+  disk_ver=$("$installed_bin" --version 2>/dev/null | tr -d '\r\n' || true)
+  cand_ver=$("$candidate_bin" --version 2>/dev/null | tr -d '\r\n' || true)
+  semver_is_canonical "$disk_ver" && semver_is_canonical "$cand_ver" || return 0
+  cmp=$(semver_cmp "$disk_ver" "$cand_ver")
+  if [[ $cmp == 1 ]]; then
+    printf '锁内版本复核失败：本机磁盘版本 %s 高于目标版本 %s，拒绝降级覆盖共享程序。\n' "$disk_ver" "$cand_ver" >&2
+    return 1
+  fi
+  return 0
+}
+
 relay_migration_preflight() {
   local role=$1 policy=$2 active=$3 acknowledged=$4 candidate=$5 evidence=0
   relay_v2_evidence && evidence=1 || true
@@ -611,6 +656,7 @@ systemctl is-active --quiet "$unit" && was_active=1 || true
 stage=$(mktemp -d /tmp/msboost-agent.XXXXXX)
 previous_enable_state=$(systemctl is-enabled "$unit" 2>/dev/null || true)
 trap install_agent_cleanup EXIT
+trap 'exit 143' TERM INT
 
 step '准备已校验的 Agent 与运行依赖'
 install -m 0755 "$agent_file" "$stage/msboost-agent"
@@ -622,6 +668,9 @@ if [[ $offline_policy == keep_last ]]; then
   relay_binary_supports_v2 "$stage/msboost-agent" || fail '指定 Agent 不支持显式 v2 策略；尚未停止原服务，请选择兼容发布版本。'
 fi
 "$stage/msboost-agent" --capability agent-updater --self-test >/dev/null || fail '新版本更新器自检未通过；尚未停止原服务，拒绝安装。'
+if (( updater_upgrade )); then
+  updater_in_lock_version_guard "$binary" "$stage/msboost-agent" || fail '锁内版本复核未通过，已保持原服务运行。'
+fi
 if [[ "$capability" == relay ]]; then
   command -v curl >/dev/null || fail '请先安装 curl 与 ca-certificates。'
   command -v tar >/dev/null || fail '请先安装 tar。'
@@ -803,6 +852,9 @@ if [[ $capability == relay ]]; then
   fi
 elif (( upgrade_in_place )); then
   executor_in_place_upgrade_preflight_at "$unitfile" "$managed/managed-v1" "$envfile" "$server"
+fi
+if (( updater_upgrade )); then
+  updater_in_lock_version_guard "$binary" "$stage/msboost-agent" || fail '锁内版本复核未通过，已保持原服务运行。'
 fi
 if [[ -n $relay_reset_state ]]; then
   [[ $relay_reset_state == /var/lib/msboost-relay || $relay_reset_state == /var/lib/private/msboost-relay ]] || fail '拒绝移动非受管状态路径。'

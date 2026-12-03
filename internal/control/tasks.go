@@ -1170,18 +1170,21 @@ func (t *TaskService) heartbeat(w http.ResponseWriter, r *http.Request) {
 		Fail(w, 400, "心跳格式无效")
 		return
 	}
+	upgradePending := false
 	err = t.app.Store.Update(func(s *State) error {
 		current, ok := LoadDoc[ExecutorRecord](s, "executors", a.ID)
 		if !ok || (current.Status != "active" && current.Status != "draining") {
 			return errors.New("令牌已撤销")
 		}
-		current.LastSeenAt = time.Now().UnixMilli()
+		now := time.Now().UnixMilli()
+		current.LastSeenAt = now
 		current.IP = t.app.clientIP(r)
 		current.Capabilities = executorCapabilitiesFromRequest(r)
 		current.Slots = executorSlotsFromRequest(r)
 		if v := r.Header.Get("X-MSBOOST-Agent-Version"); len(v) <= 64 && v != "" && !strings.ContainsAny(v, "\x00\r\n\t ") {
 			current.Version = v
 		}
+		upgradePending = agentHasBlockingUpgrade(s, "executor", a.ID, now)
 		if in.WaitingResult {
 			o, ok := LoadDoc[taskOperation](s, "task_operations", in.TaskID)
 			if ok && o.AgentID == a.ID && o.LeaseHash == taskHash([]byte(in.Lease)) && o.Status != "resolved" {
@@ -1203,6 +1206,9 @@ func (t *TaskService) heartbeat(w http.ResponseWriter, r *http.Request) {
 	// New executors enable their quick lane only while the panel says so.
 	w.Header().Set(executor.ExecutorLanesHeader, "quick")
 	w.Header().Set(agentUpgradeHeader, "1")
+	if upgradePending {
+		w.Header().Set(agentUpgradePendingHeader, "1")
+	}
 	WriteJSON(w, 200, map[string]bool{"ok": true})
 }
 
@@ -1226,6 +1232,7 @@ func (t *TaskService) next(w http.ResponseWriter, r *http.Request) {
 		return nil
 	})
 	if blockingUpgrade {
+		w.Header().Set(agentUpgradePendingHeader, "1")
 		w.WriteHeader(204)
 		return
 	}
@@ -1327,6 +1334,7 @@ func (t *TaskService) next(w http.ResponseWriter, r *http.Request) {
 				}
 				t.mu.Unlock()
 				if errors.Is(err, errExecutorUpgrading) {
+					w.Header().Set(agentUpgradePendingHeader, "1")
 					w.WriteHeader(204)
 					return
 				}

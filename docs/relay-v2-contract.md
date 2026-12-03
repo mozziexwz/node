@@ -106,7 +106,7 @@ v0.2.4 的历史安装行为是显式选择 keep_last；当前新装默认 keep_
 
 ## v2.20.0 补充：面板一键升级协商与门禁
 
-- 中转节点仅在本机受限更新器套接字存在时于 `/api/relay-agent/v2/sync` 上报 `agent_upgrade_v1` 能力。面板仅在 HTTP 响应头返回 `X-MSBOOST-Agent-Upgrade: 1`，**不改动 `V2SyncResponse` JSON 结构**，确保旧版或新版 `strictV2JSON` 严格解码完全兼容。
-- 升级控制走独立通道 `POST /api/relay-agent/v2/upgrade-sync`（需 Bearer 令牌且核验 `agentId` 归属）。处于 `recovery_required` 或 `accounting_degraded` 的节点严禁批准一键升级（`installApproved` 恒为 `false`，但仍允许回报本地状态文件）。
+- 中转节点仅在本机受限更新器套接字存在时于 `/api/relay-agent/v2/sync` 上报 `agent_upgrade_v1` 能力。面板仅在 HTTP 响应头返回 `X-MSBOOST-Agent-Upgrade: 1` 及有待处理升级时的 `X-MSBOOST-Agent-Upgrade-Pending: 1`，**不改动 `V2SyncResponse` JSON 结构**，确保旧版或新版 `strictV2JSON` 严格解码完全兼容。
+- 升级控制走独立通道 `POST /api/relay-agent/v2/upgrade-sync`（需 Bearer 令牌且核验 `agentId` 归属；空闲期按需触发并走只读快路径，存储/停站备份暂停错误返回 503 而非 401）。处于 `recovery_required` 或 `accounting_degraded` 的节点严禁批准一键升级（`installApproved` 恒为 `false`，但仍允许回报本地状态文件）。控制面仅在同时收到本次 `requestId` 的 `installed` 终态且运行版本匹配目标版本后才记为成功。
 - 发起单台或批量中转节点升级必须显式传 `acknowledgeRestart: true`；升级重启会短暂中断现有连接（约 2–5 秒），验收失败自动回滚。
 - 整站停站备份预检（`backupPausePreflight`）新增 `agent_upgrade_in_progress` 阻断项：只要任意执行机或中转节点存在 `queued`/`draining`/`downloading`/`installing`/`timeout_unknown` 升级任务，一律拒绝停站备份，直至升级终结或人工核实解除。

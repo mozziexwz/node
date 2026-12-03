@@ -39,6 +39,8 @@ type v2RuntimeState struct {
 	wake                  chan struct{}
 	credentialGeneration  int64
 	upgradePanelSupported bool
+	upgradePending        bool
+	upgradeWake           chan struct{}
 	targetProbeResults    map[string]targetProbeRecord
 	targetProbeRunning    map[string]bool
 }
@@ -148,6 +150,13 @@ func (s *runtimeState) applyV2Response(ctx context.Context, request V2SyncReques
 	}
 	s.firewallReporting = response.FirewallStatusSupported
 	s.v2.upgradePanelSupported = response.AgentUpgradeSupported
+	s.v2.upgradePending = response.AgentUpgradePending
+	if response.AgentUpgradePending && s.v2.upgradeWake != nil {
+		select {
+		case s.v2.upgradeWake <- struct{}{}:
+		default:
+		}
+	}
 	// Traffic ACKs refer only to the exact sent batch. Their persistence failure
 	// does not turn a valid control command into an implicit stop or vice versa.
 	accountingErr := s.acknowledgeV2TrafficLocked(request.Traffic, response.TrafficAcks)
@@ -526,6 +535,7 @@ func callV2(ctx context.Context, cfg Config, token string, request V2SyncRequest
 	}
 	response.FirewallStatusSupported = res.Header.Get("X-MSBOOST-Relay-Firewall") == "1"
 	response.AgentUpgradeSupported = res.Header.Get(PanelAgentUpgradeHeader) == "1"
+	response.AgentUpgradePending = res.Header.Get(PanelAgentUpgradePendingHeader) == "1"
 	return response, nil
 }
 
@@ -545,7 +555,7 @@ func runV2(ctx context.Context, cfg Config, agentID, token string) error {
 	} else {
 		disk.ManagementToken = token
 	}
-	s := &runtimeState{cfg: cfg, processes: map[string]*process{}, pending: map[string]Traffic{}, observerToken: randomID(), v2: &v2RuntimeState{disk: disk, path: filepath.Join(cfg.StateDir, v2StateFile), prepared: map[string]v2Prepared{}, retryAt: map[string]time.Time{}, cacheOnly: true, token: token, wake: make(chan struct{}, 1)}}
+	s := &runtimeState{cfg: cfg, processes: map[string]*process{}, pending: map[string]Traffic{}, observerToken: randomID(), v2: &v2RuntimeState{disk: disk, path: filepath.Join(cfg.StateDir, v2StateFile), prepared: map[string]v2Prepared{}, retryAt: map[string]time.Time{}, cacheOnly: true, token: token, wake: make(chan struct{}, 1), upgradeWake: make(chan struct{}, 1)}}
 	if err = s.initV2TrafficLocked(); err != nil {
 		return err
 	}
