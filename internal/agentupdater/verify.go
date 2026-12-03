@@ -23,8 +23,8 @@ const (
 var (
 	releaseBaseURL = "https://github.com/mozziexwz/node/releases/download"
 	// releasePublicKeysHex holds comma-separated 64-hex Ed25519 public keys
-	// (primary + optional rotation key). Populate before tagging v2.20.0.
-	releasePublicKeysHex = ""
+	// (primary + optional rotation key) trusted for Release SHA256SUMS.sig.
+	releasePublicKeysHex = "d662aca98ead62081b37937d8f8100536b9323a4e51c0dad42e3e5d0bfff45d9"
 )
 
 // ReleaseBaseURL returns the pinned download origin compiled into the binary.
