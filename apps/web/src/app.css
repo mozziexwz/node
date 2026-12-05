@@ -46,3 +46,40 @@
 tr.row-dragging{opacity:.45}
 tr.row-drag-over td{box-shadow:inset 0 2px 0 var(--orange);background:var(--pale)}
 @media(max-width:760px){.page-heading-actions{justify-content:flex-start}.cmdk-trigger span{display:none}.mobile-quickbar{display:flex;gap:6px;overflow-x:auto;padding:8px 14px;border-bottom:1px solid var(--line);background:var(--soft)}.mobile-quickbar .btn{flex-shrink:0}.step-strip{grid-template-columns:1fr}.card>.table-wrap table,.users-table{min-width:0!important}.card>.table-wrap thead,.users-table thead{display:none}.card>.table-wrap table,.card>.table-wrap tbody,.card>.table-wrap tr,.card>.table-wrap td,.users-table,.users-table tbody,.users-table tr,.users-table td{display:block;width:100%}.card>.table-wrap tr,.users-table tr{padding:12px 14px;border-bottom:1px solid var(--line)}.card>.table-wrap td,.users-table td{padding:5px 0;border:0;display:flex;justify-content:space-between;align-items:flex-start;gap:10px;flex-wrap:wrap}.card>.table-wrap td[data-label]::before,.users-table td[data-label]::before{content:attr(data-label);content:attr(data-label)/"";font-size:12px;color:var(--sub);font-weight:600;flex-shrink:0}}
+
+/* Route carrier line description (line-info.tsx): admin editor, user card box, admin list summary.
+   Global rather than imported by line-info.tsx: several tests bundle pages with esbuild and no CSS output. */
+.line-info-editor{border:0;margin:0 0 17px;padding:0;min-width:0}
+.line-info-editor legend{padding:0;margin-bottom:8px;font-size:13px;font-weight:600}
+.line-info-editor legend small{margin-left:8px;font-size:12px;font-weight:400;color:var(--sub)}
+.line-mode{display:flex;flex-wrap:wrap;gap:6px}
+.line-mode label{position:relative;padding:8px 13px;border:1px solid var(--line);border-radius:9px;background:#fff;font-size:13px;cursor:pointer;transition:background .15s,border-color .15s}
+.line-mode label:hover{background:var(--soft)}
+.line-mode label.active{border-color:var(--orange);background:var(--pale);color:var(--orange-dark);font-weight:600}
+.line-mode input{position:absolute;width:1px;height:1px;opacity:0;pointer-events:none}
+.line-mode label:has(input:focus-visible){outline:2px solid var(--orange);outline-offset:2px}
+.carrier-grid{display:grid;gap:8px 10px;align-items:center;margin-top:12px;padding:14px;border:1px solid var(--line);border-radius:10px;background:var(--soft)}
+.carrier-grid.one{grid-template-columns:44px minmax(0,1fr)}
+.carrier-grid.two{grid-template-columns:44px minmax(0,1fr) minmax(0,1fr)}
+.carrier-grid .h{font-size:12px;font-weight:600;color:var(--sub)}
+.carrier-grid .c{font-size:13px;font-weight:600}
+.carrier-grid input{width:100%;min-width:0;padding:8px 10px;border:1px solid var(--line);border-radius:8px;background:#fff;color:var(--ink);font-size:13px}
+.carrier-grid input:focus{border-color:var(--orange);outline-color:var(--orange)}
+.carrier-grid .fixed{padding:8px 10px;border:1px dashed var(--line);border-radius:8px;background:#fff;color:var(--sub);font-size:13px}
+.line-info-editor .line-hint{display:block;margin-top:8px;font-size:12px;color:var(--sub)}
+.line-info{margin:14px 0 17px;padding:11px 12px;border-radius:8px;background:var(--soft);font-size:12px}
+.line-info table{width:100%;margin-top:6px;border-collapse:collapse;font-size:12px}
+.line-info th,.line-info td{padding:3px 8px 3px 0;border:0;background:none;text-align:left;vertical-align:top;font-weight:400}
+.line-info thead th{font-size:11px;color:var(--sub)}
+.line-info tbody th{width:44px;font-weight:600;color:#79716a}
+.line-info td{font-weight:600;color:var(--ink);overflow-wrap:anywhere}
+.line-info td.off{font-weight:400;color:var(--sub)}
+/* overflow-wrap:anywhere keeps the minimum width of the admin table column as
+   before (the table is tight at 1440px); spare width still goes to it. */
+.line-summary{display:grid;gap:2px;margin-top:6px;font-size:12px;color:var(--sub);overflow-wrap:anywhere}
+.line-summary .row{display:flex;flex-wrap:wrap;align-items:center;gap:0 8px}
+.line-summary b{font-weight:600;color:#79716a}
+.line-summary .pair{flex-wrap:nowrap;align-items:flex-start;gap:5px}
+.line-summary .pair b{flex-shrink:0}
+.line-summary .vals{display:flex;flex-wrap:wrap;gap:0 8px;min-width:0}
+@media(max-width:560px){.carrier-grid{padding:10px;gap:6px}.carrier-grid.one,.carrier-grid.two{grid-template-columns:36px repeat(var(--cols,1),minmax(0,1fr))}.carrier-grid.two{--cols:2}}

@@ -11,7 +11,6 @@ import {
   type LineMode,
   type RouteLineInfo,
 } from "./line-info-model";
-import "./line-info.css";
 
 const MODE_OPTIONS: [LineMode, string][] = [
   ["", "不显示"],
