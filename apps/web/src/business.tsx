@@ -38,6 +38,7 @@ import {
 } from "./order-resolve";
 import { relayMemberLabel, relayNeedsRecovery } from "./relay-status";
 import { RelayStatusDetail } from "./relay-status-view";
+import { LineInfoView } from "./line-info";
 import { RuleVerify } from "./relay-verify";
 
 export function Account({
@@ -851,6 +852,7 @@ export function Routes({
                   </Badge>
                 </div>
               </div>
+              <LineInfoView info={route.lineInfo} />
               <div className="route-facts">
                 <div>
                   <small>此线路每规则有效限速</small>

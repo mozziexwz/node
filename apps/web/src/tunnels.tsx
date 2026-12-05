@@ -2,6 +2,8 @@ import { useEffect, useState } from "react";
 import { Plus, ArrowUp, ArrowDown, X } from "lucide-react";
 import { api, post, array, RecordData } from "./api";
 import { clearPageFilter, peekPageFilter } from "./navigation";
+import { LineInfoEditor, LineInfoSummary } from "./line-info";
+import { lineInfoDraft, lineInfoPayload } from "./line-info-model";
 import {
   Header,
   Button,
@@ -325,9 +327,11 @@ export function RouteBuilder() {
             multiplierText: String(
               (route.trafficMultiplierPermille || 1000) / 1000,
             ),
+            lineDraft: lineInfoDraft(route.lineInfo),
           }
         : {
             name: "",
+            lineDraft: lineInfoDraft(),
             type: "port_forward",
             trafficMode: "both",
             multiplierText: "1",
@@ -477,12 +481,15 @@ export function RouteBuilder() {
             "操作",
           ]}
           rows={filteredRoutes.map((route, index) => [
-            <span className="drag-name">
-              <DragHandle
-                disabled={!canDragReorder || filteredRoutes.length < 2}
-              />
-              <span>{route.name}</span>
-            </span>,
+            <div>
+              <span className="drag-name">
+                <DragHandle
+                  disabled={!canDragReorder || filteredRoutes.length < 2}
+                />
+                <span>{route.name}</span>
+              </span>
+              <LineInfoSummary info={route.lineInfo} />
+            </div>,
             <Badge>L{Math.max(1, Number(route.level) || 1)}</Badge>,
             route.type === "port_forward" ? "端口中转" : "隧道中转",
             nodeName(route.entryAgentId),
@@ -591,7 +598,7 @@ export function RouteBuilder() {
         >
           <p className="muted">
             {editing.id
-              ? "名称、接纳开关、限速与源 IP 开关可热更新，无需删客户规则。"
+              ? "名称、线路说明、接纳开关、限速与源 IP 开关可热更新，无需删客户规则。"
               : "新建隧道默认开启运行；可使用下方一键场景预设快速配置。"}
           </p>
           <div className="preset-bar mt16" role="group" aria-label="一键场景预设">
@@ -670,6 +677,7 @@ export function RouteBuilder() {
                 throw new Error("流量倍率须为 0.001–100");
               const payload = {
                 name: editing.name,
+                lineInfo: lineInfoPayload(editing.lineDraft),
                 type: editing.type,
                 trafficMode: editing.trafficMode,
                 trafficMultiplierPermille: multiplier,
@@ -707,6 +715,10 @@ export function RouteBuilder() {
               onChange={(e) => change({ name: e.target.value })}
               required
               maxLength={100}
+            />
+            <LineInfoEditor
+              value={editing.lineDraft}
+              onChange={(lineDraft) => change({ lineDraft })}
             />
             <Select
               label="权益等级"

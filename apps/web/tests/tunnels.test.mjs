@@ -62,6 +62,10 @@ test(
       enabled: true,
       online: true,
       rateMbps: 10,
+      lineInfo: {
+        mode: "same",
+        lines: { telecom: "CN2 GIA", unicom: "9929" },
+      },
     };
     const secondRoute = {
       ...routeRecord,
@@ -73,6 +77,7 @@ test(
       exit: { agentIds: ["agent-exit"], protocol: "tcp", strategy: "round" },
       allowAnyFrontSource: false,
       allowAnyHopSource: true,
+      lineInfo: undefined,
     };
     await page.route("**/*", async (requestRoute) => {
       const request = requestRoute.request(),
@@ -128,7 +133,14 @@ test(
       await page.addScriptTag({ content: script });
       const row = page.getByRole("row").filter({ hasText: "日本线路" });
       await expect(row).toContainText("L2");
+      // The line description sits under the name; a carrier left blank is not shown.
+      await expect(row.locator(".line-summary .badge")).toHaveText("双程");
+      await expect(row.locator(".line-summary .item")).toHaveText([
+        "电信 CN2 GIA",
+        "联通 9929",
+      ]);
       const secondRow = page.getByRole("row").filter({ hasText: "美国线路" });
+      await expect(secondRow.locator(".line-summary")).toHaveCount(0);
       await expect(
         row.getByRole("button", { name: "上移 日本线路" }),
       ).toBeDisabled();
@@ -178,6 +190,14 @@ test(
       await row.getByRole("button", { name: "编辑", exact: true }).click();
       const dialog = page.getByRole("dialog");
       await expect(dialog.getByLabel("权益等级")).toHaveValue("2");
+      // The saved description opens in its mode; switching keeps only the new mode's lines.
+      await expect(dialog.getByRole("radio", { name: "① 双程线路" })).toBeChecked();
+      await expect(dialog.getByLabel("电信线路")).toHaveValue("CN2 GIA");
+      await expect(dialog.getByLabel("移动线路")).toHaveValue("");
+      await dialog.getByText("② 去程 / 回程线路").click();
+      await expect(dialog.getByLabel("电信线路")).toHaveCount(0);
+      await dialog.getByLabel("电信去程线路").fill(" 163 ");
+      await dialog.getByLabel("移动回程线路").fill("CMIN2");
       // The rate and access settings are open from the start, nothing to expand.
       await expect(
         dialog.getByRole("heading", { name: "速率与访问设置", exact: true }),
@@ -215,6 +235,11 @@ test(
       assert.equal(update.body.admissionsClosed, true);
       assert.equal(update.body.allowAnyFrontSource, false);
       assert.equal(update.body.allowAnyHopSource, false);
+      assert.deepEqual(update.body.lineInfo, {
+        mode: "split",
+        outbound: { telecom: "163" },
+        return: { mobile: "CMIN2" },
+      });
 
       // A tunnel reads, shows and sends its hop switch.
       await expect(dialog).toHaveCount(0);
@@ -228,6 +253,14 @@ test(
         dialog.getByLabel(/前置模式不限制入口源 IP/),
       ).not.toBeChecked();
       await tunnelHops.uncheck();
+      // A tunnel without a description opens as 不显示; 专线 shows fixed text.
+      await expect(dialog.getByRole("radio", { name: "不显示" })).toBeChecked();
+      await dialog.getByText("③ 专线").click();
+      await expect(dialog.locator(".carrier-grid .fixed")).toHaveText([
+        "不通公网",
+        "不通公网",
+        "不通公网",
+      ]);
       await dialog
         .getByRole("button", { name: "保存隧道", exact: true })
         .click();
@@ -239,6 +272,7 @@ test(
       assert.equal(tunnelUpdate.body.type, "tunnel");
       assert.equal(tunnelUpdate.body.allowAnyHopSource, false);
       assert.equal(tunnelUpdate.body.allowAnyFrontSource, false);
+      assert.deepEqual(tunnelUpdate.body.lineInfo, { mode: "private" });
       assert.deepEqual(errors, []);
     } finally {
       await browser.close();

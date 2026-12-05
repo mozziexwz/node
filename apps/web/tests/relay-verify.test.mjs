@@ -19,12 +19,22 @@ const member = {
   rateMbps: 5,
 };
 const admin = { ...member, id: "verify-admin", role: "admin" };
+const lineInfos = [
+  {
+    mode: "split",
+    outbound: { telecom: "163", mobile: "CMI" },
+    return: { telecom: "CN2 GIA", unicom: "9929" },
+  },
+  { mode: "private" },
+  undefined,
+];
 const routes = ["r1", "r2", "r3"].map((id, i) => ({
   id,
   name: `线路${i + 1}`,
   online: true,
   level: 1,
   rateMbps: 5,
+  lineInfo: lineInfos[i],
 }));
 const ruleBase = {
   state: "active",
@@ -239,6 +249,38 @@ test(
       );
       const text = await page.locator("main").innerText();
       assert.doesNotMatch(text, /转发|冒险岛|root 运行/);
+    });
+  },
+);
+
+test(
+  "route cards show the carrier line description an admin set",
+  { timeout: 60000 },
+  async () => {
+    await verifyBrowser(async (page) => {
+      await page.goto(base + "/#routes");
+      const cards = page.locator(".route-card");
+      await expect(cards).toHaveCount(3);
+      const split = cards.nth(0).getByLabel("线路说明", { exact: true });
+      await expect(split).toContainText("去程 / 回程线路");
+      await expect(split.getByRole("columnheader")).toHaveText([
+        "",
+        "去程",
+        "回程",
+      ]);
+      const cells = (box, carrier) =>
+        box.getByRole("row", { name: new RegExp("^" + carrier) }).getByRole("cell");
+      await expect(cells(split, "电信")).toHaveText(["163", "CN2 GIA"]);
+      await expect(cells(split, "联通")).toHaveText(["—", "9929"]);
+      await expect(cells(split, "移动")).toHaveText(["CMI", "—"]);
+      const dedicated = cards.nth(1).getByLabel("线路说明", { exact: true });
+      await expect(dedicated).toContainText("专线");
+      for (const carrier of ["电信", "联通", "移动"])
+        await expect(cells(dedicated, carrier)).toHaveText(["不通公网"]);
+      // No description, no box: the card reads as before.
+      await expect(
+        cards.nth(2).getByLabel("线路说明", { exact: true }),
+      ).toHaveCount(0);
     });
   },
 );

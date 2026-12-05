@@ -92,6 +92,8 @@ type Route struct {
 	EntryAuto                 bool         `json:"entryAuto"`
 	Level                     int          `json:"level"`
 	Order                     int          `json:"order"`
+	// LineInfo is the carrier line description users see; display only.
+	LineInfo *RouteLineInfo `json:"lineInfo,omitempty"`
 	// Display-only count populated for admin route list responses; never persisted.
 	LegacyEntryBillingRuleCount int `json:"legacyEntryBillingRuleCount,omitempty"`
 }
@@ -1124,6 +1126,13 @@ func (a *App) relaySaveRoute(w http.ResponseWriter, r *http.Request) {
 	if in.AllowAnyHopSource != nil {
 		route.AllowAnyHopSource = *in.AllowAnyHopSource
 	}
+	// Like the switches, an editor that omits the line description leaves it
+	// as saved; one sent with no mode clears it.
+	lineInfoSent := route.LineInfo != nil
+	if route.LineInfo, err = normalizeRouteLineInfo(route.LineInfo); err != nil {
+		commerceError(w, 400, err)
+		return
+	}
 	err = a.Store.Update(func(s *State) error {
 		if route.Level < 0 || route.Level > 3 {
 			return errors.New("线路等级须为 L1、L2 或 L3")
@@ -1150,6 +1159,9 @@ func (a *App) relaySaveRoute(w http.ResponseWriter, r *http.Request) {
 			if in.AllowAnyHopSource == nil {
 				route.AllowAnyHopSource = old.AllowAnyHopSource
 			}
+			if !lineInfoSent {
+				route.LineInfo = old.LineInfo
+			}
 			// A kept value cannot reopen hops on a route now forwarding a port.
 			route.AllowAnyHopSource = route.AllowAnyHopSource && route.Type != "port_forward"
 			frontChanged = old.AllowAnyFrontSource != route.AllowAnyFrontSource
@@ -1162,12 +1174,13 @@ func (a *App) relaySaveRoute(w http.ResponseWriter, r *http.Request) {
 				r.Version, r.Order, r.Online, r.Availability = 0, 0, false, ""
 				r.LegacyEntryBillingRuleCount = 0
 				r.AllowAnyFrontSource, r.AllowAnyHopSource = false, false
+				r.LineInfo = nil
 				return r
 			}
 			for _, rule := range ListDocs[UserRule](s, "user_rules") {
 				if rule.RouteID == route.ID {
 					if !reflect.DeepEqual(comparable(old), comparable(route)) {
-						return errors.New("此变更涉及拓扑、入口或计费规则，请先处理关联用户配置；名称、接纳开关、运行开关、限速、前置入口源 IP 开关和跳间源 IP 开关可单独修改：" + relayRuleAssociation(s, rule))
+						return errors.New("此变更涉及拓扑、入口或计费规则，请先处理关联用户配置；名称、线路说明、接纳开关、运行开关、限速、前置入口源 IP 开关和跳间源 IP 开关可单独修改：" + relayRuleAssociation(s, rule))
 					}
 					if frontChanged || hopChanged {
 						if err := updateRelayRuleSources(s, &rule, route, frontChanged, hopChanged); err != nil {
