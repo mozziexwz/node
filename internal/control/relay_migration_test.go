@@ -708,7 +708,7 @@ func TestRelayNewExitIsCheckedBeforeTrafficMovesToIt(t *testing.T) {
 		t.Fatal("traffic moved to an exit that failed its check")
 	}
 	answer("success")
-	h.awaitRule(t, key, func(r UserRule) bool { return r.Migration == nil || r.Migration.ExitProbeVerified })
+	h.awaitRule(t, key, func(r UserRule) bool { return r.Migration == nil || len(r.Migration.VerifiedExits) == 1 })
 	h.settle(t)
 	if after := h.rule(t, key); after.Migration != nil || !slices.Equal(h.agentsOf(after.Segments), []string{"0", "1", "3"}) || len(after.RetiringSegments) != 0 {
 		t.Fatalf("no cutover after a passing check: %v", h.agentsOf(after.Segments))

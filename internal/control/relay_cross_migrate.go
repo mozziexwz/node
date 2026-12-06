@@ -249,7 +249,16 @@ func (a *App) relayBuildCrossMigrationRule(s *State, user *User, target Route, s
 	}
 	defer clear(raw)
 	udp := source.UDP != "" && relayVerifySettings(s).Donation != "off" && relayAgentsCapable(s, relayRouteAgents(target), relayruntime.UDPForwardCapability)
-	return a.relayBuildRule(s, user, target, relayRuleSpec{TargetHash: source.TargetHash, TargetHost: source.TargetHost, TargetPort: source.TargetPort, TargetAddresses: addresses, RequestID: "migration:" + migrationID, Config: raw, UDPEligible: udp}, now)
+	built, err := a.relayBuildRule(s, user, target, relayRuleSpec{TargetHash: source.TargetHash, TargetHost: source.TargetHost, TargetPort: source.TargetPort, TargetAddresses: addresses, RequestID: "migration:" + migrationID, Config: raw, UDPEligible: udp}, now)
+	if err != nil {
+		return UserRule{}, err
+	}
+	if check := source.Verify; check != nil && check.State == "exempt" && built.Verify != nil {
+		// An administrator's exemption is about the target, which moves
+		// unchanged: the new rule keeps it instead of being checked again.
+		built.Verify = &RuleVerify{State: "exempt", ExemptReason: check.ExemptReason}
+	}
+	return built, nil
 }
 
 // relayAdvanceCrossMigrations runs after every cleanup pass: a target rule

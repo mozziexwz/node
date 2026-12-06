@@ -461,7 +461,7 @@ func (a *App) relayPlanRuleChange(s *State, rule UserRule, route Route, opts rel
 	// A migration: prepare new segments, widen kept ones that must admit a
 	// new upstream, and leave the rest for the cutover.
 	change.Kind = "migration"
-	m := &RuleMigration{ID: commerceID(), TargetRouteVer: route.Version, Stage: "preparing_downstream", StartedAt: opts.Now, DeadlineAt: opts.Now + relayMigrationDeadlineMS}
+	m := &RuleMigration{ID: commerceID(), TargetRouteVer: route.Version, Stage: "preparing_downstream", StartedAt: opts.Now, DeadlineAt: opts.Now + relayMigrationDeadlineMS, ExitCount: len(layout[len(layout)-1])}
 	for _, layer := range layout {
 		for _, seg := range layer {
 			if isNew[seg] {
@@ -597,7 +597,13 @@ func (a *App) relayPlanEntryAddress(s *State, rule *UserRule, route Route, opts 
 			// the route before this change gave it.
 			previous, _ = relayFrontForward(s, *opts.OldRoute, opts.OldRoute.EntryAddress, host)
 		}
-		if previous != "" && previous != forward {
+		changed := previous != "" && previous != forward
+		if previous == "" && opts.OldRoute != nil {
+			// Where the front forwards is unknown: any change of the entry
+			// addresses may have moved it, so the member is asked to check.
+			changed = opts.OldRoute.EntryAddress != route.EntryAddress || !slices.Equal(opts.OldRoute.EntryAddresses, route.EntryAddresses)
+		}
+		if changed {
 			rule.FrontReprovisionNeeded = true
 			rule.EntryAddressUpdatedAt = opts.Now
 			change.FrontRedeploy = true
@@ -621,7 +627,11 @@ func (a *App) relayPlanEntryAddress(s *State, rule *UserRule, route Route, opts 
 }
 
 // relayMigrationReady reports whether every prepared segment and every
-// widened kept segment runs its new configuration.
+// widened kept segment runs its new configuration. A kept segment widened
+// outright (its new sources cover the old ones) has no ACL hold, so every
+// kept segment with a configuration not yet issued or not yet applied is
+// waited for too: traffic must not reach it before it admits the new
+// upstreams.
 func relayMigrationReady(s *State, rule UserRule, now int64) bool {
 	m := rule.Migration
 	for _, seg := range m.PendingSegments {
@@ -635,27 +645,52 @@ func relayMigrationReady(s *State, rule UserRule, now int64) bool {
 			return false
 		}
 	}
+	for _, ref := range m.TargetOrder {
+		seg := relayRuleFindSegment(&rule, ref)
+		if seg == nil || relayMigrationPending(m, ref) {
+			continue
+		}
+		if (seg.FrontSourcesPending || seg.AckState == "pending" || seg.AppliedGeneration < seg.ConfigGeneration) && !relaySegmentReady(s, *seg, now) {
+			return false
+		}
+	}
 	return true
 }
 
-// relayMigrationNeedsProbe: a new exit is checked against the member's target
-// before traffic moves to it, when its node can run the check.
+// relayMigrationPending reports whether ref names a segment the migration
+// prepares (rather than one it keeps).
+func relayMigrationPending(m *RuleMigration, ref SegmentRef) bool {
+	for _, seg := range m.PendingSegments {
+		if seg.AgentID == ref.AgentID && seg.DeployID == ref.DeployID {
+			return true
+		}
+	}
+	return false
+}
+
+// relayMigrationNeedsProbe returns the next new exit to check against the
+// member's target before traffic moves to it: every new exit of the pool
+// whose node can run the check, one at a time, until each has passed.
 func relayMigrationNeedsProbe(s *State, rule UserRule, now int64) (RelaySegment, string, bool) {
 	m := rule.Migration
 	if m.Mode != "make_before_break" || m.ExitProbeVerified || len(m.TargetOrder) == 0 {
 		return RelaySegment{}, "", false
 	}
-	exitRef := m.TargetOrder[len(m.TargetOrder)-1]
-	for _, seg := range m.PendingSegments {
-		if seg.AgentID != exitRef.AgentID || seg.DeployID != exitRef.DeployID {
+	exits := min(max(m.ExitCount, 1), len(m.TargetOrder))
+	for _, ref := range m.TargetOrder[len(m.TargetOrder)-exits:] {
+		if slices.Contains(m.VerifiedExits, ref) {
 			continue
 		}
-		agent, ok := LoadDoc[RelayAgent](s, "relay_agents", seg.AgentID)
-		targets := relayVerifyTargets(UserRule{TargetPort: rule.TargetPort, Segments: []RelaySegment{seg}})
-		if !ok || !relayTargetProbeCapable(agent, now) || len(targets) == 0 {
-			return RelaySegment{}, "", false
+		for _, seg := range m.PendingSegments {
+			if seg.AgentID != ref.AgentID || seg.DeployID != ref.DeployID {
+				continue
+			}
+			agent, ok := LoadDoc[RelayAgent](s, "relay_agents", seg.AgentID)
+			targets := relayVerifyTargets(UserRule{TargetPort: rule.TargetPort, Segments: []RelaySegment{seg}})
+			if ok && relayTargetProbeCapable(agent, now) && len(targets) > 0 {
+				return seg, targets[0], true
+			}
 		}
-		return seg, targets[0], true
 	}
 	return RelaySegment{}, "", false
 }
@@ -712,7 +747,7 @@ func relayAdvanceMigration(s *State, rule *UserRule, now int64) error {
 				return nil
 			}
 			if _, _, probe := relayMigrationNeedsProbe(s, *rule, now); probe {
-				m.Stage, m.DeadlineAt, m.Stalled = "verifying_new_exit", now+relayMigrationDeadlineMS, false
+				m.Stage, m.DeadlineAt, m.Stalled = "verifying_new_exit", now+m.deadlineSpan(), false
 				return nil
 			}
 		}
@@ -807,6 +842,12 @@ func relayWaitsSatisfied(rule UserRule, waits []UpstreamCutoverWait, retired []S
 		seg := relayRuleFindSegment(&rule, SegmentRef{AgentID: w.AgentID, DeployID: w.DeployID})
 		if seg == nil {
 			continue // it left the rule since; it sends nothing anymore
+		}
+		if relaySegmentStopped(*seg, now) {
+			// Confirmed stopped: it sends nothing, and it can only start again
+			// with a command issued after the cutover. A segment already
+			// stopped before the cutover may never get a newer command.
+			continue
 		}
 		if w.RequiredGeneration <= 0 || seg.AppliedGeneration < w.RequiredGeneration {
 			return false
@@ -935,8 +976,9 @@ func relayMigrationCutover(s *State, rule *UserRule, now int64) error {
 
 	// Barriers. An old upstream U of a leaving or narrowing segment stops
 	// sending to it when: U is kept and has applied a command issued after
-	// this cutover; U is an old entry still serving its grace period and has
-	// been revoked; otherwise (U leaves too) when U's own upstreams have.
+	// this cutover; U is a leaving old entry and its revoke is confirmed
+	// (after its grace period, if any); otherwise (U leaves too) when U's own
+	// upstreams have.
 	oldLayerOf := map[int]int{}
 	for li, layer := range oldLayers {
 		for _, idx := range layer {
@@ -962,10 +1004,9 @@ func relayMigrationCutover(s *State, rule *UserRule, now int64) error {
 			return waits{upstreams: []UpstreamCutoverWait{relayCutoverWait(s, *rule, seg)}}
 		}
 		if oldLayerOf[idx] == 0 {
-			if graceUntil > 0 {
-				return waits{retired: []SegmentRef{ref}}
-			}
-			return waits{}
+			// A leaving entry may still take clients until its own revoke is
+			// confirmed, grace period or not: what it forwards to waits for that.
+			return waits{retired: []SegmentRef{ref}}
 		}
 		var out waits
 		for _, up := range oldLayers[oldLayerOf[idx]-1] {

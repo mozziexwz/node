@@ -88,6 +88,20 @@ type RuleMigration struct {
 	// verifying_new_exit); a failure stalls the change, the old path running.
 	ProbeFailures int    `json:"probeFailures,omitempty"`
 	ProbeMessage  string `json:"probeMessage,omitempty"`
+	// ExitCount is how many of the last TargetOrder entries are exits; every
+	// new one able to run the check is checked, each listed in VerifiedExits
+	// once it passed.
+	ExitCount     int          `json:"exitCount,omitempty"`
+	VerifiedExits []SegmentRef `json:"verifiedExits,omitempty"`
+	// DeadlineMS is how long a stage may take before the change counts as
+	// stalled, scaled to the batch it was saved with (relayMigrationDeadlineMS
+	// at least).
+	DeadlineMS int64 `json:"deadlineMs,omitempty"`
+}
+
+// deadlineSpan is how long one stage of m may take.
+func (m *RuleMigration) deadlineSpan() int64 {
+	return max(relayMigrationDeadlineMS, m.DeadlineMS)
 }
 
 // RuleFrontOp is a customer front being attached to an existing rule

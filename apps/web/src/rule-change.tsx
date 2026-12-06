@@ -111,18 +111,25 @@ export function MemberRuleChange({
         线路正在切换节点（先建后拆），当前配置继续可用，无需操作。
       </Notice>,
     );
+  // A fronted rule's configuration points at its front: downloading again
+  // only helps once the front forwards to the new entry.
+  const frontFirst = !!rule.frontReprovisionNeeded;
   if (rule.graceUntil > now)
     notices.push(
       <Notice key="grace" tone="orange">
-        线路入口已更换，请重新下载配置。旧入口还会服务约{" "}
-        {hoursLeft(rule.graceUntil)} 小时（至 {date(rule.graceUntil)}
-        ），之后使用旧配置将无法连接。
+        {frontFirst
+          ? "线路入口已更换。请先点「更新自备前置机」，部署完成后再重新下载配置。"
+          : "线路入口已更换，请重新下载配置。"}
+        旧入口还会服务约 {hoursLeft(rule.graceUntil)} 小时（至{" "}
+        {date(rule.graceUntil)}），之后
+        {frontFirst ? "未更新的前置机" : "使用旧配置"}将无法连接。
       </Notice>,
     );
   else if (
     rule.configUpdatedAt > 0 &&
     now - rule.configUpdatedAt < configNoticeMS &&
-    !rule.frontOpNotice
+    !rule.frontOpNotice &&
+    !frontFirst
   )
     notices.push(
       <Notice key="updated" tone="orange">
@@ -134,7 +141,7 @@ export function MemberRuleChange({
     notices.push(
       <Notice key="front-needed" tone="orange">
         <div>
-          线路入口已更换，自备前置机需要更新才能继续连接。
+          线路入口已更换，自备前置机需要更新才能继续连接；部署完成后请重新下载配置。
           <div className="mt8">
             <Button className="small" onClick={() => onFront("reprovision")}>
               更新自备前置机
@@ -159,7 +166,11 @@ export function MemberRuleChange({
     );
   if (cross) {
     const other = cross.otherRouteName || "新线路";
-    if (cross.role === "source")
+    if (cross.role === "source" && rule.state === "revoking")
+      notices.push(
+        <Notice key="cross">已确认切换到「{other}」，此线路正在停用。</Notice>,
+      );
+    else if (cross.role === "source")
       notices.push(
         <Notice key="cross" tone="orange">
           <div>
@@ -376,22 +387,23 @@ export function AdminRuleChange({
               {cross.sourceGraceUntil > 0
                 ? `，旧规则将于 ${date(cross.sourceGraceUntil)} 停用。`
                 : "。"}
-              {cross.downloadReadyAt > 0 && (
-                <div className="mt8">
-                  <Button
-                    className="small"
-                    disabled={busy}
-                    onClick={() =>
-                      void run(
-                        "finalize-migration",
-                        "立即停用旧线路上的规则？尚未切换的客户端会断开。",
-                      )
-                    }
-                  >
-                    立即停用旧规则
-                  </Button>
-                </div>
-              )}
+              {cross.downloadReadyAt > 0 &&
+                !(cross.role === "source" && rule.state === "revoking") && (
+                  <div className="mt8">
+                    <Button
+                      className="small"
+                      disabled={busy}
+                      onClick={() =>
+                        void run(
+                          "finalize-migration",
+                          "立即停用旧线路上的规则？尚未切换的客户端会断开。",
+                        )
+                      }
+                    >
+                      立即停用旧规则
+                    </Button>
+                  </div>
+                )}
             </div>
           </Notice>
         )}

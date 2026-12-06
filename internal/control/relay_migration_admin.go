@@ -58,7 +58,7 @@ func (a *App) relayMigrationAction(action string) http.HandlerFunc {
 					return errors.New("此规则没有等待切流的节点切换")
 				}
 				m.ExitProbeVerified, m.Stalled, m.ProbeMessage = true, false, ""
-				m.DeadlineAt = now + relayMigrationDeadlineMS
+				m.DeadlineAt = now + m.deadlineSpan()
 				message = "已跳过新出口连通检查；新节点段全部就绪后立即切流"
 			case "end-grace":
 				ended := 0
@@ -206,7 +206,11 @@ func (a *App) relayCheckMigrationExits(ctx context.Context) {
 					return nil
 				}
 				if report.Status == "success" {
-					rule.Migration.ExitProbeVerified, rule.Migration.ProbeMessage = true, ""
+					// One exit of the pool passed; the others are checked next.
+					if ref := (SegmentRef{AgentID: p.agentID, DeployID: p.deployID}); !slices.Contains(rule.Migration.VerifiedExits, ref) {
+						rule.Migration.VerifiedExits = append(rule.Migration.VerifiedExits, ref)
+					}
+					rule.Migration.ProbeMessage = ""
 				} else {
 					rule.Migration.ProbeFailures++
 					rule.Migration.ProbeMessage = "新出口无法连通用户目标"

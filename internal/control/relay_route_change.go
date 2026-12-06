@@ -158,6 +158,70 @@ func relayChangeGate(s *State, change relayRuleChange, now int64) error {
 }
 
 // relayRecordChange adds one rule's planned change to the impact.
+// relaySyncSeconds is how often a node exchanges commands with the panel;
+// one exchange carries at most relayruntime.MaxV2Commands of them.
+const relaySyncSeconds = 5
+
+// relayCountChangeCommands adds, per node, the commands one rule's change
+// issues: one for each segment it prepares, changes or retires.
+func relayCountChangeCommands(change relayRuleChange, counts map[string]int) {
+	for id, n := range change.NewDeploys {
+		counts[id] += n
+	}
+	for _, id := range change.UpsertAgents {
+		counts[id]++
+	}
+	m := change.Rule.Migration
+	if change.Kind != "migration" || m == nil {
+		return
+	}
+	// segments: active-only (the leaving segments are the running ones not kept)
+	for _, seg := range change.Rule.Segments {
+		if !slices.Contains(m.TargetOrder, relaySegmentRefOf(change.Rule, seg)) {
+			counts[seg.AgentID]++
+		}
+	}
+}
+
+// relayEstimateSeconds is how long the busiest node needs to take every
+// command, a batch per sync, once per stage: three for a migration
+// (prepare, cut over, retire), one in place.
+func relayEstimateSeconds(impact relayImpact, counts map[string]int) int {
+	busiest := 0
+	for _, n := range counts {
+		busiest = max(busiest, n)
+	}
+	batches := max(1, (busiest+relayruntime.MaxV2Commands-1)/relayruntime.MaxV2Commands)
+	switch {
+	case impact.MigratingRuleCount > 0:
+		return max(120, batches*relaySyncSeconds*3)
+	case impact.InPlaceRuleCount > 0 || impact.BillingRuleCount > 0:
+		return max(30, batches*relaySyncSeconds)
+	}
+	return 0
+}
+
+// relayScaleMigrationDeadlines gives each migration of one save time to get
+// through the whole batch: three times the estimate, at least the default.
+func relayScaleMigrationDeadlines(s *State, keys []string, estimateSeconds int) error {
+	span := max(relayMigrationDeadlineMS, int64(estimateSeconds)*3*1000)
+	if span == relayMigrationDeadlineMS {
+		return nil
+	}
+	for _, key := range keys {
+		rule, ok := LoadDoc[UserRule](s, "user_rules", key)
+		if !ok || rule.Migration == nil {
+			continue
+		}
+		rule.Migration.DeadlineMS = span
+		rule.Migration.DeadlineAt = rule.Migration.StartedAt + span
+		if err := SaveDoc(s, "user_rules", key, rule); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func relayRecordChange(s *State, impact *relayImpact, change relayRuleChange, now int64) {
 	switch change.Kind {
 	case "in_place":
@@ -165,7 +229,7 @@ func relayRecordChange(s *State, impact *relayImpact, change relayRuleChange, no
 		impact.raise("reconnect")
 		impact.MaxReconnects = max(impact.MaxReconnects, 1)
 		if change.ProtocolSwitch {
-			impact.warn("跳间协议原地切换（TCP⇄TLS）：上下游节点先后应用期间无法握手，存在短时中断窗口；建议在维护窗口进行，或勾选「并行切换协议」走新端口切流")
+			impact.warn("跳间协议原地切换（TCP⇄TLS）：上下游节点先后应用期间无法握手，存在短时中断窗口；建议在维护窗口进行，或在「在线变更选项」中勾选并行切换，下游先在新端口准备好再切流")
 		}
 	case "migration":
 		impact.MigratingRuleCount++
@@ -242,6 +306,8 @@ func (a *App) relayApplyRouteEdit(s *State, old Route, route Route, opts relayRo
 	tightenLevel := routeLevel(route.Level) > routeLevel(old.Level)
 	requireFront := route.RequireFront && !old.RequireFront
 	planned := map[string]int{}
+	commands := map[string]int{}
+	var migrated []string
 	for _, rule := range rules {
 		if rule.HasFront {
 			impact.FrontedRuleCount++
@@ -292,6 +358,10 @@ func (a *App) relayApplyRouteEdit(s *State, old Route, route Route, opts relayRo
 					planned[id] += n
 				}
 				relayRecordChange(s, &impact, change, opts.Now)
+				relayCountChangeCommands(change, commands)
+				if change.Kind == "migration" {
+					migrated = append(migrated, rule.UserID+":"+rule.RouteID)
+				}
 				rule = change.Rule
 			} else if frontChanged || hopChanged {
 				if err := updateRelayRuleSources(s, &rule, route, frontChanged, hopChanged); err != nil {
@@ -330,11 +400,17 @@ func (a *App) relayApplyRouteEdit(s *State, old Route, route Route, opts relayRo
 		}
 		impact.NodeCapacity = append(impact.NodeCapacity, relayNodeCapacity{AgentID: id, Name: relayAgentLabel(agent), Used: usedBefore[id], Planned: planned[id], Limit: relayAgentCatalogLimit, Level: level})
 	}
-	switch {
-	case impact.MigratingRuleCount > 0:
-		impact.EstimatedSeconds = 120
-	case impact.InPlaceRuleCount > 0 || impact.BillingRuleCount > 0:
-		impact.EstimatedSeconds = 30
+	for _, rule := range rules {
+		if impact.BillingRuleCount > 0 && opts.ApplyBillingToExisting && rule.State != "revoking" {
+			// segments: active-only (a billing update reaches the running segments)
+			for _, seg := range rule.Segments {
+				commands[seg.AgentID]++
+			}
+		}
+	}
+	impact.EstimatedSeconds = relayEstimateSeconds(impact, commands)
+	if err := relayScaleMigrationDeadlines(s, migrated, impact.EstimatedSeconds); err != nil {
+		return impact, err
 	}
 	impact.RequiresConfirm = impact.AffectedRuleCount > 0 || impact.PausedByPolicyCount > 0 || impact.BillingRuleCount > 0
 	return impact, nil

@@ -111,6 +111,7 @@ func relaySharesAddress(a, b RelayAgent) bool {
 func (a *App) relayApplyAgentEdit(s *State, old, next RelayAgent, in relayAgentEditInput, now int64) (relayImpact, error) {
 	impact := newRelayImpact()
 	forcedSwap := false
+	commands := map[string]int{}
 	var routes []Route
 	using := map[string]bool{}
 	for _, route := range ListDocs[Route](s, "routes") {
@@ -256,14 +257,13 @@ func (a *App) relayApplyAgentEdit(s *State, old, next RelayAgent, in relayAgentE
 				return impact, fmt.Errorf("%v：%s", err, relayRuleAssociation(s, rule))
 			}
 			relayRecordChange(s, &impact, change, now)
+			relayCountChangeCommands(change, commands)
 			if err := SaveDoc(s, "user_rules", rule.UserID+":"+rule.RouteID, change.Rule); err != nil {
 				return impact, err
 			}
 		}
 	}
-	if impact.InPlaceRuleCount > 0 {
-		impact.EstimatedSeconds = 30
-	}
+	impact.EstimatedSeconds = relayEstimateSeconds(impact, commands)
 	impact.RequiresConfirm = impact.AffectedRuleCount > 0 || forcedSwap
 	return impact, nil
 }
