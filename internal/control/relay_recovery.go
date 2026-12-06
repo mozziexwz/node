@@ -370,20 +370,19 @@ func bindRelayRecoverySegment(s *State, command RelayV2Command) error {
 		if !backupPauseDecode(raw, &rule) {
 			return errRelayRecovery
 		}
-		if rule.ID != command.RuleID {
+		if !relayRuleOwnsV2ID(rule, command.RuleID) {
 			continue
 		}
-		for i := range rule.Segments {
-			seg := &rule.Segments[i]
-			if seg.AgentID != command.AgentID {
-				continue
+		relayRuleEachSegment(&rule, func(seg *RelaySegment) {
+			if seg.AgentID != command.AgentID || seg.effectiveRuleID(rule.ID) != command.RuleID {
+				return
 			}
 			seg.ProtocolVersion = 2
 			seg.LastCommandID, seg.LastCommandAction = command.CommandID, command.Action
 			seg.ConfigGeneration, seg.RuntimeHash = command.Generation, command.RuntimeHash
 			seg.StopConfirmed = false
 			seg.AckState = "pending"
-		}
+		})
 		rule.ReconcileState = "recovery_required"
 		return SaveDoc(s, "user_rules", key, rule)
 	}
@@ -493,7 +492,7 @@ func (a *App) finalizeRelayRecovery(confirmation string, now int64) error {
 			return errRelayRecovery
 		}
 		for _, rule := range ListDocs[UserRule](s, "user_rules") {
-			for _, seg := range rule.Segments {
+			for _, seg := range relayRuleAllSegments(rule) {
 				if seg.ProtocolVersion != 2 {
 					return errRelayRecovery
 				}
@@ -545,7 +544,7 @@ func (a *App) finalizeRelayRecovery(confirmation string, now int64) error {
 						if action != "upsert" {
 							return errRelayRecovery
 						}
-						for _, seg := range rule.Segments {
+						for _, seg := range relayRuleAllSegments(rule) {
 							if seg.AgentID == agent.ID && (seg.Runtime.RateMbps != seg.IssuedRateMbps || seg.Runtime.EntitlementVersion != seg.IssuedEntitlementVersion || seg.Runtime.UDP != seg.IssuedUDP || seg.FrontSourcesPending) {
 								return errRelayRecovery
 							}
@@ -653,16 +652,19 @@ func (a *App) validateRelayRecoveryFinalization(s *State) error {
 	}
 	for _, rule := range rules {
 		running := false
-		for _, seg := range rule.Segments {
+		// Every segment the rule holds must match its command; only the
+		// running topology is checked against the route below.
+		active := len(rule.Segments)
+		for i, seg := range relayRuleAllSegments(rule) {
 			if _, ok := agents[seg.AgentID]; !ok {
 				return errRelayRecovery
 			}
-			command, ok := commands[seg.AgentID+":"+rule.ID]
+			command, ok := commands[seg.AgentID+":"+seg.effectiveRuleID(rule.ID)]
 			if !ok || seg.ProtocolVersion != 2 || seg.LastCommandID != command.CommandID || seg.LastCommandAction != command.Action || seg.ConfigGeneration != command.Generation || seg.RuntimeHash != command.RuntimeHash || seg.AppliedGeneration != command.Generation || seg.AckState != command.AckState {
 				return errRelayRecovery
 			}
 			if command.Action == "upsert" {
-				running = true
+				running = running || i < active
 				wire, e := a.recoveryWireCommand(command)
 				if e != nil {
 					return e

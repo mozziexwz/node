@@ -132,7 +132,7 @@ func validateRestoreIdle(s *State) error {
 		}
 	}
 	for _, rule := range ListDocs[UserRule](s, "user_rules") {
-		for _, segment := range rule.Segments {
+		for _, segment := range relayRuleAllSegments(rule) {
 			if !restoreSegmentMayKeepLast(s, segment) && segment.LastLease > time.Now().UnixMilli() {
 				return errors.New("请先暂停全部本站中转并等待租约失效")
 			}
@@ -216,7 +216,7 @@ func mergeSafeRestore(current, snapshot *State) (*State, RestorePreflight, error
 			}
 		}
 		// A kept segment may still belong to a previous route topology.
-		for _, segment := range rule.Segments {
+		for _, segment := range relayRuleAllSegments(rule) {
 			if err := protectNode(segment.AgentID); err != nil {
 				return nil, report, err
 			}
@@ -329,7 +329,7 @@ func validateRestoreReferences(s *State) error {
 		if _, ok := LoadDoc[Route](s, "routes", rule.RouteID); !ok {
 			return errors.New("用户中转引用的线路不存在")
 		}
-		for _, segment := range rule.Segments {
+		for _, segment := range relayRuleAllSegments(rule) {
 			if segment.AgentID != "" {
 				if _, ok := LoadDoc[RelayAgent](s, "relay_agents", segment.AgentID); !ok {
 					return errors.New("用户中转保留资源引用的节点不存在")

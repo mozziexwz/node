@@ -67,6 +67,7 @@ func relayRuleStages(rule UserRule, stages []RouteStage) ([]int, bool) {
 // under an unchanged RuntimeHash would take its process's whole cumulative
 // count as new usage if that segment started billing in place.
 func relayRuleBilledAtExit(rule UserRule, layers []int, exit int) bool {
+	// segments: active-only (layers maps the running topology)
 	for i, seg := range rule.Segments {
 		if seg.Runtime.Billing != (layers[i] == exit) {
 			return false
@@ -115,6 +116,9 @@ func updateRelayRuleSources(s *State, rule *UserRule, route Route, front, hops b
 	if rule.State == "revoking" || len(rule.Segments) == 0 || !front && !hops {
 		return nil
 	}
+	if rule.Migration != nil {
+		return errors.New("关联规则正在切换节点，请在切换完成后再更新源 IP 设置：" + relayRuleAssociation(s, *rule))
+	}
 	if rule.Segments[0].AgentID != route.EntryAgentID {
 		return errors.New("关联规则的入口与线路入口不一致，请先处理关联用户配置：" + relayRuleAssociation(s, *rule))
 	}
@@ -134,6 +138,7 @@ func updateRelayRuleSources(s *State, rule *UserRule, route Route, front, hops b
 	}
 	sources := make([][]string, len(rule.Segments))
 	changed := false
+	// segments: active-only (source switches apply to the running topology; a migration was refused above)
 	for i := range rule.Segments {
 		seg := &rule.Segments[i]
 		sources[i] = seg.Runtime.AllowedSources
@@ -157,6 +162,7 @@ func updateRelayRuleSources(s *State, rule *UserRule, route Route, front, hops b
 	if relayRecoveryRequired(s, *rule) {
 		return errors.New("关联规则正在恢复核对，请在恢复后更新源 IP 设置：" + relayRuleAssociation(s, *rule))
 	}
+	// segments: active-only (applies the sources computed for the running topology above)
 	for i := range rule.Segments {
 		seg := &rule.Segments[i]
 		if !relaySameSources(seg.Runtime.AllowedSources, sources[i]) {

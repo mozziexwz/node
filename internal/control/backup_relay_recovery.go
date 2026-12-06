@@ -29,10 +29,11 @@ func restoreSegmentMayKeepLast(s *State, segment RelaySegment) bool {
 }
 
 func restoreRuleNeedsRecovery(s *State, rule UserRule) bool {
-	if rule.ReconcileState == "recovery_required" || restoredRelayRecoveryRequired(s) && len(rule.Segments) > 0 {
+	segments := relayRuleAllSegments(rule)
+	if rule.ReconcileState == "recovery_required" || restoredRelayRecoveryRequired(s) && len(segments) > 0 {
 		return true
 	}
-	for _, segment := range rule.Segments {
+	for _, segment := range segments {
 		if restoreSegmentMayKeepLast(s, segment) {
 			return true
 		}

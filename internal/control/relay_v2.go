@@ -46,7 +46,7 @@ type RelayV2Command struct {
 }
 
 func relayRuleUsesV2(s *State, rule UserRule) bool {
-	for _, seg := range rule.Segments {
+	for _, seg := range relayRuleAllSegments(rule) {
 		if seg.ProtocolVersion == relayruntime.ProtocolV2 {
 			return true
 		}
@@ -60,7 +60,7 @@ func relayRecoveryRequired(s *State, rule UserRule) bool {
 	if rule.ReconcileState == "recovery_required" {
 		return true
 	}
-	for _, seg := range rule.Segments {
+	for _, seg := range relayRuleAllSegments(rule) {
 		agent, _ := LoadDoc[RelayAgent](s, "relay_agents", seg.AgentID)
 		if agent.ReconcileState == "recovery_required" || relayRuleUsesV2(s, rule) && relayAgentRecoveryRequired(s, agent) {
 			return true
@@ -84,7 +84,9 @@ func relayRuleRevoked(rule UserRule, now int64) bool {
 	if rule.FrontStatus == "check_customer_vps" {
 		return false
 	}
-	for _, seg := range rule.Segments {
+	// A rule is gone only when every segment it still holds anywhere,
+	// including those leaving or being prepared, has confirmed its revoke.
+	for _, seg := range relayRuleAllSegments(rule) {
 		if !relaySegmentStopped(seg, now) || seg.ProtocolVersion == relayruntime.ProtocolV2 && seg.LastCommandAction != "revoke" {
 			return false
 		}
@@ -172,13 +174,12 @@ func relayV2ApplyAck(s *State, agent RelayAgent, ack relayruntime.V2Ack, now int
 		return err
 	}
 	for _, rule := range ListDocs[UserRule](s, "user_rules") {
-		if rule.ID != ack.RuleID {
+		if !relayRuleOwnsV2ID(rule, ack.RuleID) {
 			continue
 		}
-		for i := range rule.Segments {
-			seg := &rule.Segments[i]
-			if seg.AgentID != agent.ID || seg.LastCommandID != command.CommandID || seg.ConfigGeneration != ack.Generation {
-				continue
+		relayRuleEachSegment(&rule, func(seg *RelaySegment) {
+			if seg.AgentID != agent.ID || seg.effectiveRuleID(rule.ID) != ack.RuleID || seg.LastCommandID != command.CommandID || seg.ConfigGeneration != ack.Generation {
+				return
 			}
 			seg.AckState, seg.RuntimeState, seg.AckAt, seg.RuntimeObservedAt = ack.State, ack.State, now, now
 			seg.FirewallStatus = ack.FirewallStatus
@@ -188,7 +189,7 @@ func relayV2ApplyAck(s *State, agent RelayAgent, ack relayruntime.V2Ack, now int
 			if ack.State == "stopped" && (command.Action == "pause" || command.Action == "revoke") {
 				seg.AppliedGeneration, seg.StopConfirmed = ack.Generation, true
 			}
-		}
+		})
 		return SaveDoc(s, "user_rules", rule.UserID+":"+rule.RouteID, rule)
 	}
 	return nil // a retained tombstone can be re-ACKed after archival
@@ -210,13 +211,12 @@ func relayV2NewInstance(s *State, agentID string) error {
 	}
 	for _, rule := range ListDocs[UserRule](s, "user_rules") {
 		changed := false
-		for i := range rule.Segments {
-			seg := &rule.Segments[i]
+		relayRuleEachSegment(&rule, func(seg *RelaySegment) {
 			if seg.AgentID == agentID && seg.LastCommandAction == "upsert" && seg.AckState == "ready" {
 				seg.AckState, seg.RuntimeState, seg.RuntimeObservedAt = "persisted", "unknown", 0
 				changed = true
 			}
-		}
+		})
 		if changed {
 			if err := SaveDoc(s, "user_rules", rule.UserID+":"+rule.RouteID, rule); err != nil {
 				return err
@@ -493,13 +493,13 @@ func (a *App) relaySyncAgentV2(w http.ResponseWriter, r *http.Request) {
 		}
 		for _, rule := range ListDocs[UserRule](s, "user_rules") {
 			changed := false
-			for i := range rule.Segments {
-				if rule.Segments[i].AgentID == agent.ID && rule.Segments[i].ProtocolVersion != relayruntime.ProtocolV2 {
-					rule.Segments[i].ProtocolVersion = relayruntime.ProtocolV2
-					rule.Segments[i].StopConfirmed = false
+			relayRuleEachSegment(&rule, func(seg *RelaySegment) {
+				if seg.AgentID == agent.ID && seg.ProtocolVersion != relayruntime.ProtocolV2 {
+					seg.ProtocolVersion = relayruntime.ProtocolV2
+					seg.StopConfirmed = false
 					changed = true
 				}
-			}
+			})
 			if changed {
 				if err := SaveDoc(s, "user_rules", rule.UserID+":"+rule.RouteID, rule); err != nil {
 					return err
@@ -540,6 +540,7 @@ func (a *App) relaySyncAgentV2(w http.ResponseWriter, r *http.Request) {
 					continue
 				}
 				action, reason := relayV2Desired(s, agent, rule, now)
+				// segments: active-only (issues the running topology's intent)
 				for i, seg := range rule.Segments {
 					if seg.AgentID != agent.ID {
 						continue
@@ -552,6 +553,7 @@ func (a *App) relaySyncAgentV2(w http.ResponseWriter, r *http.Request) {
 					// since the billing point moved bill at the exit.
 					if action == "upsert" && i == 0 && !seg.EverReady {
 						ready := true
+						// segments: active-only (an entry opens onto the running downstream)
 						for j, downstream := range rule.Segments {
 							if j > 0 && !relaySegmentReady(s, downstream, now) {
 								ready = false
@@ -568,6 +570,7 @@ func (a *App) relaySyncAgentV2(w http.ResponseWriter, r *http.Request) {
 					rule.Segments[i].ConfigError = false
 				}
 				configError := false
+				// segments: active-only (the rule's sync state follows its running topology)
 				for _, seg := range rule.Segments {
 					configError = configError || seg.ConfigError
 				}
@@ -577,6 +580,7 @@ func (a *App) relaySyncAgentV2(w http.ResponseWriter, r *http.Request) {
 					rule.ReconcileState = ""
 				}
 				allReady := len(rule.Segments) > 0
+				// segments: active-only (a rule is active once its running topology is ready)
 				for _, seg := range rule.Segments {
 					allReady = allReady && relaySegmentReady(s, seg, now)
 				}
@@ -593,7 +597,7 @@ func (a *App) relaySyncAgentV2(w http.ResponseWriter, r *http.Request) {
 			}
 			agent.KeepLastConfirmed = true
 			for _, rule := range ListDocs[UserRule](s, "user_rules") {
-				for _, seg := range rule.Segments {
+				for _, seg := range relayRuleAllSegments(rule) {
 					if seg.AgentID == agent.ID && (seg.ProtocolVersion != relayruntime.ProtocolV2 || seg.ConfigGeneration <= 0 || seg.AppliedGeneration != seg.ConfigGeneration || seg.AckState != "ready" && seg.AckState != "stopped") {
 						agent.KeepLastConfirmed = false
 					}

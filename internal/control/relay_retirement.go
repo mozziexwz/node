@@ -49,7 +49,7 @@ func relayRetirementEvidence(s *State, id string, now int64) (RelayV2Catalog, st
 		return catalog, "", "", "", errRelayRetirement
 	}
 	for _, rule := range rules {
-		for _, segment := range rule.Segments {
+		for _, segment := range relayRuleAllSegments(rule) {
 			if segment.AgentID == id {
 				return catalog, "", "", "", errRelayRetirement
 			}
@@ -86,7 +86,7 @@ func relayRetirementEvidence(s *State, id string, now int64) (RelayV2Catalog, st
 			return catalog, "", "", "", errRelayRetirement
 		}
 		matching := 0
-		for _, seg := range archive.Segments {
+		for _, seg := range relayRuleAllSegments(archive) {
 			if seg.AgentID == id {
 				if !backupPauseSegmentMatches(seg, command) || seg.Runtime.ID != command.RuleID || seg.AckAt <= 0 || seg.RuntimeObservedAt != seg.AckAt || seg.AckAt > command.AppliedAt {
 					return catalog, "", "", "", errRelayRetirement
@@ -105,7 +105,7 @@ func relayRetirementEvidence(s *State, id string, now int64) (RelayV2Catalog, st
 		}
 	}
 	for _, archive := range archives {
-		for _, seg := range archive.Segments {
+		for _, seg := range relayRuleAllSegments(archive) {
 			if seg.AgentID == id {
 				if _, found := commands[id+":"+archive.ID]; !found {
 					return catalog, "", "", "", errRelayRetirement
@@ -244,7 +244,7 @@ func retireRelayAgent(s *State, id string, now int64) error {
 		return errRelayRetirement
 	}
 	for _, rule := range rules {
-		for _, seg := range rule.Segments {
+		for _, seg := range relayRuleAllSegments(rule) {
 			if seg.AgentID == id {
 				return errRelayRetirement
 			}

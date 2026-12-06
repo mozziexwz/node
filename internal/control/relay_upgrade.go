@@ -41,7 +41,7 @@ func legacyRelayUpgradeBlockers(s *State) []string {
 		}
 	}
 	for _, r := range ListDocs[UserRule](s, "user_rules") {
-		for _, seg := range r.Segments {
+		for _, seg := range relayRuleAllSegments(r) {
 			if seg.ProtocolVersion != 2 && !seg.StopConfirmed {
 				ids[seg.AgentID] = true
 			}

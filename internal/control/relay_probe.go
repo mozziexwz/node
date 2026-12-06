@@ -246,6 +246,7 @@ func relayProbeTargetFor(s *State, rule UserRule, now int64) (relayProbeTarget, 
 	if route.Type != "port_forward" && len(route.Exit.AgentIDs) > 0 {
 		exitID = route.Exit.AgentIDs[0]
 	}
+	// segments: active-only (probes the exit that carries traffic now)
 	for _, segment := range rule.Segments {
 		if segment.AgentID != exitID {
 			continue

@@ -156,9 +156,12 @@ func backupPausePreflight(s *State, now int64) BackupPauseReport {
 		if len(rule.Segments) == 0 {
 			block(rule.ID, "", "missing_segments", "现存规则缺少逐段运行或停止证明")
 		}
-		for _, seg := range rule.Segments {
-			key := seg.AgentID + ":" + rule.ID
-			if seg.AgentID == "" || seg.Runtime.ID != rule.ID || segments[key] {
+		// Every segment the rule still holds, running, prepared or leaving,
+		// owns its command; none may be reported as an orphan.
+		for _, seg := range relayRuleAllSegments(rule) {
+			ruleID := seg.effectiveRuleID(rule.ID)
+			key := seg.AgentID + ":" + ruleID
+			if seg.AgentID == "" || seg.Runtime.ID != ruleID || segments[key] {
 				block(rule.ID, seg.AgentID, "invalid_record", "中转段身份缺失或重复")
 			}
 			segments[key] = true
@@ -233,11 +236,11 @@ func backupPausePreflight(s *State, now int64) BackupPauseReport {
 			}
 			if command.Action == "upsert" {
 				var grant RelayBillingGrantV2
-				if !backupPauseDecode(s.Docs["relay_v2_billing_grants"][command.BillingPeriodID], &grant) || grant.ID != command.BillingPeriodID || grant.AgentID != seg.AgentID || grant.RuleID != rule.ID || grant.UserID != rule.UserID || grant.EntitlementVersion != rule.EntitlementVersion || grant.Billing != seg.Runtime.Billing || grant.TrafficMode != rule.TrafficMode || grant.Multiplier != rule.TrafficMultiplierPermille || seg.Runtime.Version < grant.FirstVersion || seg.Runtime.Version > grant.LastVersion {
+				if !backupPauseDecode(s.Docs["relay_v2_billing_grants"][command.BillingPeriodID], &grant) || grant.ID != command.BillingPeriodID || grant.AgentID != seg.AgentID || grant.RuleID != ruleID || grant.UserID != rule.UserID || grant.EntitlementVersion != rule.EntitlementVersion || grant.Billing != seg.Runtime.Billing || grant.TrafficMode != rule.TrafficMode || grant.Multiplier != rule.TrafficMultiplierPermille || seg.Runtime.Version < grant.FirstVersion || seg.Runtime.Version > grant.LastVersion {
 					block(rule.ID, seg.AgentID, "accounting_unconfirmed", "当前命令缺少一致的历史流量记账授权")
 				}
 				route, routeOK := LoadDoc[Route](s, "routes", rule.RouteID)
-				if !routeOK || rule.EntitlementVersion != entitlementVersion(s, rule.UserID) || seg.Runtime.ID != rule.ID || seg.Runtime.Version != rule.Version || seg.IssuedRateMbps != seg.Runtime.RateMbps || seg.Runtime.RateMbps != relayRate(s.Users[rule.UserID], route) || seg.IssuedEntitlementVersion != rule.EntitlementVersion || seg.Runtime.EntitlementVersion != rule.EntitlementVersion || seg.IssuedUDP != seg.Runtime.UDP || seg.FrontSourcesPending {
+				if !routeOK || rule.EntitlementVersion != entitlementVersion(s, rule.UserID) || seg.Runtime.ID != ruleID || seg.Runtime.Version != rule.Version || seg.IssuedRateMbps != seg.Runtime.RateMbps || seg.Runtime.RateMbps != relayRate(s.Users[rule.UserID], route) || seg.IssuedEntitlementVersion != rule.EntitlementVersion || seg.Runtime.EntitlementVersion != rule.EntitlementVersion || seg.IssuedUDP != seg.Runtime.UDP || seg.FrontSourcesPending {
 					block(rule.ID, seg.AgentID, "policy_unconfirmed", "当前权益、限速或配置版本尚未在节点确认")
 				}
 				// TLS private material is sealed and unavailable to this pure

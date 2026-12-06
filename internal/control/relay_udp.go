@@ -22,10 +22,13 @@ func relayUDPEligible(s *State, route Route, info executor.ConfigInfo) bool {
 // the configuration yet. The downloaded configuration gains its UDP binding.
 // A failure leaves the rule waiting for the next passing check.
 func (a *App) relayEnableUDP(s *State, rule *UserRule) error {
-	if rule.UDP != "pending" || len(rule.Segments) == 0 || rule.SealedConfig == "" || rule.HasFront && !rule.FrontUDP {
+	// A topology change in progress opens UDP once it completes, so a
+	// segment it is still preparing cannot be left TCP only.
+	if rule.UDP != "pending" || len(rule.Segments) == 0 || rule.SealedConfig == "" || rule.HasFront && !rule.FrontUDP || rule.Migration != nil {
 		return nil
 	}
 	agents := make([]string, len(rule.Segments))
+	// segments: active-only (UDP opens on the running topology; a migration defers it above)
 	for i, seg := range rule.Segments {
 		agents[i] = seg.AgentID
 	}
@@ -47,6 +50,7 @@ func (a *App) relayEnableUDP(s *State, rule *UserRule) error {
 		return err
 	}
 	rule.SealedConfig, rule.UDP = sealed, "on"
+	// segments: active-only (as above)
 	for i := range rule.Segments {
 		rule.Segments[i].Runtime.UDP = true
 	}

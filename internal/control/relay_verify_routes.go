@@ -186,10 +186,10 @@ func relayResumeRule(rule *UserRule) {
 	}
 	rule.State = "pending"
 	rule.Version++
-	for i := range rule.Segments {
-		rule.Segments[i].Runtime.Version = rule.Version
-		rule.Segments[i].AckState, rule.Segments[i].AckAt = "pending", 0
-	}
+	relayRuleEachLiveSegment(rule, time.Now().UnixMilli(), func(seg *RelaySegment) {
+		seg.Runtime.Version = rule.Version
+		seg.AckState, seg.AckAt = "pending", 0
+	})
 }
 
 // relayVerifyMaintain adapts a rule to the current policy: a pause made by
@@ -622,6 +622,7 @@ func (a *App) relayExitReachesTarget(ctx context.Context, key, target string) st
 			exitIDs = []string{route.EntryAgentID}
 		}
 		exitAgentID = exitIDs[0]
+		// segments: active-only (verifies through the exit that carries traffic now)
 		for _, segment := range rule.Segments {
 			if segment.AgentID == exitAgentID {
 				rule.Segments = []RelaySegment{segment}

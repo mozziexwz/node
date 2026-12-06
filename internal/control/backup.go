@@ -920,12 +920,13 @@ func prepareRestoredRelay(s *State, now int64, disaster bool) error {
 	protectedAgents := map[string]bool{}
 	for _, rule := range ListDocs[UserRule](s, "user_rules") {
 		key := rule.UserID + ":" + rule.RouteID
-		if restoreRuleNeedsRecovery(s, rule) || len(rule.Segments) > 0 {
+		if restoreRuleNeedsRecovery(s, rule) || len(relayRuleAllSegments(rule)) > 0 {
 			// The snapshot cannot prove that an offline process has stopped. Keep
-			// its complete resource identity, including pending revocation intent.
+			// its complete resource identity, including pending revocation intent
+			// and segments a topology change was preparing or leaving.
 			// This is a reconciliation lock, NOT permission to take over the node.
 			rule.ReconcileState = "recovery_required"
-			for _, segment := range rule.Segments {
+			for _, segment := range relayRuleAllSegments(rule) {
 				protectedAgents[segment.AgentID] = true
 			}
 			recovery = true

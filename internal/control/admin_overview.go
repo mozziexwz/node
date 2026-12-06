@@ -229,7 +229,7 @@ func (a *App) overviewStats(s *State, out map[string]any, now time.Time) {
 		if rule.State != "active" && rule.State != "pending" && rule.State != "awaiting_front" {
 			continue
 		}
-		for _, seg := range rule.Segments {
+		for _, seg := range relayRuleAllSegments(rule) {
 			if seg.FirewallStatus == "error" || seg.FirewallStatus == "pending" {
 				firewallPendingByAgent[seg.AgentID] = true
 			}

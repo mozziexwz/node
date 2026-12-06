@@ -148,6 +148,7 @@ func (a *App) relayFrontReady(ctx context.Context, key string) error {
 				return errors.New("本站线路准备失败")
 			}
 			ready = len(rule.Segments) > 0
+			// segments: active-only (the front forwards into the running topology)
 			for _, seg := range rule.Segments {
 				ready = ready && seg.ProtocolVersion == 2 && relaySegmentReady(s, seg, time.Now().UnixMilli())
 			}

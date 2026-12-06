@@ -98,7 +98,11 @@ type Route struct {
 	LegacyEntryBillingRuleCount int `json:"legacyEntryBillingRuleCount,omitempty"`
 }
 type RelaySegment struct {
-	AgentID                  string            `json:"agentId"`
+	AgentID string `json:"agentId"`
+	// DeployID is the v2 rule identity of a segment added by a topology
+	// change, always equal to Runtime.ID; empty for a segment running under
+	// its business rule ID (see effectiveRuleID).
+	DeployID                 string            `json:"deployId,omitempty"`
 	Runtime                  relayruntime.Rule `json:"runtime"`
 	AckState                 string            `json:"ackState"`
 	AckAt                    int64             `json:"ackAt"`
@@ -173,6 +177,10 @@ type UserRule struct {
 	UDP string `json:"udp,omitempty"`
 	// FrontUDP: the customer front forwards UDP too.
 	FrontUDP bool `json:"frontUdp,omitempty"`
+	// Migration is a topology change in progress; RetiringSegments are the
+	// segments it left that still hold ports (see relay_segments.go).
+	Migration        *RuleMigration    `json:"migration,omitempty"`
+	RetiringSegments []RetiringSegment `json:"retiringSegments,omitempty"`
 }
 type UserTarget struct {
 	Hash       string `json:"hash"`
@@ -239,6 +247,7 @@ func relayRuleView(s *State, rule UserRule, admin bool, now int64) RelayRuleView
 	}
 	policyCurrent := rule.EntitlementVersion == entitlementVersion(s, rule.UserID)
 	stopped := true
+	// segments: active-only (readiness and stop state describe the running topology)
 	for _, seg := range rule.Segments {
 		current := seg.Runtime.RateMbps == out.EffectiveRateMbps && seg.Runtime.Version == rule.Version
 		policyCurrent = policyCurrent && current
@@ -275,6 +284,7 @@ func relayRuleView(s *State, rule UserRule, admin bool, now int64) RelayRuleView
 		out.OfflinePolicy, out.KeepLastConfirmed = "keep_last", len(rule.Segments) > 0
 		allReportedRunning := len(rule.Segments) > 0
 		out.ControlStatus, out.RuntimeStatus = "online", "unknown"
+		// segments: active-only (control and runtime status describe the running topology)
 		for _, seg := range rule.Segments {
 			agent, _ := LoadDoc[RelayAgent](s, "relay_agents", seg.AgentID)
 			if agent.LastSeen <= now-relayLeaseMS {
@@ -313,6 +323,7 @@ func relayRuleView(s *State, rule UserRule, admin bool, now int64) RelayRuleView
 		out.SyncState, out.AppliedRateMbps = "config_error", 0
 	}
 	if rule.State == "active" || rule.State == "pending" || rule.State == "awaiting_front" {
+		// segments: active-only (a firewall warning concerns a listener the member uses)
 		for _, seg := range rule.Segments {
 			agent, _ := LoadDoc[RelayAgent](s, "relay_agents", seg.AgentID)
 			if agent.LastSeen > now-relayLeaseMS && (out.SyncState == "active" || out.SyncState == "syncing" || out.SyncState == "awaiting_front") && (seg.FirewallStatus == "error" || seg.FirewallStatus == "pending") {
@@ -337,21 +348,23 @@ func relayRefreshPolicy(s *State, rule *UserRule) {
 	}
 	rate, entitlement := relayRate(u, route), entitlementVersion(s, rule.UserID)
 	changed := rule.EntitlementVersion != entitlement
-	for _, seg := range rule.Segments {
+	now := time.Now().UnixMilli()
+	// Segments being prepared and an old entry inside its grace period serve
+	// on the same terms as the running topology.
+	relayRuleEachLiveSegment(rule, now, func(seg *RelaySegment) {
 		changed = changed || seg.Runtime.RateMbps != rate
-	}
+	})
 	if !changed {
 		return
 	}
 	rule.Version++
 	rule.EntitlementVersion = entitlement
-	for i := range rule.Segments {
-		seg := &rule.Segments[i]
+	relayRuleEachLiveSegment(rule, now, func(seg *RelaySegment) {
 		seg.Runtime.Version, seg.Runtime.RateMbps, seg.Runtime.EntitlementVersion = rule.Version, rate, entitlement
 		if seg.ProtocolVersion != relayruntime.ProtocolV2 {
 			seg.AckState, seg.AckAt = "pending", 0
 		}
-	}
+	})
 	if rule.State == "active" || rule.State == "pending" {
 		rule.State = "pending"
 	}
@@ -542,24 +555,64 @@ func relayAddress(address string) error {
 	}
 	return nil
 }
+
+// relayPublicRule is a member's view of their own rule. It is built field by
+// field, so a field added to UserRule stays out of member responses until it
+// is deliberately listed here: no entry address or port, segments, topology
+// change, sealed configuration, target hash or front address.
 func relayPublicRule(rule UserRule) UserRule {
-	rule = relaySanitizedRule(rule)
-	rule.EntryAddress, rule.EntryPort, rule.TargetHash, rule.FrontHost = "", 0, "", ""
-	rule.Segments = nil
-	return rule
+	return UserRule{
+		ID: rule.ID, UserID: rule.UserID, RouteID: rule.RouteID, RouteName: rule.RouteName,
+		TargetHost: rule.TargetHost, TargetPort: rule.TargetPort,
+		Version: rule.Version, State: rule.State, CreatedAt: rule.CreatedAt, DeleteAfter: rule.DeleteAfter,
+		// FrontTaskID is the member's own front task, which their page opens.
+		HasFront: rule.HasFront, FrontTaskID: rule.FrontTaskID, FrontStatus: rule.FrontStatus, RequestID: rule.RequestID,
+		TrafficBytes: rule.TrafficBytes, InputBytes: rule.InputBytes, OutputBytes: rule.OutputBytes,
+		TrafficEntitlementVersion: rule.TrafficEntitlementVersion, EntitlementVersion: rule.EntitlementVersion,
+		TrafficMode: rule.TrafficMode, TrafficMultiplierPermille: rule.TrafficMultiplierPermille,
+		TLSExpiresAt: rule.TLSExpiresAt, ReconcileState: rule.ReconcileState,
+		Verify: rule.Verify, UDP: rule.UDP, FrontUDP: rule.FrontUDP,
+	}
 }
+
+// relaySanitizedRule is the administrator's view: every segment list keeps
+// its diagnostics but loses targets, source lists and TLS material.
 func relaySanitizedRule(rule UserRule) UserRule {
 	rule.SealedConfig = ""
-	rule.Segments = append([]RelaySegment(nil), rule.Segments...)
-	for i := range rule.Segments {
-		rule.Segments[i].Runtime.Targets = nil
-		rule.Segments[i].Runtime.AllowedSources = nil
-		rule.Segments[i].Runtime.TLSCertificate = ""
-		rule.Segments[i].Runtime.TLSPrivateKey = ""
-		rule.Segments[i].Runtime.TargetTLS = nil
-		rule.Segments[i].SealedTLSKey = ""
+	rule.Segments = sanitizeRelaySegments(rule.Segments)
+	if rule.Migration != nil {
+		migration := *rule.Migration
+		migration.PendingSegments = sanitizeRelaySegments(migration.PendingSegments)
+		rule.Migration = &migration
+	}
+	if rule.RetiringSegments != nil {
+		retiring := append([]RetiringSegment(nil), rule.RetiringSegments...)
+		for i := range retiring {
+			sanitizeRelaySegment(&retiring[i].RelaySegment)
+		}
+		rule.RetiringSegments = retiring
 	}
 	return rule
+}
+
+func sanitizeRelaySegments(segments []RelaySegment) []RelaySegment {
+	if segments == nil {
+		return nil
+	}
+	out := append([]RelaySegment(nil), segments...)
+	for i := range out {
+		sanitizeRelaySegment(&out[i])
+	}
+	return out
+}
+
+func sanitizeRelaySegment(seg *RelaySegment) {
+	seg.Runtime.Targets = nil
+	seg.Runtime.AllowedSources = nil
+	seg.Runtime.TLSCertificate = ""
+	seg.Runtime.TLSPrivateKey = ""
+	seg.Runtime.TargetTLS = nil
+	seg.SealedTLSKey = ""
 }
 func relayReservePort(s *State, agent RelayAgent) (int, error) {
 	return relayReservePortWithReader(s, agent, cryptorand.Reader)
@@ -593,7 +646,7 @@ func relayReservePortWithReader(s *State, agent RelayAgent, random io.Reader, pe
 	}
 	now := time.Now().UnixMilli()
 	for _, rule := range ListDocs[UserRule](s, "user_rules") {
-		for _, seg := range rule.Segments {
+		for _, seg := range relayRuleAllSegments(rule) {
 			if shared(seg.AgentID) {
 				used[seg.Runtime.ListenPort] = true
 			}
@@ -606,7 +659,7 @@ func relayReservePortWithReader(s *State, agent RelayAgent, random io.Reader, pe
 		if rule.State == "revoked" && relayRuleRevoked(rule, now) {
 			continue
 		}
-		for _, seg := range rule.Segments {
+		for _, seg := range relayRuleAllSegments(rule) {
 			if shared(seg.AgentID) {
 				used[seg.Runtime.ListenPort] = true
 			}
@@ -943,7 +996,7 @@ func (a *App) relaySaveAgent(w http.ResponseWriter, r *http.Request) {
 				return errors.New("此节点需要重新关联，目前只允许修改名称；公网地址、启用状态和端口须先核对")
 			}
 			for _, rule := range ListDocs[UserRule](s, "user_rules") {
-				for _, seg := range rule.Segments {
+				for _, seg := range relayRuleAllSegments(rule) {
 					if seg.AgentID == in.ID {
 						if !relayPortAllowed(in.PortRanges, seg.Runtime.ListenPort) {
 							return errors.New("范围修改排除了正在使用的端口，请先删除关联规则")
@@ -1083,7 +1136,7 @@ func (a *App) relayDeleteAgent(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		for _, rule := range ListDocs[UserRule](s, "user_rules") {
-			for _, seg := range rule.Segments {
+			for _, seg := range relayRuleAllSegments(rule) {
 				if seg.AgentID == r.PathValue("id") {
 					associations = append(associations, relayRuleAssociation(s, rule))
 					break
@@ -1424,7 +1477,7 @@ func (a *App) relayUserRules(w http.ResponseWriter, r *http.Request) {
 					q := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("q")))
 					if q != "" {
 						haystack := view.UserEmail + " " + rule.UserID + " " + rule.ID + " " + rule.RouteName + " " + rule.TargetHost
-						for _, seg := range view.Segments {
+						for _, seg := range relayRuleAllSegments(view.UserRule) {
 							haystack += " " + seg.AgentID + " " + seg.AgentName
 						}
 						if !strings.Contains(strings.ToLower(haystack), q) {
@@ -1439,7 +1492,7 @@ func (a *App) relayUserRules(w http.ResponseWriter, r *http.Request) {
 					}
 					if agentID := r.URL.Query().Get("agentId"); agentID != "" {
 						hasAgent := false
-						for _, seg := range rule.Segments {
+						for _, seg := range relayRuleAllSegments(rule) {
 							if seg.AgentID == agentID {
 								hasAgent = true
 								break
@@ -1656,6 +1709,17 @@ func (a *App) relayCreateRule(w http.ResponseWriter, r *http.Request) {
 		}
 		created = true
 		stages := relayRouteStages(route)
+		// The new rule is one more identity on each of its nodes, whose
+		// catalogue never drops a record to make room.
+		planned := map[string]int{}
+		for _, stage := range stages {
+			for _, id := range stage.AgentIDs {
+				planned[id] = 1
+			}
+		}
+		if err := relayCheckAgentCatalogs(s, planned); err != nil {
+			return err
+		}
 		portMap := map[string]int{}
 		for _, stage := range stages {
 			for _, id := range stage.AgentIDs {
@@ -1784,10 +1848,10 @@ func (a *App) relayEditRule(w http.ResponseWriter, r *http.Request) {
 			if rule.State != "active" && rule.State != "pending" {
 				rule.State = "pending"
 				rule.Version++
-				for i := range rule.Segments {
-					rule.Segments[i].Runtime.Version = rule.Version
-					rule.Segments[i].AckState, rule.Segments[i].AckAt = "pending", 0
-				}
+				relayRuleEachLiveSegment(&rule, time.Now().UnixMilli(), func(seg *RelaySegment) {
+					seg.Runtime.Version = rule.Version
+					seg.AckState, seg.AckAt = "pending", 0
+				})
 			}
 		}
 		relayRefreshPolicy(s, &rule)
@@ -1929,6 +1993,7 @@ func (a *App) relayDiagnose(w http.ResponseWriter, r *http.Request) {
 		}
 		exitAgentID = exitIDs[exitIndex]
 		foundExit := false
+		// segments: active-only (diagnosis probes the exit that carries traffic now)
 		for _, segment := range rule.Segments {
 			if segment.AgentID == exitAgentID {
 				rule.Segments = []RelaySegment{segment}

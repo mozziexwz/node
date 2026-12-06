@@ -110,6 +110,7 @@ func relaySegmentACLInfo(rule UserRule, role string, seg RelaySegment) (string, 
 // AllowedSources solely to derive the non-secret policy mode and count summary,
 // and these display fields are never persisted.
 func relayEnrichAdminSegments(s *State, out *UserRule, original UserRule, route Route) {
+	// segments: active-only (labels the running topology's layers; out and original share its order)
 	for i := range out.Segments {
 		seg := &out.Segments[i]
 		srcSeg := *seg
@@ -244,6 +245,7 @@ func (a *App) relayAdminRuleHopStatus(w http.ResponseWriter, r *http.Request) {
 		if out.LegacyEntryBilling {
 			addRec("该多跳规则为升级前按入口计费的历史规则；如需开启「跳间不限制下游源 IP」，需先清理并重建规则以切换为出口计费。")
 		}
+		// segments: active-only (hop status of the running topology, by layer position)
 		for i, seg := range view.Segments {
 			agent, agentOK := LoadDoc[RelayAgent](s, "relay_agents", seg.AgentID)
 			cmd, cmdOK := LoadDoc[RelayV2Command](s, "relay_v2_commands", seg.AgentID+":"+rule.ID)

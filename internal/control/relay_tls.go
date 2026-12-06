@@ -9,6 +9,7 @@ func (a *App) configureRelayTLS(rule *UserRule, stages []RouteStage, _ int64) er
 	certificates := map[string]relayruntime.TLSClient{}
 	expires := time.Now().Add(365 * 24 * time.Hour)
 	rule.TLSExpiresAt = 0
+	// segments: active-only (issues identities for the running topology being built or rotated)
 	for i := range rule.Segments {
 		seg := &rule.Segments[i]
 		seg.Runtime.TargetTLS = nil
@@ -34,6 +35,7 @@ func (a *App) configureRelayTLS(rule *UserRule, stages []RouteStage, _ int64) er
 			continue
 		}
 		for _, id := range stage.AgentIDs {
+			// segments: active-only (pins the running downstream's identities)
 			for j := range rule.Segments {
 				seg := &rule.Segments[j]
 				if seg.AgentID != id {

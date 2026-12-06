@@ -141,7 +141,7 @@ func relayEnrollmentBlockReason(s *State, agent RelayAgent) string {
 		}
 	}
 	for _, rule := range rules {
-		for _, segment := range rule.Segments {
+		for _, segment := range relayRuleAllSegments(rule) {
 			if segment.AgentID == agent.ID {
 				return "节点仍有用户中转，请先处理关联中转后再重新部署"
 			}
@@ -272,6 +272,7 @@ func applyRelayTraffic(s *State, agent RelayAgent, report relayruntime.Traffic, 
 		activeRule = false
 	}
 	owns, billing := false, false
+	// segments: active-only (v1 traffic predates topology changes; a v1 rule has no other segments)
 	for _, seg := range rule.Segments {
 		if seg.AgentID == agent.ID && report.Version > 0 && report.Version <= seg.Runtime.Version {
 			owns = true
