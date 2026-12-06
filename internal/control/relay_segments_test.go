@@ -123,7 +123,7 @@ func TestRelayRuleSegmentSets(t *testing.T) {
 		Migration: &RuleMigration{PendingSegments: []RelaySegment{seg("c", "dep-c")}},
 		RetiringSegments: []RetiringSegment{
 			{RelaySegment: seg("d", ""), GraceUntil: 2000},
-			{RelaySegment: seg("e", "dep-e"), GraceUntil: 500},
+			{RelaySegment: RelaySegment{AgentID: "e", DeployID: "dep-e", LastCommandAction: "revoke"}},
 		},
 	}
 	var all []string
@@ -142,7 +142,7 @@ func TestRelayRuleSegmentSets(t *testing.T) {
 		t.Fatalf("live segments = %v", live)
 	}
 	if rule.Migration.PendingSegments[0].AckState != "pending" || rule.RetiringSegments[0].AckState != "pending" || rule.RetiringSegments[1].AckState != "" {
-		t.Fatal("live visit did not change segments in place, or reached a segment past its grace")
+		t.Fatal("live visit did not change segments in place, or reached a segment already being revoked")
 	}
 	visited := 0
 	relayRuleEachSegment(&rule, func(*RelaySegment) { visited++ })

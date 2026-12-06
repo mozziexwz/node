@@ -181,6 +181,32 @@ type UserRule struct {
 	// segments it left that still hold ports (see relay_segments.go).
 	Migration        *RuleMigration    `json:"migration,omitempty"`
 	RetiringSegments []RetiringSegment `json:"retiringSegments,omitempty"`
+	// BusinessRuleID is set only on an archive record kept under a segment's
+	// own v2 identity (relay_rule_archive[DeployID]); it names the rule.
+	BusinessRuleID string `json:"businessRuleId,omitempty"`
+	// FrontOp is a customer front being attached or replaced on an existing
+	// rule (relay_front_reprovision.go); FrontOpNotice is the last outcome
+	// that needs the member's attention.
+	FrontOp       *RuleFrontOp `json:"frontOp,omitempty"`
+	FrontOpNotice string       `json:"frontOpNotice,omitempty"`
+	// FrontTargetHost and FrontTargetPort are where the customer front
+	// forwards to: the entry address and port it was deployed against.
+	FrontTargetHost string `json:"frontTargetHost,omitempty"`
+	FrontTargetPort int    `json:"frontTargetPort,omitempty"`
+	// EntryAddressUpdatedAt is when the address or port in the member's
+	// configuration last changed, so a new download is needed;
+	// FrontReprovisionNeeded asks a fronted rule to update its front.
+	EntryAddressUpdatedAt  int64 `json:"entryAddressUpdatedAt,omitempty"`
+	FrontReprovisionNeeded bool  `json:"frontReprovisionNeeded,omitempty"`
+	// A move to another route (relay_cross_migrate.go): the source keeps
+	// running until SourceGraceUntil, counted from when the new rule could be
+	// downloaded (its DownloadReadyAt).
+	CrossMigrationID   string `json:"crossMigrationId,omitempty"`
+	MigratedFromRuleID string `json:"migratedFromRuleId,omitempty"`
+	MigratedToRuleID   string `json:"migratedToRuleId,omitempty"`
+	DownloadReadyAt    int64  `json:"downloadReadyAt,omitempty"`
+	SourceGraceHours   int    `json:"sourceGraceHours,omitempty"`
+	SourceGraceUntil   int64  `json:"sourceGraceUntil,omitempty"`
 }
 type UserTarget struct {
 	Hash       string `json:"hash"`
@@ -619,6 +645,33 @@ func relayReservePort(s *State, agent RelayAgent) (int, error) {
 }
 
 func relayReservePortWithReader(s *State, agent RelayAgent, random io.Reader, pending ...map[string]int) (int, error) {
+	used := relayUsedPorts(s, agent, pending...)
+	available := make([]int, 0)
+	for _, pr := range agent.PortRanges {
+		for p := pr.Start; p <= pr.End; p++ {
+			if !used[p] {
+				available = append(available, p)
+			}
+		}
+	}
+	if len(available) == 0 {
+		return 0, errors.New("Agent端口池已耗尽")
+	}
+	index, err := cryptorand.Int(random, big.NewInt(int64(len(available))))
+	if err != nil {
+		return 0, errors.New("安全随机端口分配失败")
+	}
+	return available[index.Int64()], nil
+}
+
+// relayPortFree reports whether port is in the node's ranges and held by no
+// segment, archive or pending claim on it or on a node sharing its address.
+func relayPortFree(s *State, agent RelayAgent, port int, pending ...map[string]int) bool {
+	return relayPortAllowed(agent.PortRanges, port) && !relayUsedPorts(s, agent, pending...)[port]
+}
+
+// relayUsedPorts lists the ports held on the node's addresses.
+func relayUsedPorts(s *State, agent RelayAgent, pending ...map[string]int) map[int]bool {
 	used := map[int]bool{}
 	shared := func(id string) bool {
 		if id == agent.ID {
@@ -665,22 +718,7 @@ func relayReservePortWithReader(s *State, agent RelayAgent, random io.Reader, pe
 			}
 		}
 	}
-	available := make([]int, 0)
-	for _, pr := range agent.PortRanges {
-		for p := pr.Start; p <= pr.End; p++ {
-			if !used[p] {
-				available = append(available, p)
-			}
-		}
-	}
-	if len(available) == 0 {
-		return 0, errors.New("Agent端口池已耗尽")
-	}
-	index, err := cryptorand.Int(random, big.NewInt(int64(len(available))))
-	if err != nil {
-		return 0, errors.New("安全随机端口分配失败")
-	}
-	return available[index.Int64()], nil
+	return used
 }
 
 func orderedRoutes(s *State) []Route {
@@ -776,6 +814,7 @@ func (a *App) RegisterRelay(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/admin/routes", a.relaySaveRoute)
 	mux.HandleFunc("PUT /api/admin/routes/order", a.relayReorderRoutes)
 	mux.HandleFunc("PUT /api/admin/routes/{id}", a.relaySaveRoute)
+	mux.HandleFunc("POST /api/admin/routes/{id}/preview-save", a.relayPreviewRoute)
 	mux.HandleFunc("DELETE /api/admin/routes/{id}", a.relayDeleteRoute)
 	mux.HandleFunc("POST /api/admin/routes/{id}/move", a.relayMoveRoute)
 	mux.HandleFunc("POST /api/admin/routes/{id}/purge-rules", a.relayPurgeRouteRules)
@@ -1160,114 +1199,94 @@ func (a *App) relaySaveRoute(w http.ResponseWriter, r *http.Request) {
 		commerceError(w, 403, err)
 		return
 	}
-	var in struct {
-		Route
-		// The shallower fields win in encoding/json. A nil pointer means an
-		// older editor omitted the switch, which leaves it as saved.
-		AllowAnyFrontSource *bool `json:"allowAnyFrontSource"`
-		AllowAnyHopSource   *bool `json:"allowAnyHopSource"`
-	}
+	var in relayRouteEditInput
 	if err := Decode(r, &in); err != nil {
 		commerceError(w, 400, err)
 		return
 	}
-	route := in.Route
-	route.ID = r.PathValue("id")
-	if in.AllowAnyFrontSource != nil {
-		route.AllowAnyFrontSource = *in.AllowAnyFrontSource
-	}
-	if in.AllowAnyHopSource != nil {
-		route.AllowAnyHopSource = *in.AllowAnyHopSource
-	}
 	// Like the switches, an editor that omits the line description leaves it
 	// as saved; one sent with no mode clears it.
-	lineInfoSent := route.LineInfo != nil
-	if route.LineInfo, err = normalizeRouteLineInfo(route.LineInfo); err != nil {
+	lineInfoSent := in.LineInfo != nil
+	if in.LineInfo, err = normalizeRouteLineInfo(in.LineInfo); err != nil {
 		commerceError(w, 400, err)
 		return
 	}
+	var route Route
+	var impact relayImpact
 	err = a.Store.Update(func(s *State) error {
-		if route.Level < 0 || route.Level > 3 {
-			return errors.New("线路等级须为 L1、L2 或 L3")
-		}
-		route.Level = routeLevel(route.Level)
-		if err := normalizeRelayRoute(s, &route); err != nil {
-			return err
-		}
-		if err := relayValidateRoute(s, route); err != nil {
-			return err
-		}
-		frontChanged, hopChanged := route.AllowAnyFrontSource, route.AllowAnyHopSource
-		if route.ID != "" {
-			old, ok := LoadDoc[Route](s, "routes", route.ID)
-			if !ok {
-				return errors.New("线路不存在")
-			}
-			if err := normalizeRelayRoute(s, &old); err != nil {
+		now := time.Now().UnixMilli()
+		if id := r.PathValue("id"); id != "" {
+			old, edited, err := relayPrepareRouteEdit(s, in, id, lineInfoSent)
+			if err != nil {
 				return err
 			}
-			if in.AllowAnyFrontSource == nil {
-				route.AllowAnyFrontSource = old.AllowAnyFrontSource
+			route = edited
+			// Existing rules follow the edit online: in place, through a
+			// topology migration, or as a confirmed policy change.
+			impact, err = a.relayApplyRouteEdit(s, old, route, in.options(now))
+			if err != nil {
+				return err
 			}
-			if in.AllowAnyHopSource == nil {
-				route.AllowAnyHopSource = old.AllowAnyHopSource
+			if err := relayConfirmImpact(impact, in.ConfirmImpact, in.PreviewFingerprint); err != nil {
+				return err
 			}
-			if !lineInfoSent {
-				route.LineInfo = old.LineInfo
+			audits := []struct {
+				changed bool
+				action  string
+			}{
+				{old.AllowAnyFrontSource != route.AllowAnyFrontSource, "relay_route.front_sources"},
+				{old.AllowAnyHopSource != route.AllowAnyHopSource, "relay_route.hop_sources"},
+				{routeLevel(old.Level) != routeLevel(route.Level), "relay_route.level"},
+				{old.RequireFront != route.RequireFront, "relay_route.require_front"},
+				{old.TrafficMode != route.TrafficMode || old.TrafficMultiplierPermille != route.TrafficMultiplierPermille, "relay_route.billing"},
+				{impact.BillingRuleCount > 0, "relay_route.billing_existing"},
+				{old.EntryAddress != route.EntryAddress || !slices.Equal(old.EntryAddresses, route.EntryAddresses) || old.EntryAuto != route.EntryAuto, "relay_route.entry_addresses"},
+				{!reflect.DeepEqual(relayTopologyComparable(old), relayTopologyComparable(route)), "relay_route.topology"},
 			}
-			// A kept value cannot reopen hops on a route now forwarding a port.
-			route.AllowAnyHopSource = route.AllowAnyHopSource && route.Type != "port_forward"
-			frontChanged = old.AllowAnyFrontSource != route.AllowAnyFrontSource
-			hopChanged = old.AllowAnyHopSource != route.AllowAnyHopSource
-			// Display/admission controls do not change a listener. Rate and
-			// enable changes are applied by the existing confirmed-command path;
-			// the source switches re-issue the hops they govern below.
-			comparable := func(r Route) Route {
-				r.Name, r.Enabled, r.AdmissionsClosed, r.RateMbps = "", false, false, 0
-				r.Version, r.Order, r.Online, r.Availability = 0, 0, false, ""
-				r.LegacyEntryBillingRuleCount = 0
-				r.AllowAnyFrontSource, r.AllowAnyHopSource = false, false
-				r.LineInfo = nil
-				return r
-			}
-			for _, rule := range ListDocs[UserRule](s, "user_rules") {
-				if rule.RouteID == route.ID {
-					if !reflect.DeepEqual(comparable(old), comparable(route)) {
-						return errors.New("此变更涉及拓扑、入口或计费规则，请先处理关联用户配置；名称、线路说明、接纳开关、运行开关、限速、前置入口源 IP 开关和跳间源 IP 开关可单独修改：" + relayRuleAssociation(s, rule))
-					}
-					if frontChanged || hopChanged {
-						if err := updateRelayRuleSources(s, &rule, route, frontChanged, hopChanged); err != nil {
-							return err
-						}
-					}
-					rule.RouteName = route.Name
-					if err := SaveDoc(s, "user_rules", rule.UserID+":"+rule.RouteID, rule); err != nil {
+			for _, audit := range audits {
+				if audit.changed {
+					if err := commerceAudit(s, admin.ID, audit.action, route.ID); err != nil {
 						return err
 					}
 				}
 			}
-			route.Version = old.Version + 1
-			route.Order = old.Order
 		} else {
+			route = in.Route
+			if in.AllowAnyFrontSource != nil {
+				route.AllowAnyFrontSource = *in.AllowAnyFrontSource
+			}
+			if in.AllowAnyHopSource != nil {
+				route.AllowAnyHopSource = *in.AllowAnyHopSource
+			}
+			if route.Level < 0 || route.Level > 3 {
+				return errors.New("线路等级须为 L1、L2 或 L3")
+			}
+			route.Level = routeLevel(route.Level)
+			if err := normalizeRelayRoute(s, &route); err != nil {
+				return err
+			}
+			if err := relayValidateRoute(s, route); err != nil {
+				return err
+			}
 			route.ID = commerceID()
 			route.Version = 1
 			route.Order = 1
 			for _, existing := range ListDocs[Route](s, "routes") {
 				route.Order = max(route.Order, existing.Order+1)
 			}
+			if route.AllowAnyFrontSource {
+				if err := commerceAudit(s, admin.ID, "relay_route.front_sources", route.ID); err != nil {
+					return err
+				}
+			}
+			if route.AllowAnyHopSource {
+				if err := commerceAudit(s, admin.ID, "relay_route.hop_sources", route.ID); err != nil {
+					return err
+				}
+			}
 		}
 		route.Online = false
 		route.LegacyEntryBillingRuleCount = 0
-		if frontChanged {
-			if err := commerceAudit(s, admin.ID, "relay_route.front_sources", route.ID); err != nil {
-				return err
-			}
-		}
-		if hopChanged {
-			if err := commerceAudit(s, admin.ID, "relay_route.hop_sources", route.ID); err != nil {
-				return err
-			}
-		}
 		return SaveDoc(s, "routes", route.ID, route)
 	})
 	if err != nil {
@@ -2266,6 +2285,9 @@ func relayCleanup(s *State, now int64) error {
 		}
 		u := s.Users[rule.UserID]
 		relayRefreshPolicy(s, &rule)
+		if err := relayAdvanceMigration(s, &rule, now); err != nil {
+			return err
+		}
 		if u == nil || u.ExpiresAt <= now {
 			if rule.State != "revoking" {
 				relayRevoke(&rule, now, true)
@@ -2288,10 +2310,7 @@ func relayCleanup(s *State, now int64) error {
 			}
 		}
 		if rule.State == "revoking" && rule.DeleteAfter <= now && relayRuleRevoked(rule, now) {
-			archived := relaySanitizedRule(rule)
-			archived.SealedConfig = ""
-			archived.State = "revoked"
-			if err := SaveDoc(s, "relay_rule_archive", rule.ID, archived); err != nil {
+			if err := archiveRevokedRule(s, rule); err != nil {
 				return err
 			}
 			DeleteDoc(s, "user_rules", key)

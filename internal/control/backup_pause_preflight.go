@@ -156,9 +156,18 @@ func backupPausePreflight(s *State, now int64) BackupPauseReport {
 		if len(rule.Segments) == 0 {
 			block(rule.ID, "", "missing_segments", "现存规则缺少逐段运行或停止证明")
 		}
+		// A topology change or a front operation moves the rule between
+		// configurations; its outcome is not settled until it completes.
+		if rule.Migration != nil {
+			block(rule.ID, "", "migration_in_progress", "规则正在切换节点，请等待切换完成或取消后再停站")
+		}
+		if rule.FrontOp != nil {
+			block(rule.ID, "", "intent_unconfirmed", "客户前置机正在补配或更新，请等待其完成或失败后再停站")
+		}
 		// Every segment the rule still holds, running, prepared or leaving,
 		// owns its command; none may be reported as an orphan.
-		for _, seg := range relayRuleAllSegments(rule) {
+		running := len(rule.Segments)
+		for position, seg := range relayRuleAllSegments(rule) {
 			ruleID := seg.effectiveRuleID(rule.ID)
 			key := seg.AgentID + ":" + ruleID
 			if seg.AgentID == "" || seg.Runtime.ID != ruleID || segments[key] {
@@ -167,6 +176,15 @@ func backupPausePreflight(s *State, now int64) BackupPauseReport {
 			segments[key] = true
 			command, found := commands[key]
 			exact := found && backupPauseSegmentMatches(seg, command)
+			if position >= running {
+				// A prepared segment is covered by the migration block above.
+				// A leaving one is settled only by its confirmed revoke; until
+				// then it may still serve, so the site cannot stop under it.
+				if !relaySegmentRevoked(seg) || !exact || command.Action != "revoke" || command.AckState != "stopped" {
+					block(rule.ID, seg.AgentID, "migration_in_progress", "已迁出的旧节点段尚未确认撤销（端口仍保留），请等待其确认或使用在线整站备份")
+				}
+				continue
+			}
 			// Only a terminal revoke is exempt from current capability/freshness
 			// checks. A paused rule can resume and must retain its durable stop.
 			if rule.State == "revoking" && exact && command.Action == "revoke" && command.AckState == "stopped" && command.AppliedAt > 0 && command.AppliedAt <= now && seg.AckAt == command.AppliedAt && seg.RuntimeObservedAt == command.AppliedAt && seg.RuntimeState == "stopped" {

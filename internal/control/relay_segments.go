@@ -34,23 +34,28 @@ type UpstreamCutoverWait struct {
 }
 
 // ACLHold is a kept segment whose source list was widened for a topology
-// change; it narrows to FinalSources once its upstreams have cut over, or
-// returns to OriginalSources if the change is cancelled.
+// change; it narrows to FinalSources once its old upstreams can no longer
+// send to it, or returns to OriginalSources if the change is cancelled.
 type ACLHold struct {
 	Target          SegmentRef            `json:"target"`
 	FinalSources    []string              `json:"finalSources"`
 	OriginalSources []string              `json:"originalSources"`
-	WaitUpstreams   []UpstreamCutoverWait `json:"waitUpstreams"`
+	WaitUpstreams   []UpstreamCutoverWait `json:"waitUpstreams,omitempty"`
+	// WaitRetired are leaving segments that still serve (an old entry in its
+	// grace period) and must be revoked first.
+	WaitRetired []SegmentRef `json:"waitRetired,omitempty"`
 }
 
 // RetiringSegment left the running topology and keeps its port until its
-// node confirms the revoke. Before GraceUntil it still serves (an old entry
-// during an entry change) and follows the rule's policy like a running one.
+// node confirms the revoke. Until the revoke is issued it may still carry
+// traffic (an upstream not yet cut over, or an old entry in its grace
+// period), so it follows the rule's policy like a running segment.
 type RetiringSegment struct {
 	RelaySegment
 	RetiredAt     int64                 `json:"retiredAt"`
 	Reason        string                `json:"reason"`
 	WaitUpstreams []UpstreamCutoverWait `json:"waitUpstreams,omitempty"`
+	WaitRetired   []SegmentRef          `json:"waitRetired,omitempty"`
 	GraceUntil    int64                 `json:"graceUntil,omitempty"`
 	ForceRevoke   bool                  `json:"forceRevoke,omitempty"`
 }
@@ -70,6 +75,35 @@ type RuleMigration struct {
 	TargetOrder       []SegmentRef   `json:"targetOrder,omitempty"`
 	ACLHolds          []ACLHold      `json:"aclHolds,omitempty"`
 	ExitProbeVerified bool           `json:"exitProbeVerified,omitempty"`
+	// GraceHours keeps a replaced entry serving after the cutover, so
+	// configurations already downloaded keep working for that long.
+	GraceHours int `json:"graceHours,omitempty"`
+	// A new entry changes what the member's configuration points at: the
+	// cutover installs SealedConfig (prepared at planning, the target and
+	// credentials unchanged) with EntryAddress and EntryPort.
+	SealedConfig string `json:"sealedConfig,omitempty"`
+	EntryAddress string `json:"entryAddress,omitempty"`
+	EntryPort    int    `json:"entryPort,omitempty"`
+	// ProbeFailures counts failed checks of the new exit (Stage
+	// verifying_new_exit); a failure stalls the change, the old path running.
+	ProbeFailures int    `json:"probeFailures,omitempty"`
+	ProbeMessage  string `json:"probeMessage,omitempty"`
+}
+
+// RuleFrontOp is a customer front being attached to an existing rule
+// ("attach") or replaced ("reprovision"). The SSH credentials stay in the
+// worker's memory; TaskID is the front task once dispatched.
+type RuleFrontOp struct {
+	ID                 string   `json:"id"`
+	Kind               string   `json:"kind"`
+	FrontHost          string   `json:"frontHost"`
+	TargetHost         string   `json:"targetHost"`
+	TargetPort         int      `json:"targetPort"`
+	TaskID             string   `json:"taskId,omitempty"`
+	StartedAt          int64    `json:"startedAt"`
+	DispatchedAt       int64    `json:"dispatchedAt,omitempty"`
+	PrevState          string   `json:"prevState"`
+	PrevAllowedSources []string `json:"prevAllowedSources,omitempty"`
 }
 
 // effectiveRuleID is the v2 rule identity the segment runs under on its
@@ -126,9 +160,13 @@ func relayRuleEachSegment(rule *UserRule, visit func(*RelaySegment)) {
 
 // relayRuleEachLiveSegment visits the segments that run under the rule's
 // current policy: the running topology, segments being prepared, and leaving
-// segments still inside a grace period. A rate, entitlement or version change
-// reaches all of them, so none keeps serving on stale terms.
+// segments whose revoke has not been issued, since those may still carry
+// traffic (an old entry in its grace period, or a segment whose upstream has
+// not cut over yet). A rate, entitlement or version change reaches all of
+// them, so none keeps serving on stale terms. now is kept for callers that
+// may later bound the visit by time.
 func relayRuleEachLiveSegment(rule *UserRule, now int64, visit func(*RelaySegment)) {
+	_ = now
 	// segments: active-only (the running list is one of the lists visited here)
 	for i := range rule.Segments {
 		visit(&rule.Segments[i])
@@ -139,10 +177,26 @@ func relayRuleEachLiveSegment(rule *UserRule, now int64, visit func(*RelaySegmen
 		}
 	}
 	for i := range rule.RetiringSegments {
-		if rule.RetiringSegments[i].GraceUntil > now {
+		if rule.RetiringSegments[i].LastCommandAction != "revoke" {
 			visit(&rule.RetiringSegments[i].RelaySegment)
 		}
 	}
+}
+
+// relaySegmentRefOf names a segment by node and v2 identity.
+func relaySegmentRefOf(rule UserRule, seg RelaySegment) SegmentRef {
+	return SegmentRef{AgentID: seg.AgentID, DeployID: seg.effectiveRuleID(rule.ID)}
+}
+
+// relayRuleFindSegment finds a running or prepared segment by reference.
+func relayRuleFindSegment(rule *UserRule, ref SegmentRef) *RelaySegment {
+	var found *RelaySegment
+	relayRuleEachSegment(rule, func(seg *RelaySegment) {
+		if found == nil && seg.AgentID == ref.AgentID && seg.effectiveRuleID(rule.ID) == ref.DeployID {
+			found = seg
+		}
+	})
+	return found
 }
 
 // relayRuleOwnsV2ID reports whether a v2 rule identity reported by a node

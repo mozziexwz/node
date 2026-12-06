@@ -5,6 +5,28 @@ import (
 	"time"
 )
 
+// relayTLSServerName is the name a segment's TLS identity is issued for: its
+// node and the v2 identity it runs as.
+func relayTLSServerName(agentID, ruleID string) string {
+	return agentID + "." + ruleID + ".msboost.invalid"
+}
+
+// relayIssueSegmentTLS gives a segment a new TLS identity under the v2
+// identity it runs as, the private key sealed. It returns the expiry.
+func (a *App) relayIssueSegmentTLS(seg *RelaySegment, ruleID string) (int64, error) {
+	expires := time.Now().Add(365 * 24 * time.Hour)
+	cert, key, err := relayruntime.NewTLSIdentity(relayTLSServerName(seg.AgentID, ruleID), expires)
+	if err != nil {
+		return 0, err
+	}
+	sealed, err := a.Seal([]byte(key))
+	if err != nil {
+		return 0, err
+	}
+	seg.Runtime.TLSCertificate, seg.SealedTLSKey, seg.Runtime.TLSPrivateKey = cert, sealed, ""
+	return expires.UnixMilli(), nil
+}
+
 func (a *App) configureRelayTLS(rule *UserRule, stages []RouteStage, _ int64) error {
 	certificates := map[string]relayruntime.TLSClient{}
 	expires := time.Now().Add(365 * 24 * time.Hour)

@@ -27,6 +27,17 @@ type RelayBillingGrantV2 struct {
 	FirstVersion       int64  `json:"firstVersion"`
 	LastVersion        int64  `json:"lastVersion"`
 	CreatedAt          int64  `json:"createdAt"`
+	// BusinessRuleID names the rule when RuleID is a segment's own identity
+	// (a DeployID); empty when the two are the same.
+	BusinessRuleID string `json:"businessRuleId,omitempty"`
+}
+
+// relayGrantBusinessRuleID is the rule a grant's usage is counted on.
+func relayGrantBusinessRuleID(grant RelayBillingGrantV2) string {
+	if grant.BusinessRuleID != "" {
+		return grant.BusinessRuleID
+	}
+	return grant.RuleID
 }
 
 type RelayBillingPeriodV2 struct {
@@ -46,18 +57,23 @@ type relayTrafficCursorV2 struct {
 }
 
 func grantRelayBillingV2(s *State, agentID string, rule UserRule, runtime relayruntime.Rule) (string, error) {
-	if agentID == "" || rule.ID == "" || rule.UserID == "" || runtime.ID != rule.ID || runtime.Version < 1 || runtime.EntitlementVersion < 0 || runtime.EntitlementVersion != rule.EntitlementVersion {
+	// The runtime runs under the rule's ID or, for a segment added by a
+	// topology change, under that segment's own DeployID.
+	if agentID == "" || rule.ID == "" || rule.UserID == "" || runtime.ID == "" || runtime.ID != rule.ID && !relayRuleOwnsV2ID(rule, runtime.ID) || runtime.Version < 1 || runtime.EntitlementVersion < 0 || runtime.EntitlementVersion != rule.EntitlementVersion {
 		return "", errors.New("invalid billing grant identity")
 	}
 	if _, _, err := relayWeightedTraffic(0, 0, rule.TrafficMode, rule.TrafficMultiplierPermille, 0); err != nil {
 		return "", err
 	}
-	identity, _ := json.Marshal([]any{agentID, rule.ID, rule.UserID, runtime.EntitlementVersion, runtime.Billing, rule.TrafficMode, rule.TrafficMultiplierPermille})
+	identity, _ := json.Marshal([]any{agentID, runtime.ID, rule.UserID, runtime.EntitlementVersion, runtime.Billing, rule.TrafficMode, rule.TrafficMultiplierPermille})
 	hash := sha256.Sum256(identity)
 	id := hex.EncodeToString(hash[:])
 	grant, exists := LoadDoc[RelayBillingGrantV2](s, "relay_v2_billing_grants", id)
 	if !exists {
-		grant = RelayBillingGrantV2{ID: id, AgentID: agentID, RuleID: rule.ID, UserID: rule.UserID, EntitlementVersion: runtime.EntitlementVersion, Billing: runtime.Billing, TrafficMode: rule.TrafficMode, Multiplier: rule.TrafficMultiplierPermille, FirstVersion: runtime.Version, LastVersion: runtime.Version, CreatedAt: time.Now().UnixMilli()}
+		grant = RelayBillingGrantV2{ID: id, AgentID: agentID, RuleID: runtime.ID, UserID: rule.UserID, EntitlementVersion: runtime.EntitlementVersion, Billing: runtime.Billing, TrafficMode: rule.TrafficMode, Multiplier: rule.TrafficMultiplierPermille, FirstVersion: runtime.Version, LastVersion: runtime.Version, CreatedAt: time.Now().UnixMilli()}
+		if runtime.ID != rule.ID {
+			grant.BusinessRuleID = rule.ID
+		}
 	} else if runtime.Version < grant.FirstVersion {
 		return "", errors.New("billing grant version rollback")
 	}
@@ -87,18 +103,20 @@ func applyRelayTrafficV2(s *State, agent RelayAgent, report relayruntime.V2Traff
 	if !ok || grant.AgentID != agent.ID || grant.RuleID != report.ID || grant.EntitlementVersion != report.EntitlementVersion || report.Version < grant.FirstVersion || report.Version > grant.LastVersion {
 		return invalid()
 	}
+	// Usage is counted on the business rule, whichever identity carried it.
+	business := relayGrantBusinessRuleID(grant)
 	var associated UserRule
 	collection, associatedKey := "", ""
 	for id := range s.Docs["user_rules"] {
 		rule, valid := LoadDoc[UserRule](s, "user_rules", id)
-		if valid && rule.ID == report.ID {
+		if valid && rule.ID == business {
 			associated, collection, associatedKey = rule, "user_rules", id
 			break
 		}
 	}
 	if collection == "" {
-		if rule, valid := LoadDoc[UserRule](s, "relay_rule_archive", report.ID); valid {
-			associated, collection, associatedKey = rule, "relay_rule_archive", report.ID
+		if rule, valid := LoadDoc[UserRule](s, "relay_rule_archive", business); valid {
+			associated, collection, associatedKey = rule, "relay_rule_archive", business
 		}
 	}
 	key := agent.ID + ":" + report.ID + ":" + report.Epoch

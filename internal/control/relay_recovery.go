@@ -530,7 +530,7 @@ func (a *App) finalizeRelayRecovery(confirmation string, now int64) error {
 				if command.Action == "upsert" {
 					found := false
 					for _, rule := range ListDocs[UserRule](s, "user_rules") {
-						if rule.ID != command.RuleID {
+						if !relayRuleOwnsV2ID(rule, command.RuleID) {
 							continue
 						}
 						found = true

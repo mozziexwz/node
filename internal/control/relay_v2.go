@@ -261,13 +261,19 @@ func relayV2Desired(s *State, agent RelayAgent, rule UserRule, now int64) (strin
 }
 
 func (a *App) relayV2Issue(s *State, catalog *RelayV2Catalog, agent RelayAgent, rule *UserRule, index int, action, reason string) error {
-	seg := &rule.Segments[index]
-	key := agent.ID + ":" + rule.ID
+	return a.relayV2IssueSegment(s, catalog, agent, rule, &rule.Segments[index], action, reason)
+}
+
+// relayV2IssueSegment issues the command for one segment of the rule, under
+// the v2 identity the segment runs as on its node (effectiveRuleID).
+func (a *App) relayV2IssueSegment(s *State, catalog *RelayV2Catalog, agent RelayAgent, rule *UserRule, seg *RelaySegment, action, reason string) error {
+	ruleID := seg.effectiveRuleID(rule.ID)
+	key := agent.ID + ":" + ruleID
 	previous, exists := LoadDoc[RelayV2Command](s, "relay_v2_commands", key)
 	if exists && previous.Action == "revoke" {
 		return nil
 	} // globally unique ID is terminal
-	command := RelayV2Command{AgentID: agent.ID, RuleID: rule.ID, Action: action, Reason: reason, RuntimeHash: previous.RuntimeHash}
+	command := RelayV2Command{AgentID: agent.ID, RuleID: ruleID, Action: action, Reason: reason, RuntimeHash: previous.RuntimeHash}
 	var wireRule relayruntime.Rule
 	if action == "upsert" {
 		wireRule = seg.Runtime
@@ -569,9 +575,31 @@ func (a *App) relaySyncAgentV2(w http.ResponseWriter, r *http.Request) {
 					}
 					rule.Segments[i].ConfigError = false
 				}
+				// Segments a topology change is preparing run under the rule's
+				// policy from the start; leaving ones keep it until nothing can
+				// send them traffic, then are revoked (relayRetiringAction).
+				if rule.Migration != nil {
+					for i := range rule.Migration.PendingSegments {
+						seg := &rule.Migration.PendingSegments[i]
+						if seg.AgentID != agent.ID || action == "upsert" && agent.AccountingDegraded {
+							continue
+						}
+						seg.ConfigError = a.relayV2IssueSegment(s, &catalog, agent, &rule, seg, action, reason) != nil
+					}
+				}
+				for i := range rule.RetiringSegments {
+					leaving := &rule.RetiringSegments[i]
+					if leaving.AgentID != agent.ID {
+						continue
+					}
+					leavingAction, leavingReason := relayRetiringAction(s, agent, rule, *leaving, now)
+					if leavingAction == "upsert" && agent.AccountingDegraded {
+						continue
+					}
+					leaving.ConfigError = a.relayV2IssueSegment(s, &catalog, agent, &rule, &leaving.RelaySegment, leavingAction, leavingReason) != nil
+				}
 				configError := false
-				// segments: active-only (the rule's sync state follows its running topology)
-				for _, seg := range rule.Segments {
+				for _, seg := range relayRuleAllSegments(rule) {
 					configError = configError || seg.ConfigError
 				}
 				if configError {
