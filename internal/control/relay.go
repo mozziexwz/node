@@ -810,6 +810,7 @@ func (a *App) RegisterRelay(mux *http.ServeMux) {
 	mux.HandleFunc("DELETE /api/user/routes/{route}/rules", a.relayDeleteRule)
 	mux.HandleFunc("POST /api/user/routes/{route}/attach-front", a.relayAttachFront)
 	mux.HandleFunc("POST /api/user/routes/{route}/reprovision-front", a.relayReprovisionFront)
+	mux.HandleFunc("POST /api/user/routes/{route}/finalize-migration", a.relayFinalizeMigrationUser)
 	mux.HandleFunc("GET /api/user/routes/{route}/config", a.relayDownload)
 	mux.HandleFunc("POST /api/user/routes/{route}/diagnose", a.relayDiagnose)
 	mux.HandleFunc("POST /api/user/routes/{route}/verify", a.relayVerifyNow)
@@ -830,6 +831,7 @@ func (a *App) RegisterRelay(mux *http.ServeMux) {
 	mux.HandleFunc("PUT /api/admin/routes/order", a.relayReorderRoutes)
 	mux.HandleFunc("PUT /api/admin/routes/{id}", a.relaySaveRoute)
 	mux.HandleFunc("POST /api/admin/routes/{id}/preview-save", a.relayPreviewRoute)
+	mux.HandleFunc("POST /api/admin/routes/{id}/migrate-rules", a.relayMigrateRules)
 	mux.HandleFunc("DELETE /api/admin/routes/{id}", a.relayDeleteRoute)
 	mux.HandleFunc("POST /api/admin/routes/{id}/move", a.relayMoveRoute)
 	mux.HandleFunc("POST /api/admin/routes/{id}/purge-rules", a.relayPurgeRouteRules)
@@ -840,6 +842,7 @@ func (a *App) RegisterRelay(mux *http.ServeMux) {
 	mux.HandleFunc("PATCH /api/admin/user-rules/{id}", a.relayEditRule)
 	mux.HandleFunc("DELETE /api/admin/user-rules/{id}", a.relayDeleteRule)
 	mux.HandleFunc("POST /api/admin/user-rules/{id}/verify", a.relayAdminVerify)
+	mux.HandleFunc("POST /api/admin/user-rules/{id}/finalize-migration", a.relayFinalizeMigrationAdmin)
 	for _, action := range []string{"cancel-migration", "force-cutover", "end-grace", "force-retire"} {
 		mux.HandleFunc("POST /api/admin/user-rules/{id}/"+action, a.relayMigrationAction(action))
 	}
@@ -1692,88 +1695,15 @@ func (a *App) relayCreateRule(w http.ResponseWriter, r *http.Request) {
 				return err
 			}
 		}
-		out = UserRule{ID: commerceID(), UserID: u.ID, RouteID: route.ID, RouteName: route.Name, TargetHash: targetHash, TargetHost: info.TargetHost, TargetPort: info.TargetPort, Version: 1, State: "pending", EntryAddress: route.EntryAddress, CreatedAt: now, RequestID: in.RequestID, TrafficEntitlementVersion: entitlementVersion(s, u.ID)}
-		out.EntitlementVersion = entitlementVersion(s, u.ID)
-		out.TrafficMode, out.TrafficMultiplierPermille = route.TrafficMode, route.TrafficMultiplierPermille
+		frontHost := ""
 		if in.Front != nil {
-			out.State, out.FrontHost = "awaiting_front", in.Front.Host
+			frontHost = in.Front.Host
 		}
-		if relayVerifySettings(s).Donation != "off" {
-			// Checked as soon as every segment is running.
-			out.Verify = &RuleVerify{State: "pending"}
-		}
-		if relayUDPEligible(s, route, info) {
-			out.UDP = "pending"
-		}
-		created = true
-		stages := relayRouteStages(route)
-		// The new rule is one more identity on each of its nodes, whose
-		// catalogue never drops a record to make room.
-		planned := map[string]int{}
-		for _, stage := range stages {
-			for _, id := range stage.AgentIDs {
-				planned[id] = 1
-			}
-		}
-		if err := relayCheckAgentCatalogs(s, planned); err != nil {
-			return err
-		}
-		portMap := map[string]int{}
-		for _, stage := range stages {
-			for _, id := range stage.AgentIDs {
-				agent, _ := LoadDoc[RelayAgent](s, "relay_agents", id)
-				port, err := relayReservePortWithReader(s, agent, cryptorand.Reader, portMap)
-				if err != nil {
-					return err
-				}
-				portMap[id] = port
-			}
-		}
-		rate := relayRate(user, route)
-		for i, stage := range stages {
-			for _, id := range stage.AgentIDs {
-				targets := []string{}
-				strategy := "round"
-				if i == len(stages)-1 {
-					targets = append(targets, targetAddresses...)
-				} else {
-					strategy = stages[i+1].Strategy
-					for _, nextID := range stages[i+1].AgentIDs {
-						next, _ := LoadDoc[RelayAgent](s, "relay_agents", nextID)
-						address, err := relayConnectionAddress(next, route.AddressPreference, stages[i+1].ConnectIP)
-						if err != nil {
-							return err
-						}
-						targets = append(targets, net.JoinHostPort(address, strconv.Itoa(portMap[nextID])))
-					}
-				}
-				sources := []string{}
-				if i > 0 {
-					sources = relayStageAllowedSources(s, stages, i, route.AllowAnyHopSource)
-				} else if in.Front != nil {
-					sources = relayFrontAllowedSources(in.Front.Host, route.AllowAnyFrontSource)
-				}
-				// Every path to the target crosses the exit layer, so a rule is
-				// billed there once, whichever hop admits the client. The point
-				// is fixed for the rule's life: see relayRuleBilledAtExit.
-				out.Segments = append(out.Segments, RelaySegment{AgentID: id, Runtime: relayruntime.Rule{ID: out.ID, Version: out.Version, ListenPort: portMap[id], Targets: targets, AllowedSources: sources, Strategy: strategy, Protocol: stage.Protocol, RateMbps: rate, Billing: i == len(stages)-1, EntitlementVersion: out.EntitlementVersion}, AckState: "pending"})
-			}
-		}
-		if err := a.configureRelayTLS(&out, stages, user.ExpiresAt); err != nil {
-			return err
-		}
-		out.EntryPort = portMap[route.EntryAgentID]
-		raw, err := executor.RewriteClientConfig(in.Config, out.EntryAddress, out.EntryPort)
+		built, err := a.relayBuildRule(s, user, route, relayRuleSpec{TargetHash: targetHash, TargetHost: info.TargetHost, TargetPort: info.TargetPort, TargetAddresses: targetAddresses, RequestID: in.RequestID, Config: in.Config, FrontHost: frontHost, UDPEligible: relayUDPEligible(s, route, info)}, now)
 		if err != nil {
 			return err
 		}
-		out.SealedConfig, err = a.Seal(raw)
-		if err != nil {
-			return err
-		}
-		if in.Front != nil {
-			out.SealedConfig = ""
-		}
+		out, created = built, true
 		if err := SaveDoc(s, "user_targets", u.ID, UserTarget{Hash: targetHash, Host: info.TargetHost, Port: info.TargetPort}); err != nil {
 			return err
 		}
@@ -1787,6 +1717,109 @@ func (a *App) relayCreateRule(w http.ResponseWriter, r *http.Request) {
 		a.startRelayFront(out, *in.Front, append([]byte(nil), in.Config...))
 	}
 	WriteJSON(w, 202, relayPublicRule(out))
+}
+
+// relayRuleSpec is what a new rule is built from.
+type relayRuleSpec struct {
+	TargetHash, TargetHost string
+	TargetPort             int
+	// TargetAddresses are the resolved, validated addresses the exit dials.
+	TargetAddresses []string
+	RequestID       string
+	// Config is the member's client configuration, pointed at the entry.
+	Config []byte
+	// FrontHost is a customer front deployed after creation, if any.
+	FrontHost   string
+	UDPEligible bool
+}
+
+// relayBuildRule builds a new rule on a normalized, validated route: a
+// segment per node with reserved ports, TLS identities and the member's
+// sealed configuration. The caller saves it.
+func (a *App) relayBuildRule(s *State, user *User, route Route, spec relayRuleSpec, now int64) (UserRule, error) {
+	out := UserRule{ID: commerceID(), UserID: user.ID, RouteID: route.ID, RouteName: route.Name, TargetHash: spec.TargetHash, TargetHost: spec.TargetHost, TargetPort: spec.TargetPort, Version: 1, State: "pending", EntryAddress: route.EntryAddress, CreatedAt: now, RequestID: spec.RequestID, TrafficEntitlementVersion: entitlementVersion(s, user.ID)}
+	out.EntitlementVersion = entitlementVersion(s, user.ID)
+	out.TrafficMode, out.TrafficMultiplierPermille = route.TrafficMode, route.TrafficMultiplierPermille
+	if spec.FrontHost != "" {
+		out.State, out.FrontHost = "awaiting_front", spec.FrontHost
+	}
+	if relayVerifySettings(s).Donation != "off" {
+		// Checked as soon as every segment is running.
+		out.Verify = &RuleVerify{State: "pending"}
+	}
+	if spec.UDPEligible {
+		out.UDP = "pending"
+	}
+	stages := relayRouteStages(route)
+	// The new rule is one more identity on each of its nodes, whose
+	// catalogue never drops a record to make room.
+	planned := map[string]int{}
+	for _, stage := range stages {
+		for _, id := range stage.AgentIDs {
+			planned[id] = 1
+		}
+	}
+	if err := relayCheckAgentCatalogs(s, planned); err != nil {
+		return UserRule{}, err
+	}
+	portMap := map[string]int{}
+	for _, stage := range stages {
+		for _, id := range stage.AgentIDs {
+			agent, _ := LoadDoc[RelayAgent](s, "relay_agents", id)
+			port, err := relayReservePortWithReader(s, agent, cryptorand.Reader, portMap)
+			if err != nil {
+				return UserRule{}, err
+			}
+			portMap[id] = port
+		}
+	}
+	rate := relayRate(user, route)
+	for i, stage := range stages {
+		for _, id := range stage.AgentIDs {
+			targets := []string{}
+			strategy := "round"
+			if i == len(stages)-1 {
+				targets = append(targets, spec.TargetAddresses...)
+			} else {
+				strategy = stages[i+1].Strategy
+				for _, nextID := range stages[i+1].AgentIDs {
+					next, _ := LoadDoc[RelayAgent](s, "relay_agents", nextID)
+					address, err := relayConnectionAddress(next, route.AddressPreference, stages[i+1].ConnectIP)
+					if err != nil {
+						return UserRule{}, err
+					}
+					targets = append(targets, net.JoinHostPort(address, strconv.Itoa(portMap[nextID])))
+				}
+			}
+			sources := []string{}
+			if i > 0 {
+				sources = relayStageAllowedSources(s, stages, i, route.AllowAnyHopSource)
+			} else if spec.FrontHost != "" {
+				sources = relayFrontAllowedSources(spec.FrontHost, route.AllowAnyFrontSource)
+			}
+			// Every path to the target crosses the exit layer, so a rule is
+			// billed there once, whichever hop admits the client. The point
+			// is fixed for the rule's life: see relayRuleBilledAtExit.
+			out.Segments = append(out.Segments, RelaySegment{AgentID: id, Runtime: relayruntime.Rule{ID: out.ID, Version: out.Version, ListenPort: portMap[id], Targets: targets, AllowedSources: sources, Strategy: strategy, Protocol: stage.Protocol, RateMbps: rate, Billing: i == len(stages)-1, EntitlementVersion: out.EntitlementVersion}, AckState: "pending"})
+		}
+	}
+	if err := a.configureRelayTLS(&out, stages, user.ExpiresAt); err != nil {
+		return UserRule{}, err
+	}
+	out.EntryPort = portMap[route.EntryAgentID]
+	raw, err := executor.RewriteClientConfig(spec.Config, out.EntryAddress, out.EntryPort)
+	if err != nil {
+		return UserRule{}, err
+	}
+	out.SealedConfig, err = a.Seal(raw)
+	clear(raw)
+	if err != nil {
+		return UserRule{}, err
+	}
+	if spec.FrontHost != "" {
+		out.SealedConfig = ""
+	}
+	return out, nil
 }
 func (a *App) relayEditRule(w http.ResponseWriter, r *http.Request) {
 	admin := strings.Contains(r.URL.Path, "/admin/")
@@ -2300,6 +2333,9 @@ func relayCleanup(s *State, now int64) error {
 		if err := SaveDoc(s, "user_rules", key, rule); err != nil {
 			return err
 		}
+	}
+	if err := relayAdvanceCrossMigrations(s, now); err != nil {
+		return err
 	}
 	for id := range s.Docs["user_targets"] {
 		target, _ := LoadDoc[UserTarget](s, "user_targets", id)
