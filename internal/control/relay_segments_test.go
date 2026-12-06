@@ -72,7 +72,7 @@ func TestRelayPublicRuleIsWhitelist(t *testing.T) {
 	}
 	slices.Sort(got)
 	want := []string{
-		"createdAt", "deleteAfter", "entitlementVersion", "frontStatus", "frontTaskId", "frontUdp",
+		"createdAt", "deleteAfter", "entitlementVersion", "frontOpNotice", "frontReprovisionNeeded", "frontStatus", "frontTaskId", "frontUdp",
 		"hasFront", "id", "inputBytes", "outputBytes", "reconcileState", "requestId", "routeId",
 		"routeName", "state", "targetHash", "targetHost", "targetPort", "tlsExpiresAt", "trafficBytes",
 		"trafficEntitlementVersion", "trafficMode", "trafficMultiplierPermille", "udp", "userId",
@@ -85,7 +85,7 @@ func TestRelayPublicRuleIsWhitelist(t *testing.T) {
 	if string(fields["targetHash"]) != `""` {
 		t.Fatalf("member rule carries the target hash: %s", fields["targetHash"])
 	}
-	for _, secret := range []string{"deployId", "pendingSegments", "retiringSegments", "aclHolds", "entryAddress", "sealedConfig", "frontHost"} {
+	for _, secret := range []string{"deployId", "pendingSegments", "retiringSegments", "aclHolds", "entryAddress", "sealedConfig", "frontHost", "frontOp\"", "prevAllowedSources", "frontTargetHost", "migratedToRuleId", "migration\""} {
 		if strings.Contains(string(raw), secret) {
 			t.Fatalf("member rule leaks %q: %s", secret, raw)
 		}

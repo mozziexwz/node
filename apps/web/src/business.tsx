@@ -40,6 +40,7 @@ import { relayMemberLabel, relayNeedsRecovery } from "./relay-status";
 import { RelayStatusDetail } from "./relay-status-view";
 import { LineInfoView } from "./line-info";
 import { RuleVerify } from "./relay-verify";
+import { MemberRuleChange, memberFrontAction } from "./rule-change";
 
 export function Account({
   user,
@@ -696,6 +697,10 @@ export function Routes({
       fingerprint: "",
     }),
     [useFront, setUseFront] = useState(false),
+    [frontOp, setFrontOp] = useState<{
+      route: RecordData;
+      kind: "attach" | "reprovision";
+    } | null>(null),
     [message, setMessage] = useState(""),
     [diagnosis, setDiagnosis] = useState<RecordData | null>(null),
     [diagnosing, setDiagnosing] = useState(false),
@@ -767,6 +772,16 @@ export function Routes({
     reloadRules();
     reload();
   }, 5000);
+  function openFront(route: RecordData, kind: "attach" | "reprovision") {
+    setFront({
+      host: "",
+      port: 22,
+      user: "root",
+      password: "",
+      fingerprint: "",
+    });
+    setFrontOp({ route, kind });
+  }
   return (
     <>
       <Header
@@ -901,6 +916,14 @@ export function Routes({
                   onDone={reloadRules}
                 />
               )}
+              {rule && (
+                <MemberRuleChange
+                  rule={rule}
+                  routeId={route.id}
+                  onAction={action}
+                  onFront={(kind) => openFront(route, kind)}
+                />
+              )}
               {rule?.frontStatus === "check_customer_vps" && (
                 <Notice tone="orange">
                   前置机执行结果需要核查。请核查并按本次任务清理残留；完成前会保留线路端口，不要重复部署。
@@ -968,6 +991,20 @@ export function Routes({
                     >
                       {rule.state === "paused" ? "恢复" : "暂停"}
                     </Button>
+                    {memberFrontAction(rule) && !relayNeedsRecovery(rule) && (
+                      <Button
+                        onClick={() =>
+                          openFront(
+                            route,
+                            memberFrontAction(rule) as "attach" | "reprovision",
+                          )
+                        }
+                      >
+                        {memberFrontAction(rule) === "attach"
+                          ? "绑定自备前置机"
+                          : "更新自备前置机"}
+                      </Button>
+                    )}
                     <Button
                       disabled={relayNeedsRecovery(rule)}
                       onClick={() => {
@@ -1111,6 +1148,43 @@ export function Routes({
             )}
             <Notice tone="orange">
               仅创建当前线路。有效期间可以再次下载配置。到期后本站申请停止中转，离线节点需等待重新连接后执行；自备前置机由你自行清理。
+            </Notice>
+          </AsyncForm>
+        </Modal>
+      )}
+      {frontOp && (
+        <Modal
+          title={`${frontOp.kind === "attach" ? "绑定" : "更新"}自备前置机 · ${frontOp.route.name}`}
+          onClose={() => {
+            setFrontOp(null);
+            setFront(withoutSecrets(front));
+          }}
+        >
+          <AsyncForm
+            label="开始部署前置机"
+            onSubmit={async () => {
+              const prepared = await prepareSSH(front, setFront);
+              await post(
+                `/api/user/routes/${frontOp.route.id}/${frontOp.kind}-front`,
+                { front: prepared },
+              );
+              setFrontOp(null);
+              setFront(withoutSecrets(front));
+              reloadRules();
+            }}
+          >
+            <Notice>
+              {frontOp.kind === "attach"
+                ? "在你的 VPS 上部署前置中转，连接本线路入口。部署期间线路保持原设置运行，完成后客户端需改为经前置机连接。"
+                : "在前置机上重新部署指向本线路当前入口的中转，用于入口更换后恢复连接，或改用另一台 VPS。部署期间线路保持原设置运行；改用新 VPS 时旧前置机由你自行清理。"}
+            </Notice>
+            <SSHFields
+              value={front}
+              onChange={setFront}
+              title="前置机 IP 地址"
+            />
+            <Notice tone="orange">
+              部署完成后请重新下载此线路的配置：入口将改为放行前置机，旧配置可能无法再连接。部署失败时线路保持原设置，可检查后重试。
             </Notice>
           </AsyncForm>
         </Modal>

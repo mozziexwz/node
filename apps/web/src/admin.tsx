@@ -9,6 +9,8 @@ import {
   relayStatus,
 } from "./relay-status";
 import { RelayStatusDetail } from "./relay-status-view";
+import { saveWithPreview, useImpactConfirm } from "./change-impact";
+import { AdminRuleChange, RuleChangeBadges } from "./rule-change";
 import { SiteSettings } from "./site-settings";
 import { RelayCodeSettings } from "./relay-code";
 import { LauncherSettings, settingsTabKey } from "./launcher";
@@ -409,6 +411,7 @@ export function ResourcePage({
       (r.segments || []).some((seg: RecordData) => seg.agentId === agentID),
     ).length;
   }
+  const [askImpact, impactDialog] = useImpactConfirm("确认节点变更影响");
   const [editing, setEditing] = useState<RecordData | null>(null),
     [values, setValues] = useState<RecordData>({}),
     [message, setMessage] = useState(""),
@@ -1109,11 +1112,24 @@ export function ResourcePage({
                 if (warning && !confirm(`${warning}。确认保存新的席位上限？`))
                   throw new Error("已取消保存，席位上限未修改");
               }
-              const response = await post(
-                s.url + (editing.id ? "/" + editing.id : ""),
-                body,
-                editing.id ? s.method || "PUT" : "POST",
-              );
+              // A node edit re-plans the rules on it: preview, then save
+              // bound to that preview.
+              const response =
+                kind === "agents" && editing.id
+                  ? await saveWithPreview(
+                      `${s.url}/${editing.id}/preview-save`,
+                      `${s.url}/${editing.id}`,
+                      {
+                        ...body,
+                        forceSingleStepReplace: !!values.forceSingleStepReplace,
+                      },
+                      askImpact,
+                    )
+                  : await post(
+                      s.url + (editing.id ? "/" + editing.id : ""),
+                      body,
+                      editing.id ? s.method || "PUT" : "POST",
+                    );
               if (response.token || response.enrollmentToken)
                 setToken(response);
               setEditing(null);
@@ -1193,9 +1209,28 @@ export function ResourcePage({
                   ),
                 )}
             </div>
+            {kind === "agents" && editing.id && (
+              <>
+                <Check
+                  className="mt16"
+                  checked={!!values.forceSingleStepReplace}
+                  onChange={(e) =>
+                    setValues({
+                      ...values,
+                      forceSingleStepReplace: e.target.checked,
+                    })
+                  }
+                  label="强制单步替换地址（节点是隧道上一跳时，默认要求先追加新 IP、再删除旧 IP；单步替换在节点出站地址切换前会中断）"
+                />
+                <p className="muted mt8">
+                  保存前会预览对运行中规则的影响：增删公网 IP、端口范围等变更会原地重新规划此节点上的规则，确认后在线生效。
+                </p>
+              </>
+            )}
           </AsyncForm>
         </Modal>
       )}
+      {impactDialog}
       {blockedAgent && kind === "agents" && (
         <Modal
           title={`节点维护：${blockedAgent.name}`}
@@ -2508,6 +2543,9 @@ export function AdminRules() {
               {relayStatus(r).stopText && (
                 <small>{relayStatus(r).stopText}</small>
               )}
+              <span className="actions wrap mt8">
+                <RuleChangeBadges rule={r} />
+              </span>
             </span>,
             <VerifyBadge verify={r.verify} />,
             (Number(r.trafficBytes || 0) / 1e9).toFixed(2) + " GB",
@@ -2541,6 +2579,7 @@ export function AdminRules() {
               </p>
               <p className="mt8">状态：{status(selected)}</p>
               <RelayStatusDetail rule={selected} />
+              <AdminRuleChange rule={selected} onChanged={reload} />
               <AdminRuleVerify rule={selected} onChanged={reload} />
               <div className="between mt16">
                 <h3>逐段状态与策略</h3>

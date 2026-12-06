@@ -4,6 +4,7 @@ import { api, post, array, RecordData } from "./api";
 import { clearPageFilter, peekPageFilter } from "./navigation";
 import { LineInfoEditor, LineInfoSummary } from "./line-info";
 import { lineInfoDraft, lineInfoPayload } from "./line-info-model";
+import { saveWithPreview, useImpactConfirm } from "./change-impact";
 import {
   Header,
   Button,
@@ -254,6 +255,8 @@ export function RouteBuilder() {
         ?.capabilities?.includes("udp_forward_v1"),
     );
   const [editing, setEditing] = useState<RecordData | null>(null);
+  const [migrateFrom, setMigrateFrom] = useState<RecordData | null>(null);
+  const [askImpact, impactDialog] = useImpactConfirm("确认线路变更影响");
   const [message, setMessage] = useState("");
   const [orderedIds, setOrderedIds] = useState<string[] | null>(null);
   const [reordering, setReordering] = useState(false);
@@ -328,6 +331,10 @@ export function RouteBuilder() {
               (route.trafficMultiplierPermille || 1000) / 1000,
             ),
             lineDraft: lineInfoDraft(route.lineInfo),
+            graceHours: 48,
+            applyBillingToExisting: false,
+            parallelProtocol: false,
+            cancelPendingMigration: false,
           }
         : {
             name: "",
@@ -545,6 +552,7 @@ export function RouteBuilder() {
                 <ArrowDown size={15} />
               </Button>
               <Button onClick={() => open(route)}>编辑</Button>
+              <Button onClick={() => setMigrateFrom(route)}>迁移规则</Button>
               <Button
                 className="danger"
                 onClick={async () => {
@@ -598,7 +606,7 @@ export function RouteBuilder() {
         >
           <p className="muted">
             {editing.id
-              ? "名称、线路说明、接纳开关、限速与源 IP 开关可热更新，无需删客户规则。"
+              ? "所有设置均可在线修改，无需删除客户规则：保存前会预览对运行中规则的影响，拓扑与入口变更按先建后拆迁移，确认后生效。"
               : "新建隧道默认开启运行；可使用下方一键场景预设快速配置。"}
           </p>
           <div className="preset-bar mt16" role="group" aria-label="一键场景预设">
@@ -699,11 +707,25 @@ export function RouteBuilder() {
                 rateMbps: Number(editing.rateMbps),
                 level: Math.max(1, Math.min(3, Number(editing.level) || 1)),
               };
-              await post(
-                "/api/admin/routes" + (editing.id ? `/${editing.id}` : ""),
-                payload,
-                editing.id ? "PUT" : "POST",
-              );
+              if (editing.id) {
+                const grace = Number(editing.graceHours);
+                if (!Number.isInteger(grace) || grace < 0 || grace > 72)
+                  throw new Error("旧入口过渡时长须为 0–72 小时");
+                await saveWithPreview(
+                  `/api/admin/routes/${editing.id}/preview-save`,
+                  `/api/admin/routes/${editing.id}`,
+                  {
+                    ...payload,
+                    graceHours: grace,
+                    applyBillingToExisting: !!editing.applyBillingToExisting,
+                    parallelProtocol: !!editing.parallelProtocol,
+                    cancelPendingMigration: !!editing.cancelPendingMigration,
+                  },
+                  askImpact,
+                );
+              } else {
+                await post("/api/admin/routes", payload, "POST");
+              }
               setEditing(null);
               reload();
             }}
@@ -947,14 +969,201 @@ export function RouteBuilder() {
               onChange={(e) => change({ admissionsClosed: e.target.checked })}
               label="停止接纳新配置（已有中转与续权益不受影响）"
             />
+            {editing.id && (
+              <section className="card mt24">
+                <h3>在线变更选项</h3>
+                <div className="mt16">
+                  <Field
+                    label="旧入口过渡时长（小时）"
+                    type="number"
+                    min={0}
+                    max={72}
+                    step={1}
+                    required
+                    value={editing.graceHours}
+                    onChange={(e) => change({ graceHours: e.target.value })}
+                    hint="更换入口节点或入口地址时，旧入口继续服务的时长（0–72，默认 48），期间新旧配置都能连接；0 表示切换后立即停用旧入口。"
+                  />
+                  <Check
+                    className="mt16"
+                    checked={!!editing.applyBillingToExisting}
+                    onChange={(e) =>
+                      change({ applyBillingToExisting: e.target.checked })
+                    }
+                    label="同步更新已有规则计费（流量计算方式与倍率变更对存量规则生效，不断流）"
+                  />
+                  {editing.type === "tunnel" && (
+                    <Check
+                      className="mt16"
+                      checked={!!editing.parallelProtocol}
+                      onChange={(e) =>
+                        change({ parallelProtocol: e.target.checked })
+                      }
+                      label="跳间 TLS/TCP 协议变更走并行切换（新端口先建后拆，不中断；不勾选则原地切换，连接短时重连）"
+                    />
+                  )}
+                  <Check
+                    className="mt16"
+                    checked={!!editing.cancelPendingMigration}
+                    onChange={(e) =>
+                      change({ cancelPendingMigration: e.target.checked })
+                    }
+                    label="取代尚未切流的进行中切换（不勾选时，有切换进行中的规则会阻止保存）"
+                  />
+                </div>
+              </section>
+            )}
             <Notice tone="orange">
               只有真实节点心跳与监听 ACK 才会激活中转。TLS
               仅用于节点之间；不改变客户 MSBOOST
-              目标认证。名称和接纳开关不影响现有连接；运行开关及限速修改可能影响业务。已有用户配置时，拓扑和计费设置须先处理关联。
+              目标认证。名称和接纳开关不影响现有连接；拓扑、协议、入口与计费变更会先预览影响，确认后在线迁移，需要用户重新下载配置的变更会在预览中标明。
             </Notice>
           </AsyncForm>
         </Modal>
       )}
+      {impactDialog}
+      {migrateFrom && (
+        <MigrateRulesModal
+          source={migrateFrom}
+          routes={routes}
+          onClose={() => {
+            setMigrateFrom(null);
+            reload();
+          }}
+        />
+      )}
     </>
+  );
+}
+
+const migrateReasons: Record<string, string> = {
+  already_migrating: "已在迁移中",
+  front_not_supported_in_batch: "带自备前置机，需用户在新线路自行重建",
+  not_running: "未在运行",
+  migration_in_progress: "正在切换节点，稍后再试",
+  recovery_required: "正在恢复核对",
+  not_entitled: "用户套餐已失效",
+  level_insufficient: "用户等级不足以使用目标线路",
+  target_exists: "用户在目标线路已有规则",
+};
+
+type MigrateItem = { ruleId: string; targetRuleId?: string; reason?: string };
+type MigrateReport = {
+  migrationId: string;
+  accepted: MigrateItem[];
+  ready: MigrateItem[];
+  completed: MigrateItem[];
+  skipped: MigrateItem[];
+  failed: MigrateItem[];
+};
+
+function newMigrationID() {
+  return typeof crypto !== "undefined" && "randomUUID" in crypto
+    ? crypto.randomUUID()
+    : `m-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+// MigrateRulesModal moves a route's rules to another route in two phases:
+// the target rule is built first, and the old one keeps serving until the
+// member switches to the new configuration or the grace period ends.
+function MigrateRulesModal({
+  source,
+  routes,
+  onClose,
+}: {
+  source: RecordData;
+  routes: RecordData[];
+  onClose: () => void;
+}) {
+  // One id per dialog: submitting again resumes the same batch.
+  const [migrationId] = useState(newMigrationID);
+  const [target, setTarget] = useState("");
+  const [graceHours, setGraceHours] = useState("48");
+  const [report, setReport] = useState<MigrateReport | null>(null);
+  const targets = routes.filter((route) => route.id !== source.id);
+  const list = (items: MigrateItem[] | undefined, label: string) =>
+    items && items.length > 0 ? (
+      <div className="mt8">
+        <b>
+          {label}：{items.length} 条
+        </b>
+        <ul className="impact-counts">
+          {items.slice(0, 50).map((item) => (
+            <li key={item.ruleId}>
+              <span className="mono">{item.ruleId}</span>
+              {item.reason
+                ? `：${migrateReasons[item.reason] || item.reason}`
+                : ""}
+            </li>
+          ))}
+        </ul>
+      </div>
+    ) : null;
+  return (
+    <Modal title={`迁移规则 · ${source.name}`} onClose={onClose}>
+      <p className="muted">
+        为此线路上的每条规则在目标线路建一条新规则（目标不变、无需重新审核）。新规则就绪后用户下载新配置；旧规则从新配置就绪起继续服务过渡时长后自动停用，用户也可提前确认停用。带自备前置机的规则不参与批量迁移。
+      </p>
+      <AsyncForm
+        label={report ? "再次提交（同一批次）" : "开始迁移"}
+        onSubmit={async () => {
+          const grace = Number(graceHours);
+          if (!Number.isInteger(grace) || grace < 0 || grace > 72)
+            throw new Error("过渡时长须为 0–72 小时");
+          if (!target) throw new Error("请选择目标线路");
+          setReport(
+            await post<MigrateReport>(
+              `/api/admin/routes/${source.id}/migrate-rules`,
+              { targetRouteId: target, migrationId, graceHours: grace },
+            ),
+          );
+        }}
+      >
+        <Select
+          label="目标线路"
+          required
+          value={target}
+          onChange={(e) => setTarget(e.target.value)}
+        >
+          <option value="">选择目标线路</option>
+          {targets.map((route) => (
+            <option key={route.id} value={route.id}>
+              {route.name}
+              {route.enabled ? "" : " · 未启用"}
+            </option>
+          ))}
+        </Select>
+        <Field
+          label="旧规则过渡时长（小时）"
+          type="number"
+          min={0}
+          max={72}
+          step={1}
+          required
+          value={graceHours}
+          onChange={(e) => setGraceHours(e.target.value)}
+          hint="从新配置可下载起计算，0–72，默认 48。"
+        />
+        <small className="muted">
+          批次号 <span className="mono">{migrationId}</span>
+        </small>
+        {report && (
+          <div className="mt16">
+            {list(report.accepted, "已建新规则，等待就绪")}
+            {list(report.ready, "新配置已就绪，等待用户切换")}
+            {list(report.completed, "已完成")}
+            {list(report.skipped, "跳过")}
+            {list(report.failed, "失败")}
+            {!report.accepted.length &&
+              !report.ready.length &&
+              !report.completed.length &&
+              !report.skipped.length &&
+              !report.failed.length && (
+                <Notice>此线路没有可迁移的规则。</Notice>
+              )}
+          </div>
+        )}
+      </AsyncForm>
+    </Modal>
   );
 }

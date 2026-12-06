@@ -249,6 +249,19 @@ type RelayRuleView struct {
 	// rule is in its grace period, is when it will be paused.
 	VerifyMode    string `json:"verifyMode,omitempty"`
 	VerifyPauseAt int64  `json:"verifyPauseAt,omitempty"`
+	// Online changes (relay_rule_view.go). ConfigUpdatedAt is when the
+	// member's configuration last changed address or port: one downloaded
+	// before it must be downloaded again.
+	ConfigUpdatedAt  int64                    `json:"configUpdatedAt,omitempty"`
+	Migrating        bool                     `json:"migrating,omitempty"`
+	MigrationStage   string                   `json:"migrationStage,omitempty"`
+	MigrationStalled bool                     `json:"migrationStalled,omitempty"`
+	MigrationMessage string                   `json:"migrationMessage,omitempty"`
+	RetiringPending  int                      `json:"retiringPending,omitempty"`
+	GraceUntil       int64                    `json:"graceUntil,omitempty"`
+	FrontOpKind      string                   `json:"frontOpKind,omitempty"`
+	FrontOpStage     string                   `json:"frontOpStage,omitempty"`
+	CrossMigration   *RelayCrossMigrationView `json:"crossMigration,omitempty"`
 }
 
 func relaySegmentReady(s *State, seg RelaySegment, now int64) bool {
@@ -358,6 +371,7 @@ func relayRuleView(s *State, rule UserRule, admin bool, now int64) RelayRuleView
 		}
 	}
 	relayVerifyView(s, &out, rule, admin)
+	relayChangeView(s, &out, rule, admin, now)
 	return out
 }
 
@@ -598,6 +612,7 @@ func relayPublicRule(rule UserRule) UserRule {
 		TrafficMode: rule.TrafficMode, TrafficMultiplierPermille: rule.TrafficMultiplierPermille,
 		TLSExpiresAt: rule.TLSExpiresAt, ReconcileState: rule.ReconcileState,
 		Verify: rule.Verify, UDP: rule.UDP, FrontUDP: rule.FrontUDP,
+		FrontOpNotice: rule.FrontOpNotice, FrontReprovisionNeeded: rule.FrontReprovisionNeeded,
 	}
 }
 

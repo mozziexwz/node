@@ -841,3 +841,25 @@ func TestRelayRouteEditSupersedesAMigrationNotYetCutOver(t *testing.T) {
 		t.Fatalf("rule after the superseding edit: %v", h.agentsOf(after.Segments))
 	}
 }
+
+func TestRelayMemberSeesAChangeWithoutItsNodes(t *testing.T) {
+	h := newHopFixture(t, 4)
+	h.tunnel(t, "route", 0, [][]int{{1}}, []int{2})
+	rule := h.create(t, "route")
+	h.settle(t)
+	h.confirmRoute(t, "route", func(p map[string]any) { p["exit"] = h.stage(3) })
+	w := commerceTestRequest(h.mux, h.user, http.MethodGet, "/api/user/rules", nil)
+	body := w.Body.String()
+	if w.Code != http.StatusOK || !strings.Contains(body, `"migrating":true`) || !strings.Contains(body, `"migrationStage":"preparing_downstream"`) {
+		t.Fatalf("member rule list during a change: %d %s", w.Code, body)
+	}
+	for _, secret := range []string{"pendingSegments", "deployId", h.agents[3].ID, h.agents[3].Address, "migrationMessage", "retiringPending"} {
+		if strings.Contains(body, secret) {
+			t.Fatalf("member rule list leaks %q", secret)
+		}
+	}
+	admin := commerceTestRequest(h.mux, frontSourceAdmin, http.MethodGet, "/api/admin/user-rules/"+rule.ID, nil)
+	if admin.Code != http.StatusOK || !strings.Contains(admin.Body.String(), `"migrationStage":"preparing_downstream"`) || strings.Contains(admin.Body.String(), "sealedConfig\":\"") {
+		t.Fatalf("administrator rule view: %d %s", admin.Code, admin.Body.String())
+	}
+}

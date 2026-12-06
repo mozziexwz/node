@@ -7,7 +7,6 @@ import (
 	"reflect"
 	"slices"
 	"sort"
-	"strings"
 	"time"
 
 	"github.com/mozziexwz/node/internal/relayruntime"
@@ -455,8 +454,10 @@ func relayConfirmImpact(impact relayImpact, confirm bool, fingerprint string) er
 		return nil
 	}
 	if !confirm || fingerprint == "" {
-		parts := []string{fmt.Sprintf("此变更影响 %d 条用户中转", max(impact.AffectedRuleCount, impact.PausedByPolicyCount, impact.BillingRuleCount))}
-		return errors.New(strings.Join(parts, "") + "，请先预览影响并确认后再保存")
+		if n := max(impact.AffectedRuleCount, impact.PausedByPolicyCount, impact.BillingRuleCount); n > 0 {
+			return fmt.Errorf("此变更影响 %d 条用户中转，请先预览影响并确认后再保存", n)
+		}
+		return errors.New("此变更存在中断风险，请先预览影响并确认后再保存")
 	}
 	if fingerprint != impact.PreviewFingerprint {
 		return errors.New("预览后线路、关联规则或节点已发生变化，请重新预览并确认")

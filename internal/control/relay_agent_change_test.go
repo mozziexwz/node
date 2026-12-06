@@ -141,11 +141,22 @@ func TestRelayNodeAddressReplacedInTwoStepsWithoutRedeploying(t *testing.T) {
 
 func TestRelayNodeSingleStepReplaceWhenForced(t *testing.T) {
 	h, key := autoEntryTunnel(t)
-	impact := h.confirmAgent(t, h.agents[0].ID, func(p map[string]any) {
+	force := func(p map[string]any) {
 		p["address"], p["addresses"] = replacementIP, []string{replacementIP}
 		p["forceSingleStepReplace"] = true
-		p["confirmImpact"] = true
-	})
+	}
+	// The editor previews without confirming, and must see the swap.
+	preview := h.previewAgent(t, h.agents[0].ID, force)
+	if len(preview.Blockers) > 0 || !preview.RequiresConfirm {
+		t.Fatalf("forced replace preview: %+v", preview)
+	}
+	if w := h.saveAgent(h.agents[0].ID, func(p map[string]any) {
+		force(p)
+		p["previewFingerprint"] = preview.PreviewFingerprint
+	}); w.Code != http.StatusConflict {
+		t.Fatalf("forced replace saved unconfirmed: %d %s", w.Code, w.Body)
+	}
+	impact := h.confirmAgent(t, h.agents[0].ID, force)
 	if !strings.Contains(strings.Join(impact.Warnings, ""), "强制单步替换") {
 		t.Fatalf("forced replace without its warning: %+v", impact)
 	}

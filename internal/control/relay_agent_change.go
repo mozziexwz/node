@@ -110,6 +110,7 @@ func relaySharesAddress(a, b RelayAgent) bool {
 // read-only transaction whose changes are dropped.
 func (a *App) relayApplyAgentEdit(s *State, old, next RelayAgent, in relayAgentEditInput, now int64) (relayImpact, error) {
 	impact := newRelayImpact()
+	forcedSwap := false
 	var routes []Route
 	using := map[string]bool{}
 	for _, route := range ListDocs[Route](s, "routes") {
@@ -203,10 +204,12 @@ func (a *App) relayApplyAgentEdit(s *State, old, next RelayAgent, in relayAgentE
 		return impact, errors.New("要删除的地址仍被引用，请先修改：" + strings.Join(pinned, "；"))
 	}
 	if referenced && len(removed) > 0 && len(added) > 0 && len(upstreamOf) > 0 {
-		if !in.ForceSingleStepReplace || !in.ConfirmImpact {
+		if !in.ForceSingleStepReplace {
 			return impact, fmt.Errorf("此节点是隧道「%s」的上一跳，下游只放行其登记地址。请分两步更换：①先追加新 IP 并保存，等下游确认；②在节点系统内切换出站地址；③再删除旧 IP。确需一次替换请勾选「强制单步替换」", strings.Join(upstreamOf, "」「"))
 		}
 		impact.warn("强制单步替换地址：下游白名单将直接切换为新地址，节点出站地址切换前其中转流量会被下游拒绝，存在中断窗口")
+		// The preview shows this; only a confirmed save may do it.
+		forcedSwap = true
 	}
 	if len(added) > 0 && referenced {
 		impact.warn("上游节点可能改连此节点的新地址；请确认新地址已在节点系统内生效后再保存")
@@ -261,7 +264,7 @@ func (a *App) relayApplyAgentEdit(s *State, old, next RelayAgent, in relayAgentE
 	if impact.InPlaceRuleCount > 0 {
 		impact.EstimatedSeconds = 30
 	}
-	impact.RequiresConfirm = impact.AffectedRuleCount > 0
+	impact.RequiresConfirm = impact.AffectedRuleCount > 0 || forcedSwap
 	return impact, nil
 }
 
