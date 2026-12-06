@@ -110,3 +110,10 @@ v0.2.4 的历史安装行为是显式选择 keep_last；当前新装默认 keep_
 - 升级控制走独立通道 `POST /api/relay-agent/v2/upgrade-sync`（需 Bearer 令牌且核验 `agentId` 归属；空闲期按需触发并走只读快路径，存储/停站备份暂停错误返回 503 而非 401）。处于 `recovery_required` 或 `accounting_degraded` 的节点严禁批准一键升级（`installApproved` 恒为 `false`，但仍允许回报本地状态文件）。控制面仅在同时收到本次 `requestId` 的 `installed` 终态且运行版本匹配目标版本后才记为成功。
 - 发起单台或批量中转节点升级必须显式传 `acknowledgeRestart: true`；升级重启会短暂中断现有连接（约 2–5 秒），验收失败自动回滚。
 - 整站停站备份预检（`backupPausePreflight`）新增 `agent_upgrade_in_progress` 阻断项：只要任意执行机或中转节点存在 `queued`/`draining`/`downloading`/`installing`/`timeout_unknown` 升级任务，一律拒绝停站备份，直至升级终结或人工核实解除。
+
+## v2.22.0 补充：在线变更的节点身份
+
+- 节点命令仍以 `agentID:规则 ID` 为键，keep_last 语义和 `revoke` 终态都不变。在线变更新建的段使用独立的 v2 身份（`DeployID`）作为规则 ID 下发，因此同一条业务规则可以在同一节点上暂时同时拥有旧段和新段。未改动的段继续使用业务规则 ID。
+- 运行配置哈希不包含计费周期、规则 ID 和版本号。只改计费时哈希不变、计费周期变化，节点按元数据更新处理，不重启连接。
+- 每个 `DeployID` 在撤销确认后单独归档，授权仍记在所属业务规则下。节点上报的命令按所属业务规则核对，不会被当成未知规则。
+- 节点协议、ACK 与 JSON 结构没有变化，本版不需要升级中转节点 Agent。
