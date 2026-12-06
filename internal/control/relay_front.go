@@ -102,6 +102,9 @@ func (a *App) startRelayFront(rule UserRule, ssh executor.SSH, config []byte) {
 							return errors.New("front authorization changed")
 						}
 						current.SealedConfig, current.HasFront, current.FrontUDP = sealed, true, hop.UDP
+						// Where the front forwards: a later entry change compares
+						// against it (relayPlanEntryAddress).
+						current.FrontTargetHost, current.FrontTargetPort = forward, rule.EntryPort
 						current.EntryAddress, current.EntryPort = hop.FromHost, hop.FromPort
 						current.State, current.FrontStatus = "pending", "ready"
 						return SaveDoc(s, "user_rules", key, current)

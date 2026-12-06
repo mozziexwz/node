@@ -568,3 +568,87 @@ func LoadDocView[T any](a *App, collection, key string) (T, bool) {
 	_ = a.Store.View(func(s *State) error { out, ok = LoadDoc[T](s, collection, key); return nil })
 	return out, ok
 }
+
+func TestRelayBillingChangeReachesExistingRulesOnlyWhenAsked(t *testing.T) {
+	h := newHopFixture(t, 2)
+	h.tunnel(t, "route", 0, nil, []int{1})
+	key := h.user.ID + ":route"
+	h.create(t, "route")
+	h.settle(t)
+	before := h.rule(t, key)
+	beforeExit := h.command(t, h.agents[1].ID+":"+before.ID)
+	billing := func(p map[string]any) { p["trafficMode"], p["trafficMultiplierPermille"] = "upload", 2000 }
+
+	impact := h.previewRoute(t, "route", billing)
+	if impact.RequiresConfirm || impact.BillingRuleCount != 0 || !strings.Contains(strings.Join(impact.Warnings, ""), "之后新建") {
+		t.Fatalf("billing change for new rules only: %+v", impact)
+	}
+	if w := h.putRoute(frontSourceAdmin, "route", billing); w.Code != http.StatusOK {
+		t.Fatalf("save: %d %s", w.Code, w.Body.String())
+	}
+	if got := h.rule(t, key); got.TrafficMode != "both" || got.TrafficMultiplierPermille != 1000 || got.Version != before.Version {
+		t.Fatal("an existing rule lost its billing snapshot")
+	}
+
+	sync := func(p map[string]any) {
+		p["trafficMode"], p["trafficMultiplierPermille"] = "download", 1500
+		p["applyBillingToExisting"] = true
+	}
+	if err := h.app.Store.Update(func(s *State) error {
+		agent, _ := LoadDoc[RelayAgent](s, "relay_agents", h.agents[1].ID)
+		agent.AccountingDegraded = true
+		return SaveDoc(s, "relay_agents", agent.ID, agent)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if blocked := h.previewRoute(t, "route", sync); blocked.ImpactLevel != "blocked" || !strings.Contains(strings.Join(blocked.Blockers, ""), "计量已降级") {
+		t.Fatalf("billing sync through a degraded node: %+v", blocked)
+	}
+	if err := h.app.Store.Update(func(s *State) error {
+		agent, _ := LoadDoc[RelayAgent](s, "relay_agents", h.agents[1].ID)
+		agent.AccountingDegraded = false
+		return SaveDoc(s, "relay_agents", agent.ID, agent)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	impact = h.confirmRoute(t, "route", sync)
+	if impact.ImpactLevel != "metadata" || impact.BillingRuleCount != 1 || !impact.RequiresConfirm {
+		t.Fatalf("billing sync impact %+v", impact)
+	}
+	changed := h.rule(t, key)
+	if changed.TrafficMode != "download" || changed.TrafficMultiplierPermille != 1500 || changed.Version != before.Version+1 {
+		t.Fatalf("billing not synced: %s %d v%d", changed.TrafficMode, changed.TrafficMultiplierPermille, changed.Version)
+	}
+	h.settle(t)
+	after := h.rule(t, key)
+	exit := h.command(t, h.agents[1].ID+":"+after.ID)
+	if after.State != "active" || exit.RuntimeHash != beforeExit.RuntimeHash || exit.BillingPeriodID == beforeExit.BillingPeriodID || exit.Generation <= beforeExit.Generation {
+		t.Fatalf("billing sync was not a metadata update: state %s hash same %v period same %v", after.State, exit.RuntimeHash == beforeExit.RuntimeHash, exit.BillingPeriodID == beforeExit.BillingPeriodID)
+	}
+}
+
+func TestRelayLevelTighteningNeedsConfirmationAndPausesRules(t *testing.T) {
+	h := newHopFixture(t, 2)
+	h.tunnel(t, "route", 0, nil, []int{1})
+	key := h.user.ID + ":route"
+	rule := h.create(t, "route")
+	h.settle(t)
+	raise := func(p map[string]any) { p["level"] = 3 }
+	if w := h.putRoute(frontSourceAdmin, "route", raise); w.Code == http.StatusOK {
+		t.Fatal("a level change pausing rules saved without confirmation")
+	}
+	impact := h.confirmRoute(t, "route", raise)
+	if impact.ImpactLevel != "pause" || impact.PausedByPolicyCount != 1 || impact.AffectedRuleCount != 0 {
+		t.Fatalf("level impact %+v", impact)
+	}
+	if n := h.audits(t, "relay_route.level"); n != 1 {
+		t.Fatalf("level change audited %d times", n)
+	}
+	h.settle(t)
+	if c := h.command(t, h.agents[0].ID+":"+rule.ID); c.Action != "pause" || c.Reason != "entitlement_level" {
+		t.Fatalf("entry after the level change: %s %s", c.Action, c.Reason)
+	}
+	if got := h.rule(t, key); got.State == "revoking" || got.Migration != nil {
+		t.Fatal("a level change did more than pause")
+	}
+}

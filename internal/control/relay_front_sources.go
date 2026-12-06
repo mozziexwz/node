@@ -119,6 +119,9 @@ func updateRelayRuleSources(s *State, rule *UserRule, route Route, front, hops b
 	if rule.Migration != nil {
 		return errors.New("关联规则正在切换节点，请在切换完成后再更新源 IP 设置：" + relayRuleAssociation(s, *rule))
 	}
+	if rule.FrontOp != nil {
+		return errors.New("关联规则的客户前置机正在部署，请等待完成或失败后再更新源 IP 设置：" + relayRuleAssociation(s, *rule))
+	}
 	if rule.Segments[0].AgentID != route.EntryAgentID {
 		return errors.New("关联规则的入口与线路入口不一致，请先处理关联用户配置：" + relayRuleAssociation(s, *rule))
 	}

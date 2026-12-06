@@ -242,7 +242,10 @@ func relayV2Desired(s *State, agent RelayAgent, rule UserRule, now int64) (strin
 		return "pause", "entitlement_level"
 	}
 	requiredFront, _ := relayEffective(s, route)
-	if requiredFront && !rule.HasFront && rule.State != "awaiting_front" {
+	// A front being attached runs the rule, its entry admitting only the
+	// new front (relay_front_reprovision.go).
+	attaching := rule.FrontOp != nil && rule.FrontOp.Kind == "attach"
+	if requiredFront && !rule.HasFront && rule.State != "awaiting_front" && !attaching {
 		return "pause", "front_unavailable"
 	}
 	if rule.State == "paused" {

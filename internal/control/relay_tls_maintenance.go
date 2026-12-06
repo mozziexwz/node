@@ -108,6 +108,9 @@ func (a *App) relayTLSMaintenanceReport(s *State, id string) (RelayTLSMaintenanc
 		if rule.Migration != nil || len(rule.RetiringSegments) > 0 {
 			return RelayTLSMaintenanceReport{}, errors.New("此规则正在切换节点或仍有待撤销的旧段，请在完成后再轮换证书")
 		}
+		if rule.FrontOp != nil {
+			return RelayTLSMaintenanceReport{}, errors.New("此规则的客户前置机正在部署，请在完成后再轮换证书")
+		}
 		return RelayTLSMaintenanceReport{RuleID: id, Fingerprint: relayTLSReviewFingerprint(s, rule), TLSExpiresAt: rule.TLSExpiresAt, Segments: len(rule.Segments), Message: "证书轮换会改变所选整条规则的运行配置，可能中断其现有连接；不影响其它规则，不关闭 TLS 校验。先安排维护并检查全部节点确认。"}, nil
 	}
 	return RelayTLSMaintenanceReport{}, errRelayRecovery

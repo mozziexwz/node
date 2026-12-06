@@ -200,7 +200,7 @@ func relayRecordChange(s *State, impact *relayImpact, change relayRuleChange, no
 			impact.warn("有规则已暂停或旧节点已离线，将直接切换，不等待新节点就绪")
 		}
 	}
-	if change.Kind != "none" {
+	if change.Kind != "none" || change.ConfigRewrite || change.FrontRedeploy {
 		impact.AffectedRuleCount++
 	}
 	if change.ConfigRewrite {

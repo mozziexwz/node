@@ -51,6 +51,15 @@ func (t *TaskService) ProvisionFront(ctx context.Context, userID string, ssh exe
 			return err
 		}
 		for _, rule := range ListDocs[UserRule](s, "user_rules") {
+			if op := rule.FrontOp; op != nil && rule.UserID == userID && op.TaskID == "" && op.DispatchedAt > 0 && op.FrontHost == ssh.Host && op.TargetHost == targetHost && op.TargetPort == targetPort {
+				// A front attached to or replacing one on a running rule: the
+				// rule takes the task as its front task only once it succeeds.
+				rule.FrontOp.TaskID = job.ID
+				if err := SaveDoc(s, "user_rules", userID+":"+rule.RouteID, rule); err != nil {
+					return err
+				}
+				continue
+			}
 			if frontTaskRule(s, rule, userID, ssh.Host, targetHost, targetPort) {
 				rule.FrontTaskID, rule.FrontStatus = job.ID, "deploying"
 				if err := SaveDoc(s, "user_rules", userID+":"+rule.RouteID, rule); err != nil {

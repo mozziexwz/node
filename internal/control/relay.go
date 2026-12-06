@@ -609,7 +609,19 @@ func relaySanitizedRule(rule UserRule) UserRule {
 	if rule.Migration != nil {
 		migration := *rule.Migration
 		migration.PendingSegments = sanitizeRelaySegments(migration.PendingSegments)
+		migration.SealedConfig = ""
+		holds := make([]ACLHold, len(migration.ACLHolds))
+		for i, hold := range migration.ACLHolds {
+			hold.FinalSources, hold.OriginalSources = nil, nil
+			holds[i] = hold
+		}
+		migration.ACLHolds = holds
 		rule.Migration = &migration
+	}
+	if rule.FrontOp != nil {
+		op := *rule.FrontOp
+		op.PrevAllowedSources = nil
+		rule.FrontOp = &op
 	}
 	if rule.RetiringSegments != nil {
 		retiring := append([]RetiringSegment(nil), rule.RetiringSegments...)
@@ -796,6 +808,8 @@ func (a *App) RegisterRelay(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/user/routes/{route}/rules", a.relayCreateRule)
 	mux.HandleFunc("PATCH /api/user/routes/{route}/rules", a.relayEditRule)
 	mux.HandleFunc("DELETE /api/user/routes/{route}/rules", a.relayDeleteRule)
+	mux.HandleFunc("POST /api/user/routes/{route}/attach-front", a.relayAttachFront)
+	mux.HandleFunc("POST /api/user/routes/{route}/reprovision-front", a.relayReprovisionFront)
 	mux.HandleFunc("GET /api/user/routes/{route}/config", a.relayDownload)
 	mux.HandleFunc("POST /api/user/routes/{route}/diagnose", a.relayDiagnose)
 	mux.HandleFunc("POST /api/user/routes/{route}/verify", a.relayVerifyNow)
@@ -2288,6 +2302,7 @@ func relayCleanup(s *State, now int64) error {
 		if err := relayAdvanceMigration(s, &rule, now); err != nil {
 			return err
 		}
+		relayExpireFrontOp(&rule, now)
 		if u == nil || u.ExpiresAt <= now {
 			if rule.State != "revoking" {
 				relayRevoke(&rule, now, true)
