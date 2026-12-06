@@ -120,6 +120,9 @@ func relayTopologyComparable(r Route) Route {
 // relayRouteEditOptions are the choices an administrator confirms.
 type relayRouteEditOptions struct {
 	ApplyBillingToExisting bool
+	// CancelPendingMigration supersedes a rule's change that has not cut
+	// over yet, instead of refusing the edit.
+	CancelPendingMigration bool
 	GraceHours             int
 	ParallelProtocol       bool
 	Now                    int64
@@ -273,6 +276,9 @@ func (a *App) relayApplyRouteEdit(s *State, old Route, route Route, opts relayRo
 				impact.raise("metadata")
 			}
 			if topology {
+				if m := rule.Migration; m != nil && opts.CancelPendingMigration && m.Stage != "tightening_acl" {
+					relayAbandonMigration(&rule, opts.Now, "superseded", true)
+				}
 				change, err := a.relayPlanRuleChange(s, rule, route, relayPlanOptions{GraceHours: opts.GraceHours, ParallelProtocol: opts.ParallelProtocol, OldRoute: &old, Now: opts.Now})
 				if err != nil {
 					return impact, err
@@ -348,6 +354,7 @@ type relayRouteEditInput struct {
 	ApplyBillingToExisting bool   `json:"applyBillingToExisting,omitempty"`
 	GraceHours             *int   `json:"graceHours,omitempty"`
 	ParallelProtocol       bool   `json:"parallelProtocol,omitempty"`
+	CancelPendingMigration bool   `json:"cancelPendingMigration,omitempty"`
 }
 
 func (in relayRouteEditInput) options(now int64) relayRouteEditOptions {
@@ -355,7 +362,7 @@ func (in relayRouteEditInput) options(now int64) relayRouteEditOptions {
 	if in.GraceHours != nil {
 		grace = min(max(*in.GraceHours, 0), relayEntryGraceMax)
 	}
-	return relayRouteEditOptions{ApplyBillingToExisting: in.ApplyBillingToExisting, GraceHours: grace, ParallelProtocol: in.ParallelProtocol, Now: now}
+	return relayRouteEditOptions{ApplyBillingToExisting: in.ApplyBillingToExisting, CancelPendingMigration: in.CancelPendingMigration, GraceHours: grace, ParallelProtocol: in.ParallelProtocol, Now: now}
 }
 
 // relayPrepareRouteEdit normalizes an edit against the saved route, the way

@@ -820,6 +820,7 @@ func (a *App) RegisterRelay(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/admin/relay-agents", a.relaySaveAgent)
 	mux.HandleFunc("PUT /api/admin/relay-agents/order", a.relayReorderAgents)
 	mux.HandleFunc("PUT /api/admin/relay-agents/{id}", a.relaySaveAgent)
+	mux.HandleFunc("POST /api/admin/relay-agents/{id}/preview-save", a.relayPreviewAgent)
 	mux.HandleFunc("DELETE /api/admin/relay-agents/{id}", a.relayDeleteAgent)
 	mux.HandleFunc("POST /api/admin/relay-agents/{id}/enrollment", a.relayRenewEnrollment)
 	mux.HandleFunc("POST /api/admin/relay-agents/{id}/fresh-reset", a.relayFreshResetAgent)
@@ -839,6 +840,9 @@ func (a *App) RegisterRelay(mux *http.ServeMux) {
 	mux.HandleFunc("PATCH /api/admin/user-rules/{id}", a.relayEditRule)
 	mux.HandleFunc("DELETE /api/admin/user-rules/{id}", a.relayDeleteRule)
 	mux.HandleFunc("POST /api/admin/user-rules/{id}/verify", a.relayAdminVerify)
+	for _, action := range []string{"cancel-migration", "force-cutover", "end-grace", "force-retire"} {
+		mux.HandleFunc("POST /api/admin/user-rules/{id}/"+action, a.relayMigrationAction(action))
+	}
 	mux.HandleFunc("POST /api/relay-agent/register", a.relayRegisterAgent)
 	mux.HandleFunc("POST /api/relay-agent/enrollment-check", a.relayEnrollmentCheck)
 	mux.HandleFunc("POST /api/relay-agent/sync", func(w http.ResponseWriter, r *http.Request) {
@@ -994,111 +998,72 @@ func (a *App) relayAgents(w http.ResponseWriter, r *http.Request) {
 	WriteJSON(w, 200, map[string]any{"agents": out, "agentUpgrade": upgradeMeta})
 }
 func (a *App) relaySaveAgent(w http.ResponseWriter, r *http.Request) {
-	if _, err := a.Admin(r); err != nil {
+	admin, err := a.Admin(r)
+	if err != nil {
 		commerceError(w, 403, err)
 		return
 	}
-	var in RelayAgent
-	if err := Decode(r, &in); err != nil {
+	var body relayAgentEditInput
+	if err := Decode(r, &body); err != nil {
 		commerceError(w, 400, err)
 		return
 	}
-	if in.Name == "" || len(in.Name) > 100 {
-		commerceError(w, 400, errors.New("请输入Agent名称"))
-		return
-	}
-	if err := executor.PublicIP(in.Address); err != nil {
-		commerceError(w, 400, err)
-		return
-	}
-	if err := normalizeRelayAddresses(&in); err != nil {
-		commerceError(w, 400, err)
-		return
-	}
-	in.RequireFront = false
-	if err := validatePortRanges(in.PortRanges); err != nil {
+	in := body.RelayAgent
+	if err := relayValidateAgentInput(&in); err != nil {
 		commerceError(w, 400, err)
 		return
 	}
 	in.ID = r.PathValue("id")
 	enrollment := ""
-	err := a.Store.Update(func(s *State) error {
-		for _, other := range ListDocs[RelayAgent](s, "relay_agents") {
-			if other.ID == in.ID {
-				continue
+	err = a.Store.Update(func(s *State) error {
+		if in.ID != "" {
+			old, err := relayCheckAgentEdit(s, &in)
+			if err != nil {
+				return err
 			}
+			impact, err := a.relayApplyAgentEdit(s, old, in, body, time.Now().UnixMilli())
+			if err != nil {
+				return err
+			}
+			if err := relayConfirmImpact(impact, body.ConfirmImpact, body.PreviewFingerprint); err != nil {
+				return err
+			}
+			if !reflect.DeepEqual(relayNodeAddresses(old), relayNodeAddresses(in)) {
+				return commerceAudit(s, admin.ID, "relay_agent.addresses", in.ID)
+			}
+			return nil
+		}
+		for _, other := range ListDocs[RelayAgent](s, "relay_agents") {
 			// An extra IP may be an explicitly configured shared upstream VIP,
 			// but a primary management address cannot name two relay identities.
 			if relayNodeHasAddress(other, in.Address) || relayNodeHasAddress(in, other.Address) {
 				return errors.New("此公网 IP 已登记为节点“" + other.Name + "”，请检查原节点，不要重复创建身份")
 			}
 		}
-		if in.ID != "" {
-			if _, retired := s.Docs[relayRetirementCollection][in.ID]; retired {
-				return errRelayRetirement
-			}
-			old, ok := LoadDoc[RelayAgent](s, "relay_agents", in.ID)
-			if !ok {
-				return errors.New("Agent不存在")
-			}
-			if old.Archived {
-				return errors.New("此节点已封存，请先恢复显示；恢复显示不自动恢复管理连接")
-			}
-			in.Archived = old.Archived
-			if old.ReconcileState == "recovery_required" && (in.Enabled != old.Enabled || !reflect.DeepEqual(in.PortRanges, old.PortRanges) || !reflect.DeepEqual(relayNodeAddresses(in), relayNodeAddresses(old))) {
-				return errors.New("此节点需要重新关联，目前只允许修改名称；公网地址、启用状态和端口须先核对")
-			}
-			for _, rule := range ListDocs[UserRule](s, "user_rules") {
-				for _, seg := range relayRuleAllSegments(rule) {
-					if seg.AgentID == in.ID {
-						if !relayPortAllowed(in.PortRanges, seg.Runtime.ListenPort) {
-							return errors.New("范围修改排除了正在使用的端口，请先删除关联规则")
-						}
-						if strings.Join(relayNodeAddresses(in), ",") != strings.Join(relayNodeAddresses(old), ",") {
-							return errors.New("Agent被用户规则引用，变更IP前请先删除规则")
-						}
-					}
-				}
-			}
-			in.TokenHash = old.TokenHash
-			in.EnrollmentEpoch = old.EnrollmentEpoch
-			in.EnrollmentAttemptID, in.EnrollmentRetryHash, in.EnrollmentRetryUntil, in.EnrollmentSealedToken = old.EnrollmentAttemptID, old.EnrollmentRetryHash, old.EnrollmentRetryUntil, old.EnrollmentSealedToken
-			in.EnrollmentHash = old.EnrollmentHash
-			in.EnrollmentExpires = old.EnrollmentExpires
-			in.LastSeen = old.LastSeen
-			in.Version = old.Version
-			in.BootID = old.BootID
-			in.ProtocolVersion, in.OfflinePolicy, in.Capabilities = old.ProtocolVersion, old.OfflinePolicy, old.Capabilities
-			in.KeepLastConfirmed, in.ReconcileState, in.ControlStatus, in.AccountingDegraded = old.KeepLastConfirmed, old.ReconcileState, old.ControlStatus, old.AccountingDegraded
-			// An administrator's own enable or disable replaces the restore's.
-			in.RestoreFrozen = old.RestoreFrozen && in.Enabled == old.Enabled
-			in.Order = old.Order
-		} else {
-			in.ID = commerceID()
-			in.Archived = false
-			in.Order = 1
-			for _, existing := range ListDocs[RelayAgent](s, "relay_agents") {
-				in.Order = max(in.Order, existing.Order+1)
-			}
-			clearRelayEnrollmentRetry(&in)
-			control, found := LoadDoc[RelayV2Control](s, "relay_v2_control", "default")
-			if !found {
-				control = RelayV2Control{Epoch: commerceID()}
-				if err := SaveDoc(s, "relay_v2_control", "default", control); err != nil {
-					return err
-				}
-			}
-			in.EnrollmentEpoch = control.Epoch
-			enrollment = commerceID() + commerceID()
-			in.EnrollmentHash = commerceHash(enrollment)
-			in.EnrollmentExpires = time.Now().Add(15 * time.Minute).UnixMilli()
-			in.LastSeen = 0
-			in.BootID, in.Version = "", ""
-			in.TokenHash = ""
-			in.ProtocolVersion, in.OfflinePolicy, in.Capabilities = 0, "", nil
-			in.KeepLastConfirmed, in.ReconcileState, in.ControlStatus, in.AccountingDegraded = false, "", "", false
-			in.RestoreFrozen = false
+		in.ID = commerceID()
+		in.Archived = false
+		in.Order = 1
+		for _, existing := range ListDocs[RelayAgent](s, "relay_agents") {
+			in.Order = max(in.Order, existing.Order+1)
 		}
+		clearRelayEnrollmentRetry(&in)
+		control, found := LoadDoc[RelayV2Control](s, "relay_v2_control", "default")
+		if !found {
+			control = RelayV2Control{Epoch: commerceID()}
+			if err := SaveDoc(s, "relay_v2_control", "default", control); err != nil {
+				return err
+			}
+		}
+		in.EnrollmentEpoch = control.Epoch
+		enrollment = commerceID() + commerceID()
+		in.EnrollmentHash = commerceHash(enrollment)
+		in.EnrollmentExpires = time.Now().Add(15 * time.Minute).UnixMilli()
+		in.LastSeen = 0
+		in.BootID, in.Version = "", ""
+		in.TokenHash = ""
+		in.ProtocolVersion, in.OfflinePolicy, in.Capabilities = 0, "", nil
+		in.KeepLastConfirmed, in.ReconcileState, in.ControlStatus, in.AccountingDegraded = false, "", "", false
+		in.RestoreFrozen = false
 		in.Capability = "relay"
 		in.Online = false
 		return SaveDoc(s, "relay_agents", in.ID, in)
@@ -2285,6 +2250,7 @@ func (a *App) StartRelay(ctx context.Context) {
 				return
 			case now := <-ticker.C:
 				_ = a.Store.Update(func(s *State) error { return relayCleanup(s, now.UnixMilli()) })
+				a.relayCheckMigrationExits(ctx)
 			}
 		}
 	}()

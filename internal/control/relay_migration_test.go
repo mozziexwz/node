@@ -1,6 +1,7 @@
 package control
 
 import (
+	"context"
 	"encoding/json"
 	"net"
 	"net/http"
@@ -650,5 +651,193 @@ func TestRelayLevelTighteningNeedsConfirmationAndPausesRules(t *testing.T) {
 	}
 	if got := h.rule(t, key); got.State == "revoking" || got.Migration != nil {
 		t.Fatal("a level change did more than pause")
+	}
+}
+
+func (h *hopFixture) migrationAction(t *testing.T, ruleID, action string) int {
+	t.Helper()
+	w := commerceTestRequest(h.mux, frontSourceAdmin, http.MethodPost, "/api/admin/user-rules/"+ruleID+"/"+action, nil)
+	return w.Code
+}
+
+// awaitRule polls until cond holds for the stored rule.
+func (h *hopFixture) awaitRule(t *testing.T, key string, cond func(UserRule) bool) UserRule {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if rule := h.rule(t, key); cond(rule) {
+			return rule
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("rule did not reach the expected state")
+	return UserRule{}
+}
+
+func TestRelayNewExitIsCheckedBeforeTrafficMovesToIt(t *testing.T) {
+	h := newHopFixture(t, 4)
+	h.requests[3].Capabilities = append(h.requests[3].Capabilities, relayruntime.TargetProbeCapability)
+	t.Cleanup(func() { h.app.relayWorkCancel(); h.app.relayWorkWG.Wait() })
+	h.tunnel(t, "route", 0, [][]int{{1}}, []int{2})
+	key := h.user.ID + ":route"
+	h.create(t, "route")
+	h.settle(t)
+	h.confirmRoute(t, "route", func(p map[string]any) { p["exit"] = h.stage(3) })
+	h.step(t, 3)
+	h.step(t, 3)
+	verifying := h.rule(t, key)
+	if verifying.Migration == nil || verifying.Migration.Stage != "verifying_new_exit" {
+		t.Fatalf("no exit check before the cutover: %+v", verifying.Migration)
+	}
+	deploy := verifying.Migration.PendingSegments[0].DeployID
+
+	answer := func(status string) {
+		t.Helper()
+		h.app.relayCheckMigrationExits(context.Background())
+		out := h.sync(t, 3, h.acks(3)...)
+		if len(out.TargetProbes) != 1 || out.TargetProbes[0].RuleID != deploy || out.TargetProbes[0].Target != "1.1.1.1:12345" {
+			t.Fatalf("the new exit was not asked to check the target under its own identity: %+v", out.TargetProbes)
+		}
+		h.requests[3].TargetProbeResults = []relayruntime.TargetProbeResult{{ID: out.TargetProbes[0].ID, RuleID: deploy, Status: status, LatencyMS: 5}}
+		h.step(t, 3)
+		h.requests[3].TargetProbeResults = nil
+	}
+	answer("failed")
+	failed := h.awaitRule(t, key, func(r UserRule) bool { return r.Migration != nil && r.Migration.ProbeFailures == 1 })
+	if failed.Migration.Stage != "verifying_new_exit" || failed.Migration.ProbeMessage == "" || h.agentsOf(failed.Segments)[2] != "2" {
+		t.Fatal("traffic moved to an exit that failed its check")
+	}
+	answer("success")
+	h.awaitRule(t, key, func(r UserRule) bool { return r.Migration == nil || r.Migration.ExitProbeVerified })
+	h.settle(t)
+	if after := h.rule(t, key); after.Migration != nil || !slices.Equal(h.agentsOf(after.Segments), []string{"0", "1", "3"}) || len(after.RetiringSegments) != 0 {
+		t.Fatalf("no cutover after a passing check: %v", h.agentsOf(after.Segments))
+	}
+}
+
+func TestRelayAdministratorCancelsAMigrationBeforeItsCutover(t *testing.T) {
+	h := newHopFixture(t, 3)
+	h.tunnel(t, "route", 0, nil, []int{2})
+	key := h.user.ID + ":route"
+	rule := h.create(t, "route")
+	h.settle(t)
+	entryAddress := h.agents[0].Address
+	h.confirmRoute(t, "route", func(p map[string]any) { p["hops"] = []RouteStage{h.stage(1)} })
+	h.step(t, 1) // the hop is issued, never confirmed
+	if code := h.migrationAction(t, rule.ID, "cancel-migration"); code != http.StatusOK {
+		t.Fatalf("cancel: %d", code)
+	}
+	cancelled := h.rule(t, key)
+	if cancelled.Migration != nil || len(cancelled.RetiringSegments) != 1 || !cancelled.RetiringSegments[0].ForceRevoke {
+		t.Fatalf("cancelled migration %+v retiring %d", cancelled.Migration, len(cancelled.RetiringSegments))
+	}
+	if got := cancelled.Segments[1].Runtime.AllowedSources; !slices.Equal(got, []string{entryAddress}) {
+		t.Fatalf("the widened exit was not restored: %v", got)
+	}
+	if code := h.migrationAction(t, rule.ID, "cancel-migration"); code != http.StatusConflict {
+		t.Fatal("cancelled a migration that no longer exists")
+	}
+	h.settle(t)
+	after := h.rule(t, key)
+	if after.State != "active" || len(after.RetiringSegments) != 0 || !slices.Equal(h.agentsOf(after.Segments), []string{"0", "2"}) {
+		t.Fatalf("rule after the cancel: %s %v", after.State, h.agentsOf(after.Segments))
+	}
+	if c := h.command(t, h.agents[1].ID+":"+cancelled.RetiringSegments[0].DeployID); c.Action != "revoke" || c.AckState != "stopped" {
+		t.Fatalf("prepared hop command %s/%s", c.Action, c.AckState)
+	}
+	if n := h.audits(t, "relay_rule.migration.cancel-migration"); n != 1 {
+		t.Fatalf("cancel audited %d times", n)
+	}
+}
+
+func TestRelayAdministratorForcesALeavingExitOutPastASilentUpstream(t *testing.T) {
+	h := newHopFixture(t, 4)
+	h.tunnel(t, "route", 0, [][]int{{1}}, []int{2})
+	key := h.user.ID + ":route"
+	rule := h.create(t, "route")
+	h.settle(t)
+	h.confirmRoute(t, "route", func(p map[string]any) { p["exit"] = h.stage(3) })
+	h.step(t, 3)
+	h.step(t, 3)
+	if code := h.migrationAction(t, rule.ID, "force-retire"); code != http.StatusOK {
+		t.Fatalf("force retire: %d", code)
+	}
+	revoked := false
+	for _, command := range h.step(t, 2) {
+		revoked = revoked || command.Action == "revoke"
+	}
+	if !revoked {
+		t.Fatal("a forced retirement still waited for the silent hop")
+	}
+	h.step(t, 2)
+	if after := h.rule(t, key); len(after.RetiringSegments) != 0 {
+		t.Fatal("the forced exit was not archived")
+	}
+	if code := h.migrationAction(t, rule.ID, "end-grace"); code != http.StatusConflict {
+		t.Fatal("ended a grace period that does not exist")
+	}
+}
+
+func TestRelayHopProtocolSwitchInPlaceOrInParallel(t *testing.T) {
+	for _, parallel := range []bool{false, true} {
+		t.Run(map[bool]string{false: "in_place", true: "parallel"}[parallel], func(t *testing.T) {
+			h := newHopFixture(t, 2)
+			h.tunnel(t, "route", 0, nil, []int{1})
+			key := h.user.ID + ":route"
+			before := h.create(t, "route")
+			h.settle(t)
+			impact := h.confirmRoute(t, "route", func(p map[string]any) {
+				exit := h.stage(1)
+				exit.Protocol = "tls"
+				p["exit"] = exit
+				if parallel {
+					p["parallelProtocol"] = true
+				}
+			})
+			window := strings.Contains(strings.Join(impact.Warnings, ""), "短时中断窗口")
+			if parallel && (impact.MigratingRuleCount != 1 || window) || !parallel && (impact.InPlaceRuleCount != 1 || !window) {
+				t.Fatalf("protocol switch impact %+v", impact)
+			}
+			h.settle(t)
+			after := h.rule(t, key)
+			exit := after.Segments[1]
+			if after.State != "active" || after.Migration != nil || len(after.RetiringSegments) != 0 || exit.Runtime.Protocol != "tls" || exit.Runtime.TLSCertificate == "" || exit.SealedTLSKey == "" || after.TLSExpiresAt == 0 {
+				t.Fatalf("exit after the switch: %s %+v", after.State, exit.Runtime)
+			}
+			if parallel == (exit.DeployID == "") || !parallel && exit.Runtime.ListenPort != before.Segments[1].Runtime.ListenPort {
+				t.Fatalf("parallel %v: exit identity %q port %d", parallel, exit.DeployID, exit.Runtime.ListenPort)
+			}
+			pins := after.Segments[0].Runtime.TargetTLS
+			if len(pins) != 1 || pins[0].CA != exit.Runtime.TLSCertificate || pins[0].ServerName != relayTLSServerName(exit.AgentID, exit.effectiveRuleID(after.ID)) {
+				t.Fatalf("entry does not pin the exit identity: %+v", pins)
+			}
+		})
+	}
+}
+
+func TestRelayRouteEditSupersedesAMigrationNotYetCutOver(t *testing.T) {
+	h := newHopFixture(t, 5)
+	h.tunnel(t, "route", 0, [][]int{{1}}, []int{2})
+	key := h.user.ID + ":route"
+	h.create(t, "route")
+	h.settle(t)
+	h.confirmRoute(t, "route", func(p map[string]any) { p["exit"] = h.stage(3) })
+	first := h.rule(t, key).Migration.PendingSegments[0]
+	again := func(p map[string]any) { p["exit"] = h.stage(4) }
+	if impact := h.previewRoute(t, "route", again); !strings.Contains(strings.Join(impact.Blockers, ""), "取消未切流的切换") {
+		t.Fatalf("an edit over a pending migration: %+v", impact)
+	}
+	h.confirmRoute(t, "route", func(p map[string]any) {
+		again(p)
+		p["cancelPendingMigration"] = true
+	})
+	superseded := h.rule(t, key)
+	if superseded.Migration == nil || superseded.Migration.PendingSegments[0].AgentID != h.agents[4].ID || len(superseded.RetiringSegments) != 1 || superseded.RetiringSegments[0].DeployID != first.DeployID {
+		t.Fatalf("superseded migration %+v", superseded.Migration)
+	}
+	h.settle(t)
+	after := h.rule(t, key)
+	if after.Migration != nil || len(after.RetiringSegments) != 0 || !slices.Equal(h.agentsOf(after.Segments), []string{"0", "1", "4"}) {
+		t.Fatalf("rule after the superseding edit: %v", h.agentsOf(after.Segments))
 	}
 }

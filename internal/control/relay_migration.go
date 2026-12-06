@@ -246,7 +246,7 @@ func (a *App) relayPlanRuleChange(s *State, rule UserRule, route Route, opts rel
 		return change, errors.New("关联规则正在恢复核对，暂不能变更：" + association)
 	}
 	if rule.Migration != nil {
-		return change, errors.New("关联规则仍在切换节点，请等待完成或先取消该切换：" + association)
+		return change, errors.New("关联规则仍在切换节点，请等待完成，或勾选「取消未切流的切换」后重新保存：" + association)
 	}
 	if rule.FrontOp != nil || rule.State == "awaiting_front" {
 		return change, errors.New("关联规则的客户前置机正在部署，请等待完成后再修改：" + association)
@@ -718,7 +718,13 @@ func relayAdvanceMigration(s *State, rule *UserRule, now int64) error {
 		}
 		return relayMigrationCutover(s, rule, now)
 	case "verifying_new_exit":
-		if m.ExitProbeVerified && relayMigrationReady(s, *rule, now) && relayMigrationUpsertAllowed(s, *rule, now) {
+		if !relayMigrationReady(s, *rule, now) || !relayMigrationUpsertAllowed(s, *rule, now) {
+			m.Stalled = m.Stalled || now > m.DeadlineAt
+			return nil
+		}
+		// A node that can no longer run the check (an older program) is not
+		// held back by it, as one that never could was not.
+		if _, _, probe := relayMigrationNeedsProbe(s, *rule, now); m.ExitProbeVerified || !probe {
 			return relayMigrationCutover(s, rule, now)
 		}
 		m.Stalled = m.Stalled || now > m.DeadlineAt || m.ProbeFailures >= relayProbeFailureLimit
