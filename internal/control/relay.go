@@ -2060,6 +2060,7 @@ func (a *App) relayDiagnose(w http.ResponseWriter, r *http.Request) {
 	_ = a.Store.View(func(s *State) error {
 		current, ok := LoadDoc[UserRule](s, "user_rules", u.ID+":"+rule.RouteID)
 		route, routeOK := LoadDoc[Route](s, "routes", rule.RouteID)
+		// segments: active-only (re-checks the exit chosen from the running topology)
 		segments := current.Segments
 		current.Segments = nil
 		for _, segment := range segments {
