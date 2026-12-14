@@ -149,6 +149,8 @@ jobs:
       # internal/control alone takes about eight minutes under the race
       # detector, too close to go test's default ten-minute limit.
       - run: go test -race -count=1 -timeout 20m ./...
+      - name: Repeat updater subprocess and concurrent output tests
+        run: go test -race -count=10 ./internal/agentupdater
         env:
           MSBOOST_TEST_POSTGRES_URL: postgres://msboost_ci:isolated-ci-only@127.0.0.1:5432/postgres?sslmode=disable
   gost-recovery:
