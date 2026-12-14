@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -309,9 +310,36 @@ func RunV2RecoveryClient(ctx context.Context, dataDir, action, filePath string) 
 	if err := readV2PrivateJSON(filePath, &plan); err != nil {
 		return errors.New("recovery plan must be an existing root-owned private regular JSON file")
 	}
+	var finish func(V2RecoveryResult) error
+	statePath, _, err := resolveRecoveryClientDirectory(dataDir)
+	if err != nil {
+		return err
+	}
+	if statePath == "/var/lib/private/msboost-relay" || statePath == "/var/lib/msboost-relay" {
+		if strings.TrimRight(plan.ExpectedServerURL, "/") != strings.TrimRight(plan.ServerURL, "/") {
+			marker := "/usr/local/libexec/msboost-agent/managed-v1"
+			var stat unix.Stat_t
+			if unix.Lstat(marker, &stat) != nil || stat.Uid != 0 || stat.Nlink != 1 || stat.Mode&unix.S_IFMT != unix.S_IFREG || stat.Mode&0022 != 0 {
+				return errManagedOrigin
+			}
+			b, e := os.ReadFile(marker)
+			if e != nil || strings.TrimSpace(string(b)) != "MSBOOST_AGENT_MANAGED_V1" {
+				return errManagedOrigin
+			}
+			finish, err = recoveryOriginChange("/etc/msboost-relay.env", filepath.Dir(filePath), plan)
+			if err != nil {
+				return err
+			}
+		}
+	}
 	var result V2RecoveryResult
 	if err := callRecoverySocket(ctx, dataDir, action, plan, &result); err != nil {
 		return err
+	}
+	if finish != nil {
+		if err := finish(result); err != nil {
+			return errors.New("恢复计划已由节点确认，受管地址尚未完成对账，请重试同一计划")
+		}
 	}
 	return json.NewEncoder(os.Stdout).Encode(result)
 }
