@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -38,7 +39,7 @@ func setupAgentUpgradeTest(t *testing.T, panelVersion string) (*App, *TaskServic
 	execToken := "exec_tok_0123456789abcdef0123456789abcdef"
 	relayToken := "relay_tok_0123456789abcdef0123456789abcd"
 	execID := "exec-upg-1"
-	relayID := "relay-upg-1"
+	relayID := "relay-upg-00000001"
 	now := time.Now().UnixMilli()
 	if err := app.Store.Update(func(s *State) error {
 		for _, u := range s.Users {
@@ -669,5 +670,130 @@ func TestExecutorClaimInstallBlockedWhileServerHasClaimedEnvelopeAndIdleFastPath
 	mux.ServeHTTP(rRec, rReq)
 	if rRec.Code != 503 {
 		t.Fatalf("expected 503 for relayUpgradeSync under backup pause, got %d %s", rRec.Code, rRec.Body.String())
+	}
+}
+
+func TestRelayUpgradeSyncCredentialPrecheck(t *testing.T) {
+	app, _, mux, _, _, _, relayID, relayToken := setupAgentUpgradeTest(t, "v2.20.1")
+
+	sendSync := func(token, remote string, body any) *httptest.ResponseRecorder {
+		t.Helper()
+		raw, err := json.Marshal(body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := httptest.NewRequest(http.MethodPost, "/api/relay-agent/v2/upgrade-sync", bytes.NewReader(raw))
+		req.Header.Set("Content-Type", "application/json")
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		if remote != "" {
+			req.RemoteAddr = remote
+		}
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Warm the credential index with one valid sync.
+	if rec := sendSync(relayToken, "198.51.100.1:1000", AgentUpgradeSyncRequest{AgentID: relayID, RunningVersion: "v2.20.1"}); rec.Code != 200 {
+		t.Fatalf("initial valid relay upgrade-sync failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	junk := strings.Repeat("j", 64)
+	otherRelayID := commerceID()
+
+	// Seed one miss so the negative cache is hot, then verify repeated bad
+	// requests never acquire Store.mu.
+	if rec := sendSync(junk, "198.51.100.2:1000", AgentUpgradeSyncRequest{AgentID: relayID, RunningVersion: "v2.20.1"}); rec.Code != 401 {
+		t.Fatalf("warm miss status = %d, want 401", rec.Code)
+	}
+	codes := whileStoreLocked(t, app, func() []int {
+		r1 := sendSync(junk, "198.51.100.2:1000", map[string]any{"runningVersion": "v2.20.1"})                                // missing agentId
+		r2 := sendSync(junk, "198.51.100.2:1000", AgentUpgradeSyncRequest{AgentID: "short-id", RunningVersion: "v2.20.1"})   // malformed agentId
+		r3 := sendSync(junk, "198.51.100.2:1000", AgentUpgradeSyncRequest{AgentID: relayID, InstanceID: "bad", RunningVersion: "v2.20.1"})
+		r4 := sendSync("too-short", "198.51.100.2:1000", AgentUpgradeSyncRequest{AgentID: relayID, RunningVersion: "v2.20.1"})
+		r5 := sendSync("", "198.51.100.2:1000", AgentUpgradeSyncRequest{AgentID: relayID, RunningVersion: "v2.20.1"})
+		r6 := sendSync(junk, "198.51.100.2:1000", AgentUpgradeSyncRequest{AgentID: relayID, RunningVersion: "v2.20.1"})
+		r7 := sendSync(relayToken, "198.51.100.2:1000", AgentUpgradeSyncRequest{AgentID: otherRelayID, RunningVersion: "v2.20.1"})
+		for _, rec := range []*httptest.ResponseRecorder{r1, r2, r3, r4, r5, r6, r7} {
+			if strings.Contains(rec.Body.String(), junk) || strings.Contains(rec.Body.String(), relayToken) {
+				t.Errorf("response body leaked bearer credential: %s", rec.Body.String())
+			}
+		}
+		return []int{r1.Code, r2.Code, r3.Code, r4.Code, r5.Code, r6.Code, r7.Code}
+	})
+	want := []int{400, 400, 400, 401, 401, 401, 401}
+	for i := range want {
+		if codes[i] != want[i] {
+			t.Fatalf("whileStoreLocked case %d got %d, want %d (all=%v)", i, codes[i], want[i], codes)
+		}
+	}
+
+	// Empty agentId in index with valid format isn't possible, and empty TokenHash in
+	// a corrupted credential index must also fail closed when store writes happened.
+	app.credentials.mu.Lock()
+	app.credentials.index.relay[commerceHash(junk)] = ""
+	app.credentials.mu.Unlock()
+	if rec := sendSync(junk, "198.51.100.3:1000", AgentUpgradeSyncRequest{AgentID: "", RunningVersion: "v2.20.1"}); rec.Code != 400 {
+		t.Fatalf("empty agentId must return 400, got %d", rec.Code)
+	}
+
+	// Rate limit applies after agentAuthFailureLimit unknown/bad token attempts,
+	// without blocking a valid credential from the same source IP.
+	for i := 0; i < agentAuthFailureLimit; i++ {
+		if rec := sendSync(junk, "198.51.100.4:1000", AgentUpgradeSyncRequest{AgentID: relayID, RunningVersion: "v2.20.1"}); rec.Code != 401 {
+			t.Fatalf("failure %d got %d, want 401", i, rec.Code)
+		}
+	}
+	limited := sendSync(junk, "198.51.100.4:1000", AgentUpgradeSyncRequest{AgentID: relayID, RunningVersion: "v2.20.1"})
+	if limited.Code != 429 || limited.Header().Get("Retry-After") == "" {
+		t.Fatalf("expected 429 with Retry-After, got %d hdr=%q", limited.Code, limited.Header().Get("Retry-After"))
+	}
+	if rec := sendSync(relayToken, "198.51.100.4:1000", AgentUpgradeSyncRequest{AgentID: relayID, RunningVersion: "v2.20.1"}); rec.Code != 200 {
+		t.Fatalf("valid token from rate-limited IP must still succeed, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Newly added/rotated token succeeds immediately via store revision invalidation.
+	newID := commerceID()
+	newTok := commerceID() + commerceID()
+	if err := app.Store.Update(func(s *State) error {
+		return SaveDoc(s, "relay_agents", newID, RelayAgent{
+			ID:         newID,
+			Name:       "relay-upg-new",
+			Address:    "203.0.113.20",
+			Capability: "relay",
+			Enabled:    true,
+			TokenHash:  commerceHash(newTok),
+			PortRanges: []PortRange{{Start: 22000, End: 22010}},
+		})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if rec := sendSync(newTok, "198.51.100.5:1000", AgentUpgradeSyncRequest{AgentID: newID, RunningVersion: "v2.20.1"}); rec.Code != 200 {
+		t.Fatalf("newly stored token failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Expired credential cache rebuilds cleanly for valid credentials.
+	app.credentials.mu.Lock()
+	app.credentials.builtAt = time.Now().Add(-2 * credentialIndexMaxAge)
+	app.credentials.mu.Unlock()
+	if rec := sendSync(newTok, "198.51.100.5:1000", AgentUpgradeSyncRequest{AgentID: newID, RunningVersion: "v2.20.1"}); rec.Code != 200 {
+		t.Fatalf("valid token after cache expiry failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Revoked/archived credential fails 401.
+	if err := app.Store.Update(func(s *State) error {
+		ag, ok := LoadDoc[RelayAgent](s, "relay_agents", newID)
+		if !ok {
+			return nil
+		}
+		ag.Archived = true
+		return SaveDoc(s, "relay_agents", newID, ag)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if rec := sendSync(newTok, "198.51.100.5:1000", AgentUpgradeSyncRequest{AgentID: newID, RunningVersion: "v2.20.1"}); rec.Code != 401 {
+		t.Fatalf("archived relay token must return 401, got %d", rec.Code)
 	}
 }

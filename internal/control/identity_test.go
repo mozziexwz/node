@@ -378,6 +378,8 @@ func TestIdentitySMTPLoginChangeRequiresRetest(t *testing.T) {
 	identityResponse(t, identityRequest(h, "POST", "/api/admin/smtp/test", map[string]any{}, cookie, csrf), 200)
 	config["username"] = "mailbox@example.com"
 	config["secret"] = ""
+	identityResponse(t, identityRequest(h, "PUT", "/api/admin/settings", map[string]any{"smtpConfig": config}, cookie, csrf), 400)
+	config["secret"] = "mail-secret-2"
 	identityResponse(t, identityRequest(h, "PUT", "/api/admin/settings", map[string]any{"smtpConfig": config}, cookie, csrf), 200)
 	if err := a.Store.View(func(s *State) error {
 		c, err := getSMTP(s)

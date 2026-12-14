@@ -1148,18 +1148,26 @@ func (a *App) executorUpgradeSync(t *TaskService, w http.ResponseWriter, r *http
 }
 
 func (a *App) relayUpgradeSync(w http.ResponseWriter, r *http.Request) {
-	token := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-	if token == "" || token == r.Header.Get("Authorization") {
-		Fail(w, 401, "relay authentication failed")
-		return
-	}
 	var in AgentUpgradeSyncRequest
 	if err := Decode(r, &in); err != nil {
 		Fail(w, 400, "升级同步请求格式无效")
 		return
 	}
+	if !relayV2Identifier(in.AgentID) || (in.InstanceID != "" && !relayV2Identifier(in.InstanceID)) {
+		Fail(w, 400, "升级同步请求格式无效")
+		return
+	}
+	token, ok := bearerToken(r)
+	if !ok || len(token) < 40 {
+		a.agentAuthFailed(r)
+		Fail(w, 401, "relay authentication failed")
+		return
+	}
 	hash := commerceHash(token)
-	if err := a.agentCredential(r, func(i *credentialIndex) bool { return i.relay[hash] == in.AgentID }); err != nil {
+	if err := a.agentCredential(r, func(i *credentialIndex) bool {
+		id, ok := i.relay[hash]
+		return ok && id != "" && id == in.AgentID
+	}); err != nil {
 		agentAuthFail(w, err, "relay authentication failed")
 		return
 	}

@@ -92,7 +92,12 @@ func TestVerifyTunnelsToTheReachedAddress(t *testing.T) {
 			}
 			var mu sync.Mutex
 			var opened []TunnelProfile
-			v := &Verifier{Reach: reachedAt(c.reached), Open: func(_ context.Context, p TunnelProfile) (Tunnel, error) {
+			v := &Verifier{
+				Reach: reachedAt(c.reached),
+				Lookup: func(context.Context, string, string) ([]netip.Addr, error) {
+					return []netip.Addr{netip.MustParseAddr(c.reached)}, nil
+				},
+				Open: func(_ context.Context, p TunnelProfile) (Tunnel, error) {
 				mu.Lock()
 				opened = append(opened, p)
 				mu.Unlock()

@@ -152,9 +152,58 @@ type Verifier struct {
 	Open TunnelOpener
 	// Reach dials the relay entry directly, only to see that it accepts TCP.
 	Reach func(ctx context.Context, address string) (net.Conn, error)
+	// Lookup resolves a domain relay entry before Reach or Open; nil uses DNS.
+	Lookup func(ctx context.Context, network, host string) ([]netip.Addr, error)
 	// Roots verify the comparison sites' certificates; nil uses the system pool.
 	Roots *x509.CertPool
 	Now   func() time.Time
+}
+
+// resolveEntry validates a literal IP or resolves and validates every returned
+// IP for a domain relay entry via PublicIP before any Reach or Open dial.
+// policyRejected distinguishes SSRF policy rejections (which must not blame or
+// disable user rules) from DNS lookup errors/timeouts.
+func (v *Verifier) resolveEntry(ctx context.Context, host string) ([]netip.Addr, bool, error) {
+	host = strings.TrimSpace(host)
+	if ip, parseErr := netip.ParseAddr(host); parseErr == nil {
+		if err := PublicIP(ip.String()); err != nil {
+			return nil, true, err
+		}
+		unmapped := ip.Unmap()
+		if err := PublicIP(unmapped.String()); err != nil {
+			return nil, true, err
+		}
+		return []netip.Addr{unmapped}, false, nil
+	}
+	lookup := v.Lookup
+	if lookup == nil {
+		lookup = lookupNetIP
+	}
+	lookupCtx, cancel := context.WithTimeout(ctx, 7*time.Second)
+	ips, err := lookup(lookupCtx, "ip", host)
+	cancel()
+	if err != nil || len(ips) == 0 {
+		if err == nil {
+			err = errors.New("entry host returned no addresses")
+		}
+		return nil, false, err
+	}
+	seen := make(map[netip.Addr]bool, len(ips))
+	approved := make([]netip.Addr, 0, len(ips))
+	for _, ip := range ips {
+		if err := PublicIP(ip.String()); err != nil {
+			return nil, true, err
+		}
+		unmapped := ip.Unmap()
+		if err := PublicIP(unmapped.String()); err != nil {
+			return nil, true, err
+		}
+		if !seen[unmapped] {
+			seen[unmapped] = true
+			approved = append(approved, unmapped)
+		}
+	}
+	return approved, false, nil
 }
 
 // Verify never returns an error: every outcome is a report code.
@@ -175,24 +224,53 @@ func (v *Verifier) Verify(ctx context.Context, config []byte, opts VerifyOptions
 		return done(VerifyReport{Code: VerifyUnavailable})
 	}
 	profile := tunnelProfile(info)
-	entry := net.JoinHostPort(profile.Host, strconv.Itoa(profile.Port))
+	reachCtx, cancelReach := context.WithTimeout(ctx, 7*time.Second)
+	approved, policyRejected, err := v.resolveEntry(reachCtx, profile.Host)
+	if err != nil {
+		cancelReach()
+		if policyRejected {
+			return done(VerifyReport{Code: VerifyUnavailable})
+		}
+		return done(VerifyReport{Code: VerifyEntryUnreachable})
+	}
 	reach := v.Reach
 	if reach == nil {
 		reach = func(ctx context.Context, address string) (net.Conn, error) {
 			return (&net.Dialer{}).DialContext(ctx, "tcp", address)
 		}
 	}
-	reachCtx, cancelReach := context.WithTimeout(ctx, 7*time.Second)
-	conn, err := reach(reachCtx, entry)
+	var (
+		conn       net.Conn
+		chosenAddr netip.Addr
+	)
+	for _, candidate := range approved {
+		entry := net.JoinHostPort(candidate.String(), strconv.Itoa(profile.Port))
+		conn, err = reach(reachCtx, entry)
+		if err == nil {
+			chosenAddr = candidate
+			break
+		}
+	}
 	cancelReach()
-	if err != nil {
+	if err != nil || conn == nil {
 		return done(VerifyReport{Code: VerifyEntryUnreachable})
 	}
-	// The tunnel goes to the address that just answered: mihomo then resolves
-	// no name itself, and both steps use the same address family.
+	// The tunnel goes to the approved public address that just answered: mihomo
+	// resolves no name itself, and both steps use the same address family.
+	pinned := chosenAddr.String()
 	if addr, ok := conn.RemoteAddr().(*net.TCPAddr); ok && addr.IP != nil && !addr.IP.IsUnspecified() {
-		profile.Host = addr.IP.String()
+		if addr.Zone != "" {
+			_ = conn.Close()
+			return done(VerifyReport{Code: VerifyUnavailable})
+		}
+		remoteIP, parseErr := netip.ParseAddr(addr.IP.String())
+		if parseErr != nil || PublicIP(remoteIP.String()) != nil || PublicIP(remoteIP.Unmap().String()) != nil {
+			_ = conn.Close()
+			return done(VerifyReport{Code: VerifyUnavailable})
+		}
+		pinned = remoteIP.Unmap().String()
 	}
+	profile.Host = pinned
 	_ = conn.Close()
 	open := v.Open
 	if open == nil {
@@ -234,7 +312,7 @@ func (v *Verifier) Verify(ctx context.Context, config []byte, opts VerifyOptions
 	_ = probe.Close()
 	report.Filter = v.filterCheck(ctx, tunnel, opts)
 	if info.UDP {
-		report.UDP = v.probeUDP(ctx, profile)
+		report.UDP = v.probeUDPWithTimeout(ctx, profile)
 	}
 	return done(report)
 }
@@ -255,18 +333,39 @@ func (v *Verifier) ProbeUDP(ctx context.Context, config []byte) string {
 	if err != nil || !info.UDP {
 		return UDPOff
 	}
-	return v.probeUDP(ctx, tunnelProfile(info))
+	profile := tunnelProfile(info)
+	lookupCtx, cancelLookup := context.WithTimeout(ctx, 7*time.Second)
+	approved, _, err := v.resolveEntry(lookupCtx, profile.Host)
+	cancelLookup()
+	if err != nil {
+		return UDPNotTested
+	}
+	udpCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	defer cancel()
+	for _, candidate := range approved {
+		candidateProfile := profile
+		candidateProfile.Host = candidate.String()
+		res := v.probeUDP(udpCtx, candidateProfile)
+		if res == "reachable" || res == UDPNotTested {
+			return res
+		}
+	}
+	return "unreachable"
 }
 
-// probeUDP runs the UDP check for one tunnel profile; Verify passes the
-// address its TCP check reached.
+func (v *Verifier) probeUDPWithTimeout(ctx context.Context, profile TunnelProfile) string {
+	udpCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	defer cancel()
+	return v.probeUDP(udpCtx, profile)
+}
+
+// probeUDP runs the UDP check for one tunnel profile; Verify and ProbeUDP
+// supply an already-approved IP literal.
 func (v *Verifier) probeUDP(ctx context.Context, profile TunnelProfile) string {
 	now := v.Now
 	if now == nil {
 		now = time.Now
 	}
-	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
-	defer cancel()
 	profile.Transport = "UDP"
 	open := v.Open
 	if open == nil {

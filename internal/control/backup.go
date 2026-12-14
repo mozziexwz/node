@@ -51,10 +51,11 @@ type BackupTarget struct {
 	Fingerprint    string `json:"fingerprint"`
 	AuthMode       string `json:"authMode"`
 	PrivateKey     string `json:"privateKey,omitempty"`
-	SealedKey      string `json:"sealedKey,omitempty"`
-	Password       string `json:"password,omitempty"`
-	SealedPassword string `json:"sealedPassword,omitempty"`
-	Enabled        bool   `json:"enabled"`
+	SealedKey         string `json:"sealedKey,omitempty"`
+	Password          string `json:"password,omitempty"`
+	SealedPassword    string `json:"sealedPassword,omitempty"`
+	CredentialBinding string `json:"credentialBinding,omitempty"`
+	Enabled           bool   `json:"enabled"`
 	TestedAt       int64  `json:"testedAt,omitempty"`
 	TestStatus     string `json:"testStatus,omitempty"`
 }
@@ -252,8 +253,8 @@ func (b *BackupService) saveTarget(w http.ResponseWriter, r *http.Request) {
 			return errors.New("目标不存在")
 		}
 		// Encrypted values from the request are never accepted as credentials.
-		v.SealedKey, v.SealedPassword = "", ""
-		sameMode := exists && backupAuthMode(old.AuthMode) == v.AuthMode
+		v.SealedKey, v.SealedPassword, v.CredentialBinding = "", "", ""
+		sameCredentialTarget := exists && backupCredentialBinding(old) == backupCredentialBinding(v)
 		switch v.AuthMode {
 		case "private_key":
 			if v.Password != "" {
@@ -271,10 +272,13 @@ func (b *BackupService) saveTarget(w http.ResponseWriter, r *http.Request) {
 					return errors.New("SSH 凭据加密失败")
 				}
 				v.SealedKey = sealed
-			} else if sameMode {
+			} else if sameCredentialTarget {
 				v.SealedKey = old.SealedKey
 			}
 			if v.SealedKey == "" {
+				if exists && !sameCredentialTarget {
+					return errors.New("SFTP 主机、端口、用户名、主机指纹或认证方式已变更，请重新填写备份专用 SSH 私钥")
+				}
 				return errors.New("新增或切换私钥认证时，请填写备份专用 SSH 私钥")
 			}
 		case "password":
@@ -290,14 +294,18 @@ func (b *BackupService) saveTarget(w http.ResponseWriter, r *http.Request) {
 					return errors.New("SSH 凭据加密失败")
 				}
 				v.SealedPassword = sealed
-			} else if sameMode {
+			} else if sameCredentialTarget {
 				v.SealedPassword = old.SealedPassword
 			}
 			if v.SealedPassword == "" {
+				if exists && !sameCredentialTarget {
+					return errors.New("SFTP 主机、端口、用户名、主机指纹或认证方式已变更，请重新填写 SSH 密码")
+				}
 				return errors.New("新增或切换密码认证时，请填写 SSH 密码")
 			}
 		}
 		v.PrivateKey, v.Password = "", ""
+		v.CredentialBinding = backupCredentialBinding(v)
 		v.TestedAt, v.TestStatus = 0, "untested"
 		if exists && backupTargetIdentity(v) == backupTargetIdentity(old) {
 			v.TestedAt, v.TestStatus = old.TestedAt, old.TestStatus
@@ -311,6 +319,17 @@ func (b *BackupService) saveTarget(w http.ResponseWriter, r *http.Request) {
 	WriteJSON(w, 200, publicBackupTarget(v))
 }
 
+func backupCredentialBinding(t BackupTarget) string {
+	raw, _ := json.Marshal([]any{
+		strings.ToLower(strings.TrimSpace(t.Host)),
+		t.Port,
+		t.User,
+		t.Fingerprint,
+		backupAuthMode(t.AuthMode),
+	})
+	return taskHash(raw)
+}
+
 func backupAuthMode(mode string) string {
 	if mode == "" {
 		return "private_key"
@@ -320,7 +339,7 @@ func backupAuthMode(mode string) string {
 
 func publicBackupTarget(v BackupTarget) BackupTarget {
 	v.AuthMode = backupAuthMode(v.AuthMode)
-	v.PrivateKey, v.Password, v.SealedKey, v.SealedPassword = "", "", "", ""
+	v.PrivateKey, v.Password, v.SealedKey, v.SealedPassword, v.CredentialBinding = "", "", "", "", ""
 	return v
 }
 
@@ -554,6 +573,9 @@ func (b *BackupService) uploadTarget(ctx context.Context, t BackupTarget, id str
 	}
 	if !validBackupID(id) {
 		return errors.New("备份标识无效")
+	}
+	if t.CredentialBinding != "" && t.CredentialBinding != backupCredentialBinding(t) {
+		return errors.New("备份凭据与当前目标不匹配，请重新填写认证凭据")
 	}
 	var auth ssh.AuthMethod
 	if backupAuthMode(t.AuthMode) == "password" {

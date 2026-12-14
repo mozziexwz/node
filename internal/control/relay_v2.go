@@ -456,7 +456,10 @@ func (a *App) relaySyncAgentV2(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	hash := commerceHash(token)
-	if err := a.agentCredential(r, func(i *credentialIndex) bool { return i.relay[hash] == in.AgentID }); err != nil {
+	if err := a.agentCredential(r, func(i *credentialIndex) bool {
+		id, ok := i.relay[hash]
+		return ok && id != "" && id == in.AgentID
+	}); err != nil {
 		agentAuthFail(w, err, "relay authentication failed")
 		return
 	}

@@ -156,6 +156,12 @@ func (a *App) sendAccountEmail(ctx context.Context, config SMTPConfig, userID, r
 
 // deliverEmail holds the decrypted SMTP credential only for one send.
 func (a *App) deliverEmail(ctx context.Context, config SMTPConfig, recipient string, message EmailMessage) error {
+	if config.SecretBinding != "" {
+		binding, err := smtpCredentialBinding(config)
+		if err != nil || binding != config.SecretBinding {
+			return &mailStageError{"credential_binding_mismatch", errors.New("SMTP 凭据与当前目标不匹配，请重新填写授权码")}
+		}
+	}
 	secret, err := a.Open(config.Secret)
 	if err != nil {
 		return &mailStageError{"credential_decrypt_failure", err}

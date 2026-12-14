@@ -60,6 +60,7 @@ type SMTPConfig struct {
 	Encryption           string `json:"encryption"`
 	Name                 string `json:"name"`
 	Secret               string `json:"secret,omitempty"`
+	SecretBinding        string `json:"secretBinding,omitempty"`
 	CredentialConfigured bool   `json:"credentialConfigured"`
 	TestedAt             int64  `json:"testedAt"`
 }
@@ -743,6 +744,7 @@ func filteredSettings(s *State, admin bool) map[string]any {
 		c, _ := getSMTP(s)
 		c.CredentialConfigured = c.Secret != ""
 		c.Secret = ""
+		c.SecretBinding = ""
 		out["smtpConfig"] = c
 		out["turnstileSecretConfigured"] = s.Settings["turnstileSecret"] != "" && s.Settings["turnstileSecret"] != nil
 	}
@@ -947,10 +949,24 @@ func (a *App) adminSettings(w http.ResponseWriter, r *http.Request) {
 	WriteJSON(w, 200, out)
 }
 
+func smtpCredentialBinding(c SMTPConfig) (string, error) {
+	c.Host = strings.ToLower(strings.TrimSpace(c.Host))
+	c.Username = strings.TrimSpace(c.Username)
+	c.Sender = strings.ToLower(strings.TrimSpace(c.Sender))
+	c.Encryption = strings.ToLower(strings.TrimSpace(c.Encryption))
+	login, err := smtpAuthUsername(c)
+	if err != nil {
+		return "", err
+	}
+	raw, _ := json.Marshal([]any{c.Host, c.Port, c.Encryption, login})
+	return taskHash(raw), nil
+}
+
 func (a *App) prepareSMTP(in, old SMTPConfig) (SMTPConfig, error) {
 	in.Host = strings.TrimSpace(in.Host)
 	in.Username = strings.TrimSpace(in.Username)
 	in.Sender = strings.ToLower(strings.TrimSpace(in.Sender))
+	in.Encryption = strings.ToLower(strings.TrimSpace(in.Encryption))
 	if in.Host == "" || strings.ContainsAny(in.Host, "\r\n /\\@:") || in.Port < 1 || in.Port > 65535 {
 		return in, errors.New("SMTP 主机或端口无效")
 	}
@@ -958,7 +974,8 @@ func (a *App) prepareSMTP(in, old SMTPConfig) (SMTPConfig, error) {
 	if err != nil || address.Address != in.Sender {
 		return in, errors.New("发件邮箱无效")
 	}
-	if _, err = smtpAuthUsername(in); err != nil {
+	inBinding, err := smtpCredentialBinding(in)
+	if err != nil {
 		return in, errors.New("SMTP 登录邮箱无效")
 	}
 	if in.Encryption != "tls" && in.Encryption != "starttls" {
@@ -970,8 +987,16 @@ func (a *App) prepareSMTP(in, old SMTPConfig) (SMTPConfig, error) {
 	if in.Name == "" {
 		in.Name = "MSBOOST"
 	}
+	oldBinding, oldErr := smtpCredentialBinding(old)
+	sameTarget := old.Secret != "" && oldErr == nil && inBinding == oldBinding
 	if in.Secret == "" {
-		in.Secret = old.Secret
+		if sameTarget {
+			in.Secret = old.Secret
+		} else if old.Secret != "" {
+			return in, errors.New("SMTP 主机、端口、加密方式或登录账号已变更，请重新填写 SMTP 授权码")
+		} else {
+			return in, errors.New("请填写 SMTP 授权码")
+		}
 	} else {
 		if len(in.Secret) > 4096 {
 			return in, errors.New("SMTP 授权码过长")
@@ -981,9 +1006,7 @@ func (a *App) prepareSMTP(in, old SMTPConfig) (SMTPConfig, error) {
 			return in, err
 		}
 	}
-	if in.Secret == "" {
-		return in, errors.New("请填写 SMTP 授权码")
-	}
+	in.SecretBinding = inBinding
 	in.CredentialConfigured = true
 	in.TestedAt = 0
 	return in, nil

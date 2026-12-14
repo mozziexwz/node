@@ -166,24 +166,34 @@ func defaultRunInstaller(ctx context.Context, role, installerPath, agentPath, ag
 		"LC_ALL=C",
 		"MSBOOST_UPDATER_SELF=1",
 	}
+	return runInstallerCommand(cmd)
+}
+
+func runInstallerCommand(cmd *exec.Cmd) (bool, error) {
 	var out bytes.Buffer
-	cmd.Stdout = &limitedWriter{w: &out, n: 64 << 10}
-	cmd.Stderr = &limitedWriter{w: &out, n: 64 << 10}
+	lw := &limitedWriter{w: &out, n: 64 << 10}
+	// Share one synchronized writer pointer so os/exec uses a single pipe for
+	// both streams and direct concurrent Write calls stay serialized.
+	cmd.Stdout = lw
+	cmd.Stderr = lw
 	err := cmd.Run()
 	if err == nil {
 		return false, nil
 	}
-	text := out.String()
+	text := lw.String()
 	rolledBack := strings.Contains(text, "已尝试恢复原文件与服务") || strings.Contains(text, "已尝试回滚")
 	return rolledBack, errors.New(extractSafeInstallerError(text))
 }
 
 type limitedWriter struct {
-	w *bytes.Buffer
-	n int
+	mu sync.Mutex
+	w  *bytes.Buffer
+	n  int
 }
 
 func (l *limitedWriter) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
 	if l.w.Len() < l.n {
 		remain := l.n - l.w.Len()
 		if len(p) > remain {
@@ -193,6 +203,12 @@ func (l *limitedWriter) Write(p []byte) (int, error) {
 		}
 	}
 	return len(p), nil
+}
+
+func (l *limitedWriter) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.w.String()
 }
 
 func extractSafeInstallerError(text string) string {
