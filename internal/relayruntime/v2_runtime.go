@@ -211,7 +211,11 @@ func (s *runtimeState) applyV2Response(ctx context.Context, request V2SyncReques
 			log.Printf("relay v2 retained rule catalogue is full; new rule held back, manual review required")
 			continue
 		}
-		next.Records[command.RuleID] = v2Record{Command: command, State: "persisted", LastApplied: previous.LastApplied}
+		lastApplied := previous.LastApplied
+		if !v2RunningAction(command.Action) || (exists && !v2RunningAction(previous.Command.Action)) {
+			lastApplied = nil
+		}
+		next.Records[command.RuleID] = v2Record{Command: command, State: "persisted", LastApplied: lastApplied}
 	}
 	next.ControlEpoch, next.Revision = response.ControlEpoch, response.Revision
 	if next.RecoveryRequired && next.Recovery != nil && next.Recovery.PlanSequence > 0 && !next.Recovery.HasHolds && response.Status == "ready" && len(response.Commands) == 0 {
@@ -266,6 +270,7 @@ func (s *runtimeState) reconcileV2Locked(ctx context.Context) error {
 			if processDone(p) {
 				delete(s.processes, id)
 				state = "stopped"
+				record.LastApplied = nil
 			} else {
 				s.stopLocked(id)
 				state = "stopping"
@@ -361,7 +366,7 @@ func (s *runtimeState) reconcileV2Locked(ctx context.Context) error {
 			}
 		}
 	persistResult:
-		if record.State != state || state == "ready" && (s.v2.disk.Records[id].LastApplied == nil || !sameV2Command(*s.v2.disk.Records[id].LastApplied, command)) {
+		if record.State != state || state == "stopped" && s.v2.disk.Records[id].LastApplied != nil || state == "ready" && (s.v2.disk.Records[id].LastApplied == nil || !sameV2Command(*s.v2.disk.Records[id].LastApplied, command)) {
 			record.State = state
 			if !changed {
 				next = s.v2.disk
@@ -406,6 +411,7 @@ func (s *runtimeState) reconcileFrozenV2Locked(ctx context.Context) error {
 			delete(s.processes, id)
 			if record.State != "stopped" {
 				record.State = "stopped"
+				record.LastApplied = nil
 				next := s.v2.disk
 				next.Records = make(map[string]v2Record, len(next.Records))
 				for key, value := range s.v2.disk.Records {

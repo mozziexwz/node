@@ -195,7 +195,7 @@ func (s *runtimeState) applyRecoveryPlan(ctx context.Context, plan V2RecoveryPla
 			if v2RunningAction(command.Action) || record.Command.Action == "revoke" && command.Action != "revoke" {
 				return out, errors.New("explicit recovery stop must preserve terminal revoke semantics")
 			}
-			next.Records[decision.RuleID] = v2Record{Command: command, State: "persisted", LastApplied: record.LastApplied}
+			next.Records[decision.RuleID] = v2Record{Command: command, State: "persisted", LastApplied: nil}
 			continue
 		}
 		if decision.Action != "adopt" || !v2RunningAction(command.Action) || !v2RunningAction(record.Command.Action) || record.LastApplied == nil || record.Command.RuntimeHash != record.LastApplied.RuntimeHash || command.RuntimeHash != record.LastApplied.RuntimeHash || decision.ExpectedRuntimeHash != command.RuntimeHash {
