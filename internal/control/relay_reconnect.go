@@ -186,6 +186,54 @@ func reconnectSelections(report RelayRecoveryReport, choose func(RelayRecoveryDi
 	return out, nil
 }
 
+func (a *App) evaluateReconnectReport(s *State, agent RelayAgent, snapshot relayruntime.V2RecoverySnapshot, now int64) (RelayRecoveryReport, []string, error) {
+	report, e := a.relayRecoveryReport(s, snapshot)
+	if e != nil {
+		return report, nil, e
+	}
+	// Store.View loads a detached transaction snapshot. Restore only
+	// previously enabled routes in this in-memory policy simulation.
+	for _, route := range ListDocs[Route](s, "routes") {
+		prior, _ := LoadDoc[map[string]bool](s, "relay_recovery_route_states", route.ID)
+		route.Enabled = route.Enabled || prior["enabled"]
+		_ = SaveDoc(s, "routes", route.ID, route)
+	}
+	checkAgent := agent
+	checkAgent.Enabled = true
+	var routes []string
+	seenRoutes := map[string]bool{}
+	for i := range report.Differences {
+		d := &report.Differences[i]
+		cmd, _ := LoadDoc[RelayV2Command](s, "relay_v2_commands", agent.ID+":"+d.RuleID)
+		if !d.CanAdopt || cmd.Action != "upsert" {
+			continue
+		}
+		owner, found, ambiguous := relayRecoveryFindOwner(s, agent.ID, d.RuleID)
+		if ambiguous {
+			return report, nil, errRelayRecovery
+		}
+		if !found {
+			d.CanAdopt = false
+			continue
+		}
+		var action string
+		switch owner.role {
+		case "retiring":
+			action, _ = relayRetiringAction(s, checkAgent, owner.rule, *owner.retiring, now)
+		default:
+			action, _ = relayV2Desired(s, checkAgent, owner.rule, now)
+		}
+		if action != "upsert" {
+			d.CanAdopt = false
+			d.Difference = "current_entitlement_or_route_disallows_forwarding"
+		} else if owner.rule.RouteID != "" && !seenRoutes[owner.rule.RouteID] {
+			seenRoutes[owner.rule.RouteID] = true
+			routes = append(routes, owner.rule.RouteID)
+		}
+	}
+	return report, routes, nil
+}
+
 func (a *App) reconnectOne(agent RelayAgent, directory string, ui reconnectPrompt) error {
 	if !regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`).MatchString(agent.ID) {
 		return errRelayRecovery
@@ -296,49 +344,15 @@ func (a *App) reconnectOne(agent RelayAgent, directory string, ui reconnectPromp
 			return errors.New("此 VPS 的节点身份与所选节点不同，未重新绑定")
 		}
 		var report RelayRecoveryReport
+		var routes []string
 		if err = a.Store.View(func(s *State) error {
 			var e error
-			report, e = a.relayRecoveryReport(s, snapshot)
-			if e != nil {
-				return e
-			}
-			// Store.View loads a detached transaction snapshot. Restore only
-			// previously enabled routes in this in-memory policy simulation.
-			for _, route := range ListDocs[Route](s, "routes") {
-				prior, _ := LoadDoc[map[string]bool](s, "relay_recovery_route_states", route.ID)
-				route.Enabled = route.Enabled || prior["enabled"]
-				_ = SaveDoc(s, "routes", route.ID, route)
-			}
-			checkAgent := agent
-			checkAgent.Enabled = true
-			for i := range report.Differences {
-				d := &report.Differences[i]
-				cmd, _ := LoadDoc[RelayV2Command](s, "relay_v2_commands", agent.ID+":"+d.RuleID)
-				if !d.CanAdopt || cmd.Action != "upsert" {
-					continue
-				}
-				found := false
-				for _, rule := range ListDocs[UserRule](s, "user_rules") {
-					if rule.ID != d.RuleID {
-						continue
-					}
-					found = true
-					action, _ := relayV2Desired(s, checkAgent, rule, time.Now().UnixMilli())
-					if action != "upsert" {
-						d.CanAdopt = false
-						d.Difference = "current_entitlement_or_route_disallows_forwarding"
-					} else {
-						cp.Routes = append(cp.Routes, rule.RouteID)
-					}
-				}
-				if !found {
-					d.CanAdopt = false
-				}
-			}
-			return nil
+			report, routes, e = a.evaluateReconnectReport(s, agent, snapshot, time.Now().UnixMilli())
+			return e
 		}); err != nil {
 			return errRelayRecovery
 		}
+		cp.Routes = append(cp.Routes, routes...)
 		decisions, err := reconnectSelections(report, func(row RelayRecoveryDifference) (string, error) {
 			ui.Print("中转 %s 的配置或当前使用资格不符，不能直接恢复。保留现状请选择退出；停止这条中转会断开其连接。\n", row.RuleID)
 			answer, e := ui.Read("明确停止这条差异中转？输入 STOP，其余退出：", false)

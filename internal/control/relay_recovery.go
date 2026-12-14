@@ -256,6 +256,9 @@ func (a *App) prepareRelayRecovery(input RelayRecoveryRequest, now int64) (plan 
 			admissible[d.RuleID] = d.CanAdopt
 		}
 		for _, row := range input.Snapshot.Records {
+			if _, _, ambiguous := relayRecoveryFindOwner(s, agent.ID, row.RuleID); ambiguous {
+				return errRelayRecovery
+			}
 			action, exists := decisions[row.RuleID]
 			if !exists {
 				return errRelayRecovery
@@ -322,18 +325,54 @@ func (a *App) prepareRelayRecovery(input RelayRecoveryRequest, now int64) (plan 
 			}
 			plan.Decisions = append(plan.Decisions, d)
 		}
+		activeByRule := map[string]string{}
+		mineOwners := make([]struct {
+			ack   relayruntime.V2Ack
+			owner recoverySegmentOwner
+			found bool
+		}, len(prepared.Expected))
+		for i, mine := range prepared.Expected {
+			owner, found, ambiguous := relayRecoveryFindOwner(s, agent.ID, mine.RuleID)
+			if ambiguous {
+				return errRelayRecovery
+			}
+			mineOwners[i] = struct {
+				ack   relayruntime.V2Ack
+				owner recoverySegmentOwner
+				found bool
+			}{mine, owner, found}
+			if found && owner.role == "active" {
+				if prev, dup := activeByRule[owner.rule.ID]; dup && prev != mine.State {
+					return errRelayRecovery
+				}
+				activeByRule[owner.rule.ID] = mine.State
+			}
+		}
 		// A multi-hop rule runs on several nodes. Keeping it running on one
-		// while stopping it on another would leave a half chain: the same
-		// rule must get the same outcome in every unfinished plan.
+		// while stopping it on another would leave a half chain: the active
+		// segments of the same business rule must share the same outcome in
+		// every unfinished plan, whether keyed by rule.ID or DeployID. Retired
+		// tombstones on nodes that already left the rule do not block active nodes.
 		for otherID, raw := range s.Docs["relay_v2_recovery_prepared"] {
 			var other relayRecoveryPrepared
 			if otherID == agent.ID || !backupPauseDecode(raw, &other) || other.FinalizedAt != 0 {
 				continue
 			}
 			for _, theirs := range other.Expected {
-				for _, mine := range prepared.Expected {
-					if mine.RuleID == theirs.RuleID && mine.State != theirs.State {
+				theirsOwner, theirsFound, ambiguous := relayRecoveryFindOwner(s, otherID, theirs.RuleID)
+				if ambiguous {
+					return errRelayRecovery
+				}
+				if theirsFound && theirsOwner.role == "active" {
+					if mineState, ok := activeByRule[theirsOwner.rule.ID]; ok && mineState != theirs.State {
 						return errRelayRecovery
+					}
+				}
+				if !theirsFound {
+					for _, m := range mineOwners {
+						if !m.found && m.ack.RuleID == theirs.RuleID && m.ack.State != theirs.State {
+							return errRelayRecovery
+						}
 					}
 				}
 			}
@@ -362,6 +401,54 @@ func (a *App) prepareRelayRecovery(input RelayRecoveryRequest, now int64) (plan 
 		return commerceAudit(s, "local-root", "relay.recovery.prepare", plan.PlanID)
 	})
 	return plan, err
+}
+
+type recoverySegmentOwner struct {
+	rule     UserRule
+	role     string // "active", "pending", "retiring"
+	segment  RelaySegment
+	retiring *RetiringSegment
+}
+
+func relayRecoveryFindOwner(s *State, agentID, v2RuleID string) (recoverySegmentOwner, bool, bool) {
+	var out recoverySegmentOwner
+	found := false
+	for _, raw := range s.Docs["user_rules"] {
+		var rule UserRule
+		if !backupPauseDecode(raw, &rule) {
+			return recoverySegmentOwner{}, false, true
+		}
+		check := func(seg RelaySegment, role string, ret *RetiringSegment) bool {
+			if seg.AgentID != agentID || seg.effectiveRuleID(rule.ID) != v2RuleID {
+				return true
+			}
+			if found {
+				return false
+			}
+			out = recoverySegmentOwner{rule: rule, role: role, segment: seg, retiring: ret}
+			found = true
+			return true
+		}
+		for _, seg := range rule.Segments {
+			if !check(seg, "active", nil) {
+				return recoverySegmentOwner{}, false, true
+			}
+		}
+		if rule.Migration != nil {
+			for _, seg := range rule.Migration.PendingSegments {
+				if !check(seg, "pending", nil) {
+					return recoverySegmentOwner{}, false, true
+				}
+			}
+		}
+		for i := range rule.RetiringSegments {
+			ret := rule.RetiringSegments[i]
+			if !check(ret.RelaySegment, "retiring", &ret) {
+				return recoverySegmentOwner{}, false, true
+			}
+		}
+	}
+	return out, found, false
 }
 
 func bindRelayRecoverySegment(s *State, command RelayV2Command) error {
@@ -526,30 +613,30 @@ func (a *App) finalizeRelayRecovery(confirmation string, now int64) error {
 					return errRelayRecovery
 				}
 				if command.Action == "upsert" {
-					found := false
-					for _, rule := range ListDocs[UserRule](s, "user_rules") {
-						if !relayRuleOwnsV2ID(rule, command.RuleID) {
-							continue
-						}
-						found = true
-						// The restore disabled every Agent for recovery, and a
-						// node in recovery cannot be re-enabled by hand; judge
-						// the adopted rule as it will run once that freeze
-						// lifts below, not by the freeze itself.
-						desired := agent
-						desired.Enabled = desired.Enabled || desired.RestoreFrozen
-						action, _ := relayV2Desired(s, desired, rule, now)
-						if action != "upsert" {
+					owner, found, ambiguous := relayRecoveryFindOwner(s, agent.ID, command.RuleID)
+					if !found || ambiguous {
+						return errRelayRecovery
+					}
+					// The restore disabled every Agent for recovery, and a
+					// node in recovery cannot be re-enabled by hand; judge
+					// the adopted rule as it will run once that freeze
+					// lifts below, not by the freeze itself.
+					desired := agent
+					desired.Enabled = desired.Enabled || desired.RestoreFrozen
+					var action string
+					switch owner.role {
+					case "retiring":
+						action, _ = relayRetiringAction(s, desired, owner.rule, *owner.retiring, now)
+					default:
+						action, _ = relayV2Desired(s, desired, owner.rule, now)
+					}
+					if action != "upsert" {
+						return errRelayRecovery
+					}
+					for _, seg := range relayRuleAllSegments(owner.rule) {
+						if seg.AgentID == agent.ID && seg.effectiveRuleID(owner.rule.ID) == command.RuleID && (seg.Runtime.RateMbps != seg.IssuedRateMbps || seg.Runtime.EntitlementVersion != seg.IssuedEntitlementVersion || seg.Runtime.UDP != seg.IssuedUDP || seg.FrontSourcesPending) {
 							return errRelayRecovery
 						}
-						for _, seg := range relayRuleAllSegments(rule) {
-							if seg.AgentID == agent.ID && (seg.Runtime.RateMbps != seg.IssuedRateMbps || seg.Runtime.EntitlementVersion != seg.IssuedEntitlementVersion || seg.Runtime.UDP != seg.IssuedUDP || seg.FrontSourcesPending) {
-								return errRelayRecovery
-							}
-						}
-					}
-					if !found {
-						return errRelayRecovery
 					}
 				}
 			}
@@ -577,7 +664,10 @@ func (a *App) finalizeRelayRecovery(confirmation string, now int64) error {
 				return errRelayRecovery
 			}
 			row.ReconcileState = ""
-			if relayRuleRevoked(row, now) {
+			// Preserved segmentless paused definitions from backup restore have
+			// no remote listeners to revoke and must stay paused rather than
+			// entering "revoking".
+			if len(relayRuleAllSegments(row)) > 0 && relayRuleRevoked(row, now) {
 				row.State = "revoking"
 			}
 			if err := SaveDoc(s, "user_rules", key, row); err != nil {
@@ -650,6 +740,7 @@ func (a *App) validateRelayRecoveryFinalization(s *State) error {
 	}
 	for _, rule := range rules {
 		running := false
+		activeRunning, activeStopped := false, false
 		// Every segment the rule holds must match its command; only the
 		// running topology is checked against the route below.
 		active := len(rule.Segments)
@@ -662,6 +753,9 @@ func (a *App) validateRelayRecoveryFinalization(s *State) error {
 				return errRelayRecovery
 			}
 			if command.Action == "upsert" {
+				if i < active {
+					activeRunning = true
+				}
 				running = running || i < active
 				wire, e := a.recoveryWireCommand(command)
 				if e != nil {
@@ -679,9 +773,17 @@ func (a *App) validateRelayRecoveryFinalization(s *State) error {
 				if e != nil || hash != wire.RuntimeHash || current.Version != wire.Rule.Version || current.Billing != wire.Rule.Billing || current.EntitlementVersion != wire.Rule.EntitlementVersion {
 					return errRelayRecovery
 				}
-			} else if !seg.StopConfirmed {
-				return errRelayRecovery
+			} else {
+				if i < active {
+					activeStopped = true
+				}
+				if !seg.StopConfirmed {
+					return errRelayRecovery
+				}
 			}
+		}
+		if activeRunning && activeStopped {
+			return errRelayRecovery
 		}
 		if running && !relayRetainedTopologyMatches(s, rule) {
 			return errRelayRecovery
