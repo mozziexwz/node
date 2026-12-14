@@ -2077,8 +2077,8 @@ func (a *App) relayDiagnose(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var rule UserRule
-	runtimeReady, agentCapable := false, false
-	exitAgentID := ""
+	runtimeReady, agentCapable, foundExit := false, false, false
+	exitAgentID, exitDeployID := "", ""
 	exitIndex, exitCount := 0, 1
 	if raw := r.URL.Query().Get("exit"); raw != "" {
 		value, e := strconv.Atoi(raw)
@@ -2110,11 +2110,11 @@ func (a *App) relayDiagnose(w http.ResponseWriter, r *http.Request) {
 			return errors.New("出口编号不属于此线路")
 		}
 		exitAgentID = exitIDs[exitIndex]
-		foundExit := false
 		// segments: active-only (diagnosis probes the exit that carries traffic now)
 		for _, segment := range rule.Segments {
 			if segment.AgentID == exitAgentID {
 				rule.Segments = []RelaySegment{segment}
+				exitDeployID = segment.effectiveRuleID(rule.ID)
 				foundExit = true
 				break
 			}
@@ -2136,7 +2136,7 @@ func (a *App) relayDiagnose(w http.ResponseWriter, r *http.Request) {
 	failure := func(message string) {
 		WriteJSON(w, 200, map[string]any{"routeName": rule.RouteName, "path": path, "status": "failed", "latencyMs": nil, "scope": "exit_target_tcp", "exitIndex": exitIndex, "exitCount": exitCount, "checkedAt": time.Now().UnixMilli(), "error": message})
 	}
-	if !runtimeReady {
+	if !runtimeReady || !foundExit || exitDeployID == "" {
 		failure("线路节点尚未全部确认在线，无法诊断出口到客户 MSBOOST")
 		return
 	}
@@ -2149,7 +2149,7 @@ func (a *App) relayDiagnose(w http.ResponseWriter, r *http.Request) {
 		failure("缺少已验证的客户 MSBOOST 探测地址")
 		return
 	}
-	job, err := a.relayDiagnostics.begin(u.ID, rule.ID, exitAgentID, target)
+	job, err := a.relayDiagnostics.begin(u.ID, exitDeployID, exitAgentID, target)
 	if err != nil {
 		failure(err.Error())
 		return

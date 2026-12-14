@@ -83,7 +83,7 @@ type probeSample struct {
 }
 
 type relayProbeTarget struct {
-	ruleID, agentID, target string
+	ruleID, deployID, agentID, target string
 }
 
 type relayProbeMonitor struct {
@@ -267,7 +267,7 @@ func relayProbeTargetFor(s *State, rule UserRule, now int64) (relayProbeTarget, 
 			}
 			return none, "waiting"
 		}
-		return relayProbeTarget{ruleID: rule.ID, agentID: exitID, target: target}, "active"
+		return relayProbeTarget{ruleID: rule.ID, deployID: segment.effectiveRuleID(rule.ID), agentID: exitID, target: target}, "active"
 	}
 	return none, "waiting"
 }
@@ -353,7 +353,7 @@ func (a *App) relayProbeTick(ctx context.Context, now time.Time) {
 			continue
 		}
 		m.agentAt[target.agentID] = nowMS + relayProbeAgentGap.Milliseconds()
-		job, err := a.relayDiagnostics.beginLimited("probe:"+target.ruleID, target.ruleID, target.agentID, target.target, relayProbeSlots)
+		job, err := a.relayDiagnostics.beginLimited("probe:"+target.ruleID, target.deployID, target.agentID, target.target, relayProbeSlots)
 		if err != nil {
 			continue
 		}

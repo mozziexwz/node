@@ -48,11 +48,7 @@ func relayRetainedTopologyMatches(s *State, rule UserRule) bool {
 	if !ok {
 		return false
 	}
-	stages := []RouteStage{{AgentIDs: []string{route.EntryAgentID}, Protocol: "tcp", Strategy: "round"}}
-	if route.Type != "port_forward" && (len(route.Hops) > 0 || len(route.Exit.AgentIDs) != 1 || route.Exit.AgentIDs[0] != route.EntryAgentID) {
-		stages = append(stages, route.Hops...)
-		stages = append(stages, route.Exit)
-	}
+	stages := relayRouteStages(route)
 	segments := map[string]RelaySegment{}
 	// segments: active-only (compares the running topology with its route)
 	for _, seg := range rule.Segments {
@@ -111,6 +107,9 @@ func (a *App) relayTLSMaintenanceReport(s *State, id string) (RelayTLSMaintenanc
 		if rule.FrontOp != nil {
 			return RelayTLSMaintenanceReport{}, errors.New("此规则的客户前置机正在部署，请在完成后再轮换证书")
 		}
+		if !relayRetainedTopologyMatches(s, rule) {
+			return RelayTLSMaintenanceReport{}, errors.New("此规则当前拓扑与线路配置不一致，请先完成同步或重新规划后再轮换证书")
+		}
 		return RelayTLSMaintenanceReport{RuleID: id, Fingerprint: relayTLSReviewFingerprint(s, rule), TLSExpiresAt: rule.TLSExpiresAt, Segments: len(rule.Segments), Message: "证书轮换会改变所选整条规则的运行配置，可能中断其现有连接；不影响其它规则，不关闭 TLS 校验。先安排维护并检查全部节点确认。"}, nil
 	}
 	return RelayTLSMaintenanceReport{}, errRelayRecovery
@@ -146,8 +145,7 @@ func (a *App) rotateRelayTLS(input RelayTLSMaintenanceRequest, now int64) (repor
 			if !ok {
 				return errRelayRecovery
 			}
-			stages := append([]RouteStage{{AgentIDs: []string{route.EntryAgentID}, Protocol: "tcp", Strategy: "round"}}, route.Hops...)
-			stages = append(stages, route.Exit)
+			stages := relayRouteStages(route)
 			if e := a.configureRelayTLS(&row, stages, now); e != nil {
 				return e
 			}

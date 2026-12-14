@@ -248,7 +248,7 @@ func (a *App) relayAdminRuleHopStatus(w http.ResponseWriter, r *http.Request) {
 		// segments: active-only (hop status of the running topology, by layer position)
 		for i, seg := range view.Segments {
 			agent, agentOK := LoadDoc[RelayAgent](s, "relay_agents", seg.AgentID)
-			cmd, cmdOK := LoadDoc[RelayV2Command](s, "relay_v2_commands", seg.AgentID+":"+rule.ID)
+			cmd, cmdOK := LoadDoc[RelayV2Command](s, "relay_v2_commands", seg.AgentID+":"+seg.effectiveRuleID(rule.ID))
 			online := agentOK && agent.Enabled && agent.LastSeen > now-relayLeaseMS
 			recovery := agentOK && relayAgentRecoveryRequired(s, agent)
 			hashMatch := cmdOK && cmd.RuntimeHash != "" && seg.RuntimeHash != "" && cmd.RuntimeHash == seg.RuntimeHash && seg.AppliedGeneration == seg.ConfigGeneration && seg.ConfigGeneration > 0

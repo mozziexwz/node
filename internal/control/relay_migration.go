@@ -144,7 +144,11 @@ func relayLayoutTopology(s *State, rule UserRule, route Route, stages []RouteSta
 				}
 				fields.Targets = append(fields.Targets, net.JoinHostPort(address, strconv.Itoa(next.Runtime.ListenPort)))
 				if stages[i+1].Protocol == "tls" {
-					fields.TargetTLS = append(fields.TargetTLS, relayruntime.TLSClient{CA: next.Runtime.TLSCertificate, ServerName: relayTLSServerName(next.AgentID, next.effectiveRuleID(rule.ID))})
+					serverName, err := relayTLSPinnedServerName(*next, rule.ID)
+					if err != nil {
+						return nil, err
+					}
+					fields.TargetTLS = append(fields.TargetTLS, relayruntime.TLSClient{CA: next.Runtime.TLSCertificate, ServerName: serverName})
 				}
 			}
 		}
@@ -491,6 +495,7 @@ func (a *App) relayPlanRuleChange(s *State, rule UserRule, route Route, opts rel
 		if err := a.relayPlanEntryAddress(s, &out, route, opts, &change); err != nil {
 			return change, err
 		}
+		out.TLSExpiresAt = relayRecomputeTLSExpiresAt(out.Segments)
 		change.Rule = out
 		return change, nil
 	}
@@ -877,18 +882,11 @@ func relayCutoverWait(s *State, rule UserRule, seg RelaySegment) UpstreamCutover
 }
 
 // relayWaitsSatisfied reports whether every upstream has switched and every
-// still-serving leaving segment is gone. A rule being deleted, or with its
-// whole running topology confirmed stopped, carries no traffic to protect.
+// still-serving leaving segment is gone. A deleted rule carries no traffic to
+// protect, whereas a paused rule may resume inside a retiring entry's grace
+// period and must still wait for WaitRetired before narrowing or revoking.
 func relayWaitsSatisfied(rule UserRule, waits []UpstreamCutoverWait, retired []SegmentRef, now int64) bool {
 	if rule.State == "revoking" {
-		return true
-	}
-	stopped := len(rule.Segments) > 0
-	// segments: active-only (a stopped running topology sends nothing anywhere)
-	for _, seg := range rule.Segments {
-		stopped = stopped && relaySegmentStopped(seg, now)
-	}
-	if stopped {
 		return true
 	}
 	for _, w := range waits {
@@ -1143,6 +1141,7 @@ func relayMigrationCutover(s *State, rule *UserRule, now int64) error {
 	}
 
 	rule.Segments = segs
+	rule.TLSExpiresAt = relayRecomputeTLSExpiresAt(rule.Segments)
 	rule.RetiringSegments = append(rule.RetiringSegments, retiring...)
 	rule.Version++
 	// segments: active-only (stamps the new running topology with the new version)

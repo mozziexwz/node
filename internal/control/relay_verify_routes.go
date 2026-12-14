@@ -647,7 +647,7 @@ func (a *App) verifyExitReaches(ctx context.Context, key, target string) string 
 // means the first of them. Results: reachable, unreachable or unknown.
 func (a *App) relayExitReachesTarget(ctx context.Context, key, target string) string {
 	var rule UserRule
-	exitAgentID := ""
+	exitAgentID, exitDeployID := "", ""
 	capable := false
 	now := time.Now().UnixMilli()
 	_ = a.Store.View(func(s *State) error {
@@ -666,6 +666,7 @@ func (a *App) relayExitReachesTarget(ctx context.Context, key, target string) st
 		for _, segment := range rule.Segments {
 			if segment.AgentID == exitAgentID {
 				rule.Segments = []RelaySegment{segment}
+				exitDeployID = segment.effectiveRuleID(rule.ID)
 				agent, found := LoadDoc[RelayAgent](s, "relay_agents", exitAgentID)
 				capable = found && relayTargetProbeCapable(agent, now)
 				break
@@ -673,7 +674,7 @@ func (a *App) relayExitReachesTarget(ctx context.Context, key, target string) st
 		}
 		return nil
 	})
-	if !capable {
+	if !capable || exitDeployID == "" {
 		return "unknown"
 	}
 	targets := relayVerifyTargets(rule)
@@ -683,7 +684,7 @@ func (a *App) relayExitReachesTarget(ctx context.Context, key, target string) st
 	if !slices.Contains(targets, target) {
 		return "unknown"
 	}
-	job, err := a.relayDiagnostics.begin("verify:"+rule.ID, rule.ID, exitAgentID, target)
+	job, err := a.relayDiagnostics.begin("verify:"+rule.ID, exitDeployID, exitAgentID, target)
 	if err != nil {
 		return "unknown"
 	}

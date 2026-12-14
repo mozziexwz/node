@@ -1,14 +1,69 @@
 package control
 
 import (
-	"github.com/mozziexwz/node/internal/relayruntime"
+	"crypto/x509"
+	"encoding/pem"
+	"errors"
 	"time"
+
+	"github.com/mozziexwz/node/internal/relayruntime"
 )
 
 // relayTLSServerName is the name a segment's TLS identity is issued for: its
 // node and the v2 identity it runs as.
 func relayTLSServerName(agentID, ruleID string) string {
 	return agentID + "." + ruleID + ".msboost.invalid"
+}
+
+// relayTLSPinnedServerName returns the expected TLS ServerName for seg's
+// certificate. It requires the canonical v2 identity name, while remaining
+// compatible with historical migrated certificates issued under the business
+// rule ID before DeployID rotation was fixed.
+func relayTLSPinnedServerName(seg RelaySegment, businessRuleID string) (string, error) {
+	canonical := relayTLSServerName(seg.AgentID, seg.effectiveRuleID(businessRuleID))
+	block, _ := pem.Decode([]byte(seg.Runtime.TLSCertificate))
+	if block == nil {
+		return "", errors.New("节点 TLS 证书缺失或格式无效，请先执行受控证书轮换")
+	}
+	cert, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		return "", errors.New("节点 TLS 证书格式无效，请先执行受控证书轮换")
+	}
+	if cert.VerifyHostname(canonical) == nil {
+		return canonical, nil
+	}
+	if seg.DeployID != "" {
+		legacy := relayTLSServerName(seg.AgentID, businessRuleID)
+		if cert.VerifyHostname(legacy) == nil {
+			return legacy, nil
+		}
+	}
+	return "", errors.New("节点 TLS 证书名称与受管身份不匹配，请先执行受控证书轮换")
+}
+
+// relayRecomputeTLSExpiresAt returns the earliest expiry among active TLS
+// segments, or 0 when the active chain uses no TLS segments.
+func relayRecomputeTLSExpiresAt(segments []RelaySegment) int64 {
+	var earliest int64
+	// segments: active-only (only the running topology determines active TLS expiry)
+	for _, seg := range segments {
+		if seg.Runtime.Protocol != "tls" || seg.Runtime.TLSCertificate == "" {
+			continue
+		}
+		block, _ := pem.Decode([]byte(seg.Runtime.TLSCertificate))
+		if block == nil {
+			continue
+		}
+		cert, err := x509.ParseCertificate(block.Bytes)
+		if err != nil {
+			continue
+		}
+		exp := cert.NotAfter.UnixMilli()
+		if earliest == 0 || exp < earliest {
+			earliest = exp
+		}
+	}
+	return earliest
 }
 
 // relayIssueSegmentTLS gives a segment a new TLS identity under the v2
@@ -38,7 +93,7 @@ func (a *App) configureRelayTLS(rule *UserRule, stages []RouteStage, _ int64) er
 		if seg.Runtime.Protocol != "tls" {
 			continue
 		}
-		name := seg.AgentID + "." + rule.ID + ".msboost.invalid"
+		name := relayTLSServerName(seg.AgentID, seg.effectiveRuleID(rule.ID))
 		cert, key, err := relayruntime.NewTLSIdentity(name, expires)
 		if err != nil {
 			return err
