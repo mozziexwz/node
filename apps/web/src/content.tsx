@@ -853,7 +853,10 @@ export function Articles({ admin = false }: { admin?: boolean }) {
   );
 }
 export function Tickets({ admin = false }: { admin?: boolean }) {
-  const { data, error, reload } = useData("/api/tickets"),
+  const statusPending = useRef(false);
+  const { data, error, reload, loading } = useData("/api/tickets"),
+    [statusBusy, setStatusBusy] = useState(false),
+    [statusError, setStatusError] = useState(""),
     [selectedID, setSelectedID] = useState(""),
     [creating, setCreating] = useState(false),
     [ticketError, setTicketError] = useState(""),
@@ -949,6 +952,7 @@ export function Tickets({ admin = false }: { admin?: boolean }) {
             date(t.lastReplyAt),
             <Button
               onClick={async () => {
+                setStatusError("");
                 setSelectedID(t.id);
                 setReplyBody("");
                 setTicketError("");
@@ -991,7 +995,9 @@ export function Tickets({ admin = false }: { admin?: boolean }) {
         </Modal>
       )}
       {selected && (
-        <Modal title={selected.title} onClose={() => setSelectedID("")}>
+        <Modal title={selected.title} onClose={() => {
+          if (!statusPending.current) setSelectedID("");
+        }}>
           <div className="ticket-metadata">
             {admin && (
               <span>提交用户：{selected.userEmail || selected.userId}</span>
@@ -1049,16 +1055,29 @@ export function Tickets({ admin = false }: { admin?: boolean }) {
               </label>
             </AsyncForm>
           )}
+          <ErrorNotice error={statusError} />
           <Button
             className="mt16"
+            disabled={statusBusy || loading}
             onClick={async () => {
-              await post(
-                "/api/tickets/" + selected.id,
-                { status: selected.status === "open" ? "closed" : "open" },
-                "PATCH",
-              );
-              reload();
-              window.dispatchEvent(new Event("msboost:tickets-changed"));
+              if (statusPending.current) return;
+              statusPending.current = true;
+              setStatusBusy(true);
+              setStatusError("");
+              try {
+                await post(
+                  "/api/tickets/" + selected.id,
+                  { status: selected.status === "open" ? "closed" : "open" },
+                  "PATCH",
+                );
+                reload();
+                window.dispatchEvent(new Event("msboost:tickets-changed"));
+              } catch {
+                setStatusError("工单状态更新失败，请稍后重试。");
+              } finally {
+                statusPending.current = false;
+                setStatusBusy(false);
+              }
             }}
           >
             {selected.status === "open" ? "关闭工单" : "重新打开"}

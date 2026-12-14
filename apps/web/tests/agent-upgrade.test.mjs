@@ -161,6 +161,11 @@ test(
         {
           id: "rule-2",
           segments: [{ agentId: "relay-1" }],
+          retiringSegments: [{ agentId: "relay-2" }],
+        },
+        {
+          id: "rule-3",
+          migration: { pendingSegments: [{ agentId: "relay-2" }, { agentId: "relay-2" }] },
         },
       ];
 
@@ -475,11 +480,13 @@ test(
       await page.locator(".sidebar").getByRole("button", { name: /^节点/ }).click();
       // Degraded node checkbox must be disabled
       await expect(page.getByLabel("选择升级 降级节点 C")).toBeDisabled();
+      await expect(page.locator("table")).toContainText("受影响规则：3 条（含现役 1 条）");
       await page.getByLabel("选择升级 日本入口 A").check();
       await page.getByLabel("选择升级 新加坡出口 B").check();
       await page.getByRole("button", { name: "批量顺序升级（2）" }).click();
       const batchDialog = page.getByRole("dialog");
       const batchStartBtn = batchDialog.getByRole("button", { name: "开始批量顺序升级" });
+      await expect(batchDialog).toContainText("共涉及 3 条用户中转规则");
       await expect(batchStartBtn).toBeDisabled();
       await batchDialog.getByLabel(/短暂中断现有连接/).check();
       await expect(batchStartBtn).toBeEnabled();

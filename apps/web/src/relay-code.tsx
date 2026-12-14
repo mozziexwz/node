@@ -1604,6 +1604,7 @@ function AdjustCode({
   onDone: () => void;
 }) {
   const limits = codeSettings(settings);
+  const legacyQuota = code.maxUses > limits.maxUses;
   const room = Math.max(0, code.maxExpiresAt - code.expiresAt);
   const [extend, setExtend] = useState(0),
     [uses, setUses] = useState<number | "">(code.maxUses),
@@ -1624,7 +1625,9 @@ function AdjustCode({
               `/api/relay-codes/${code.id}`,
               {
                 extendHours: extend,
-                maxUses: Math.max(code.maxUses, Number(uses) || code.maxUses),
+                ...(!legacyQuota && Number(uses) > code.maxUses
+                  ? { maxUses: Number(uses) }
+                  : {}),
                 note,
               },
               "PATCH",
@@ -1668,8 +1671,9 @@ function AdjustCode({
             <span>可使用次数</span>
             <input
               type="number"
+              disabled={legacyQuota}
               min={code.maxUses}
-              max={limits.maxUses}
+              max={legacyQuota ? code.maxUses : limits.maxUses}
               value={uses}
               onChange={(e) =>
                 setUses(clampInput(e.target.value, limits.maxUses))
@@ -1678,7 +1682,11 @@ function AdjustCode({
                 setUses(Math.max(code.maxUses, Number(uses) || code.maxUses))
               }
             />
-            <small>{`只能增加，不能少于已用次数，最多 ${limits.maxUses} 次。`}</small>
+            <small>
+              {legacyQuota
+                ? "原额度高于当前上限，保留原次数，仅可修改有效期和备注。"
+                : `只能增加，不能少于已用次数，最多 ${limits.maxUses} 次。`}
+            </small>
           </label>
           <label className="field span-all">
             <span>备注</span>
@@ -1719,7 +1727,8 @@ function RevokeCode({
     [confirmed, setConfirmed] = useState(false),
     [busy, setBusy] = useState(false),
     [error, setError] = useState(""),
-    [result, setResult] = useState("");
+    [revoked, setRevoked] = useState(false),
+    [cleanup, setCleanup] = useState("");
   const unmounted = useUnmountSignal();
   const relays = Number(code.relays) || 0;
   async function submit() {
@@ -1730,31 +1739,45 @@ function RevokeCode({
       const r = await post(`/api/relay-codes/${code.id}/revoke`, {
         deleteRelays: remove && relays > 0,
       });
+      setRevoked(true);
       if (r.warning) {
-        setResult(r.warning);
+        setError(r.warning);
         return;
       }
-      if (!r.task) {
-        setResult("中转码已作废，暂存的 SSH 已删除。");
+      if (!r.task?.id) {
+        if (remove && relays > 0)
+          setError("未收到删除任务，清理结果未知，请在中转服务器管理中核对。");
         return;
       }
-      setResult("中转码已作废，暂存的 SSH 已删除，正在删除已建立的中转…");
-      const task = await waitForTask(r.task.id, unmounted());
+      let task: RecordData;
+      try {
+        task = await waitForTask(r.task.id, unmounted());
+      } catch {
+        setError("无法查询删除任务，清理结果未知，请在中转服务器管理中核对。");
+        return;
+      }
       if (task.state !== "succeeded") {
-        setResult(
-          `中转码已作废，暂存的 SSH 已删除；但删除中转没有完成：${taskFailure(task)} 需要时请在「中转服务器管理」手动输入 SSH 处理。`,
-        );
+        setError(`删除中转没有完成：${taskFailure(task)} 请在中转服务器管理中核对。`);
         return;
       }
-      const report = await api(`/api/relay-servers/results/${r.task.id}`);
-      const failed = array(report, "managed").filter((item) => !item.ok);
-      setResult(
-        failed.length
-          ? `中转码已作废，暂存的 SSH 已删除。有 ${failed.length} 条中转没有删除成功（${failed
-              .map((item) => manageErrors[item.error] || "操作失败")
-              .join("、")}），需要时请在「中转服务器管理」手动输入 SSH 处理。`
-          : `中转码已作废，暂存的 SSH 已删除，${array(report, "managed").length} 条中转已删除。`,
-      );
+      let report: RecordData;
+      try {
+        report = await api(`/api/relay-servers/results/${r.task.id}`);
+      } catch {
+        setError("无法读取删除报告，清理结果未知，请在中转服务器管理中核对。");
+        return;
+      }
+      const managed = array(report, "managed");
+      const failed = managed.filter((item) => item?.ok === false);
+      if (failed.length) {
+        setError(`有 ${failed.length} 条中转没有删除成功（${failed
+          .map((item) => manageErrors[item.error] || "操作失败")
+          .join("、")}），请在中转服务器管理中核对。`);
+      } else if (!managed.length || managed.length !== relays || managed.some((item) => item?.ok !== true)) {
+        setError("删除报告不完整，清理结果未知，请在中转服务器管理中核对。");
+      } else {
+        setCleanup(`${managed.length} 条中转已删除。`);
+      }
     } catch (e) {
       setError((e as Error).message);
     } finally {
@@ -1763,13 +1786,14 @@ function RevokeCode({
   }
   return (
     <Modal title="作废中转码" onClose={onClose}>
-      {result ? (
+      {revoked ? (
         <>
-          <Notice tone={result.includes("没有") ? "orange" : "green"}>
-            {result}
-          </Notice>
+          <Notice tone="green">中转码已作废，暂存的 SSH 已删除。</Notice>
+          {busy && <Notice>正在删除已建立的中转…</Notice>}
+          {cleanup && <Notice tone="green">{cleanup}</Notice>}
+          <ErrorNotice error={error} />
           <div className="form-actions">
-            <Button primary onClick={onClose}>
+            <Button primary disabled={busy} onClick={onClose}>
               完成
             </Button>
           </div>

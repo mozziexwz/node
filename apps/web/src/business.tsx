@@ -29,7 +29,7 @@ import {
   TaskDetail,
   withoutSecrets,
 } from "./tools";
-import { PaymentReturn, orderStateLabel } from "./payment-return";
+import { PaymentReturn, orderStateLabel, orderSucceeded } from "./payment-return";
 import {
   PaymentConflicts,
   ResolveOrderDialog,
@@ -229,7 +229,7 @@ export function Plans({
   onRefresh: () => void;
   onNavigate?: (view: string) => void;
 }) {
-  const { data, error } = useData("/api/plans"),
+  const { data, error, reload: reloadPlans } = useData("/api/plans"),
     {
       data: channels,
       reload: reloadChannels,
@@ -374,7 +374,9 @@ export function Plans({
                 requestId: requestID(),
                 confirmReplace: true,
               });
-              setOrder(o.order || o);
+              const placed = o.order || o;
+                setOrder(placed);
+                if (orderSucceeded(placed)) reloadPlans();
               setSelected(null);
               onRefresh();
             }}
@@ -398,7 +400,10 @@ export function Plans({
             <PaymentReturn
               key={order.id}
               orderID={order.id}
-              onPaid={onRefresh}
+              onPaid={() => {
+                if (!orderSucceeded(order)) reloadPlans();
+                onRefresh();
+              }}
               onOrder={setOrder}
             />
           ) : (
@@ -1351,24 +1356,12 @@ export function Routes({
             </div>
           )}
           <div className="form-actions">
-            <Button onClick={() => setDiagnosis(null)}>关闭</Button>
+            <Button onClick={closeDiagnosis}>关闭</Button>
             <Button
               primary
-              onClick={async () => {
-                setDiagnosing(true);
-                setMessage("");
-                try {
-                  const result = await post(
-                    `/api/user/routes/${diagnosis.route.id}/diagnose?exit=${diagnosis.result.exitIndex || 0}`,
-                    {},
-                  );
-                  setDiagnosis({ ...diagnosis, result });
-                } catch (e) {
-                  setMessage((e as Error).message);
-                } finally {
-                  setDiagnosing(false);
-                }
-              }}
+              onClick={() =>
+                void diagnose(diagnosis.route, diagnosis.result.exitIndex || 0)
+              }
               disabled={diagnosing}
             >
               {diagnosing ? "诊断中…" : "重新诊断"}

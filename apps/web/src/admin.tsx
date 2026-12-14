@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Plus } from "lucide-react";
 import { api, post, array, download, copyText, RecordData } from "./api";
 import { clearPageFilter, peekPageFilter, setPageFilter } from "./navigation";
@@ -370,6 +370,14 @@ function show(value: any, key: string, row: RecordData = {}) {
   if (value == null || value === "") return "—";
   return String(value);
 }
+function associatedSegments(rule: RecordData): RecordData[] {
+  return [
+    ...(rule.segments || []),
+    ...(rule.retiringSegments || []),
+    ...(rule.migration?.pendingSegments || []),
+  ];
+}
+
 export function ResourcePage({
   kind,
   onNavigate,
@@ -406,9 +414,12 @@ export function ResourcePage({
       return ids.includes(agentID);
     });
   }
-  function agentRuleCount(agentID: string) {
+  function agentRuleCount(ids: string[], activeOnly = false) {
+    const selected = new Set(ids);
     return agentRules.filter((r) =>
-      (r.segments || []).some((seg: RecordData) => seg.agentId === agentID),
+      (activeOnly ? r.segments || [] : associatedSegments(r)).some(
+        (seg: RecordData) => selected.has(seg.agentId),
+      ),
     ).length;
   }
   const [askImpact, impactDialog] = useImpactConfirm("确认节点变更影响");
@@ -752,7 +763,7 @@ export function ResourcePage({
             const linkedRoutes =
               kind === "agents" ? agentLinkedRoutes(row.id) : [];
             const affectedRules =
-              kind === "agents" ? agentRuleCount(row.id) : 0;
+              kind === "agents" ? agentRuleCount([row.id]) : 0;
             const rowId = String(row.id);
             const checked = selectedUpgradeIds.includes(rowId);
             return [
@@ -842,7 +853,7 @@ export function ResourcePage({
                             else location.hash = "rules";
                           }}
                         >
-                          受影响规则：{affectedRules} 条
+                          受影响规则：{affectedRules} 条（含现役 {agentRuleCount([row.id], true)} 条）
                         </Button>
                       </div>
                     </div>,
@@ -1458,7 +1469,7 @@ export function ResourcePage({
             kind === "agents" ? agentLinkedRoutes(singleUpgradeRow.id) : []
           }
           affectedRules={
-            kind === "agents" ? agentRuleCount(singleUpgradeRow.id) : 0
+            kind === "agents" ? agentRuleCount([singleUpgradeRow.id]) : 0
           }
           onClose={() => setSingleUpgradeRow(null)}
           onSuccess={(msg) => {
@@ -1891,6 +1902,11 @@ export function Settings({ onRefresh }: { onRefresh: () => void }) {
   // feedback here so it survives both that read and a failed refresh.
   const [saved, setSaved] = useState(false);
   const [dirty, setDirty] = useState(false);
+  const activeTab = useRef(tab);
+  function sectionSaved() {
+    if (activeTab.current === tab) setDirty(false);
+    onRefresh();
+  }
   function settingsSaved(refresh = true) {
     setSaved(true);
     setDirty(false);
@@ -2001,6 +2017,8 @@ export function Settings({ onRefresh }: { onRefresh: () => void }) {
                   className={tab === k ? "active" : ""}
                   key={k}
                   onClick={() => {
+                    if (tab === k) return;
+                    activeTab.current = k;
                     setSaved(false);
                     setDirty(false);
                     setTab(k);
@@ -2025,26 +2043,21 @@ export function Settings({ onRefresh }: { onRefresh: () => void }) {
         {tab === "site" ? (
           <SiteSettings onSaved={() => settingsSaved(false)} />
         ) : tab === "relayCodes" ? (
-          <RelayCodeSettings onSaved={onRefresh} />
+          <RelayCodeSettings onSaved={sectionSaved} />
         ) : tab === "launcher" ? (
-          <LauncherSettings onSaved={onRefresh} />
+          <LauncherSettings onSaved={sectionSaved} />
         ) : tab === "localApp" ? (
-          <LauncherSettings product="localApp" onSaved={onRefresh} />
+          <LauncherSettings product="localApp" onSaved={sectionSaved} />
         ) : tab === "nodeUpgrade" ? (
-          <NodeUpgradeSettings onSaved={onRefresh} />
+          <NodeUpgradeSettings onSaved={sectionSaved} />
         ) : tab === "agentUpgrade" ? (
-          <AgentUpgradeSettings
-            onSaved={() => {
-              setDirty(false);
-              onRefresh();
-            }}
-          />
+          <AgentUpgradeSettings onSaved={sectionSaved} />
         ) : tab === "relayVerify" ? (
-          <RelayVerifySettings onSaved={onRefresh} />
+          <RelayVerifySettings onSaved={sectionSaved} />
         ) : tab === "relayProbe" ? (
-          <RelayProbeSettings onSaved={onRefresh} />
+          <RelayProbeSettings onSaved={sectionSaved} />
         ) : tab === "gostMirrors" ? (
-          <GostMirrorSettings onSaved={onRefresh} />
+          <GostMirrorSettings onSaved={sectionSaved} />
         ) : tab === "captcha" ? (
           <AsyncForm
             onSubmit={async (f) => {
@@ -2334,7 +2347,7 @@ export function AdminRules() {
   const rows = rules.filter(
     (r) =>
       (!query ||
-        `${r.userEmail} ${r.userId} ${r.id} ${r.routeName} ${r.targetHost} ${(r.segments || []).map((seg: RecordData) => `${seg.agentName || ""} ${seg.agentId || ""}`).join(" ")}`
+        `${r.userEmail} ${r.userId} ${r.id} ${r.routeName} ${r.targetHost} ${associatedSegments(r).map((seg: RecordData) => `${seg.agentName || ""} ${seg.agentId || ""}`).join(" ")}`
           .toLowerCase()
           .includes(query.toLowerCase())) &&
       (!state || r.state === state) &&
@@ -2476,6 +2489,9 @@ export function AdminRules() {
           onChange={(e) => setRoute(e.target.value)}
         >
           <option value="">全部线路</option>
+          {route && !rules.some((r) => r.routeId === route) && (
+            <option value={route}>所选线路（0 条）</option>
+          )}
           {[
             ...new Map(rules.map((r) => [r.routeId, r.routeName])).entries(),
           ].map(([id, name]) => (
@@ -2490,6 +2506,9 @@ export function AdminRules() {
           onChange={(e) => setState(e.target.value)}
         >
           <option value="">全部状态</option>
+          {state && !rules.some((r) => r.state === state) && (
+            <option value={state}>{states[state] || state}（0 条）</option>
+          )}
           {[...new Set(rules.map((r) => r.state))].map((v) => (
             <option key={v} value={v}>
               {states[v] || v}

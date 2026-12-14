@@ -496,6 +496,36 @@ func TestRelayCodeAdjustRules(t *testing.T) {
 	}
 }
 
+func TestRelayCodeLegacyQuota(t *testing.T) {
+	h := newRelayCodeHarness(t)
+	code, _ := h.generate(7, true)
+	if err := h.app.Store.Update(func(s *State) error {
+		limits := relayCodeSettings(s)
+		limits.MaxUses = 5
+		s.Settings["relayCodes"] = limits
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	patch := func(body map[string]any) *httptest.ResponseRecorder {
+		return h.call(h.service.adjustRelayCode, h.owner, "PATCH", "/api/relay-codes/"+code.ID, "", body, "id", code.ID)
+	}
+	for _, limit := range []int{5, 8} {
+		if w := patch(map[string]any{"maxUses": limit}); w.Code != 409 {
+			t.Fatalf("accepted quota %d: %d", limit, w.Code)
+		}
+	}
+	if w := patch(map[string]any{"note": "保留旧额度", "extendHours": 1}); w.Code != 200 {
+		t.Fatal(w.Body.String())
+	}
+	h.state(func(s *State) {
+		saved, _ := LoadDoc[RelayCode](s, relayCodesCollection, code.ID)
+		if saved.MaxUses != 7 || saved.Note != "保留旧额度" || saved.ExpiresAt != code.ExpiresAt+time.Hour.Milliseconds() {
+			t.Fatalf("unexpected adjustment %+v", saved)
+		}
+	})
+}
+
 func TestRelayCodeAttemptLimit(t *testing.T) {
 	h := newRelayCodeHarness(t)
 	for i := 0; i < 10; i++ {

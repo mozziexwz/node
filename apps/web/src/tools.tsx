@@ -1826,6 +1826,7 @@ export function TasksPage({
   const [selected, setSelected] = useState<RecordData | null>(null),
     [message, setMessage] = useState(""),
     [files, setFiles] = useState<Record<string, boolean>>({}),
+    [restoreError, setRestoreError] = useState(""),
     [restoring, setRestoring] = useState<RecordData | null>(null),
     [restoreConfig, setRestoreConfig] = useState<RecordData | null>(null);
   const rawTasks = loading || error ? [] : array(data, "tasks");
@@ -2033,6 +2034,7 @@ export function TasksPage({
                   user.role !== "admin" && (
                     <Button
                       onClick={() => {
+                        setRestoreError("");
                         setRestoring(t);
                         setRestoreConfig(null);
                       }}
@@ -2087,8 +2089,22 @@ export function TasksPage({
         />
       )}
       {restoring && (
-        <Modal title="导入本机配置" onClose={() => setRestoring(null)}>
-          <ConfigUpload onLoad={setRestoreConfig} loaded={!!restoreConfig} />
+        <Modal
+          title="导入本机配置"
+          onClose={() => {
+            setRestoring(null);
+            setRestoreConfig(null);
+            setRestoreError("");
+          }}
+        >
+          <ConfigUpload
+            onLoad={(config) => {
+              setRestoreConfig(config);
+              setRestoreError("");
+            }}
+            loaded={!!restoreConfig}
+          />
+          <ErrorNotice error={restoreError} />
           <Notice>
             只恢复当前浏览器中的副本，不会修改服务器。文件入口必须与原任务一致。
           </Notice>
@@ -2123,7 +2139,7 @@ export function TasksPage({
                 setRestoring(null);
                 setRestoreConfig(null);
               } catch (e) {
-                setMessage((e as Error).message);
+                setRestoreError((e as Error).message);
               }
             }}
           >

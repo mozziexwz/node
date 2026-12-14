@@ -55,7 +55,7 @@ export function orderStateLabel(order: RecordData): string {
 }
 
 // Both "paid" and "fulfilled" mean the entitlement was granted.
-function orderSucceeded(order: RecordData): boolean {
+export function orderSucceeded(order: RecordData): boolean {
   return order.state === "paid" || order.state === "fulfilled";
 }
 

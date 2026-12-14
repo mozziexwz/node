@@ -110,17 +110,19 @@ func relaySegmentACLInfo(rule UserRule, role string, seg RelaySegment) (string, 
 // AllowedSources solely to derive the non-secret policy mode and count summary,
 // and these display fields are never persisted.
 func relayEnrichAdminSegments(s *State, out *UserRule, original UserRule, route Route) {
+	relayRuleEachSegment(out, func(seg *RelaySegment) {
+		if agent, ok := LoadDoc[RelayAgent](s, "relay_agents", seg.AgentID); ok && agent.Name != "" {
+			seg.AgentName = agent.Name
+		} else {
+			seg.AgentName = seg.AgentID
+		}
+	})
 	// segments: active-only (labels the running topology's layers; out and original share its order)
 	for i := range out.Segments {
 		seg := &out.Segments[i]
 		srcSeg := *seg
 		if i < len(original.Segments) {
 			srcSeg = original.Segments[i]
-		}
-		if agent, ok := LoadDoc[RelayAgent](s, "relay_agents", seg.AgentID); ok && agent.Name != "" {
-			seg.AgentName = agent.Name
-		} else {
-			seg.AgentName = seg.AgentID
 		}
 		role := relaySegmentStageRole(original, route, i)
 		seg.StageRole = role

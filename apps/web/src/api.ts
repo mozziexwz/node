@@ -150,12 +150,23 @@ export async function downloadFile(path: string, name: string) {
   const response = await fetch(path, {
     credentials: "same-origin",
     cache: "no-store",
+  }).catch(() => {
+    throw new Error("下载失败，请检查网络后重试");
   });
   if (!response.ok) {
-    const body = await response.json();
-    throw new Error(body.error || "下载失败");
+    const body = response.status < 500 && response.headers.get("content-type")?.includes("json")
+      ? await response.json().catch(() => null)
+      : null;
+    throw new Error(
+      typeof body?.error === "string" && body.error.trim()
+        ? body.error
+        : `下载失败 (${response.status})`,
+    );
   }
-  const url = URL.createObjectURL(await response.blob());
+  const file = await response.blob().catch(() => {
+    throw new Error("下载失败，请检查网络后重试");
+  });
+  const url = URL.createObjectURL(file);
   const a = document.createElement("a");
   a.href = url;
   a.download = name;

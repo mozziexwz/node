@@ -431,7 +431,7 @@ export function SingleUpgradeModal({
             <Notice tone="orange">
               此节点当前关联 <strong>{linkedRoutes.length}</strong> 条隧道，影响{" "}
               <strong>{affectedRules}</strong>{" "}
-              条用户中转规则。升级期间中转服务会重启，现有连接将短暂中断（约
+              条用户中转规则（含待退出和待切换）。升级期间中转服务会重启，现有连接将短暂中断（约
               2–5 秒）；验收失败会自动回滚到旧版。
             </Notice>
           </div>
@@ -484,7 +484,7 @@ export function BatchUpgradeModal({
   selectedRows: RecordData[];
   targetVersion: string;
   agentLinkedRoutes?: (agentId: string) => RecordData[];
-  agentRuleCount?: (agentId: string) => number;
+  agentRuleCount?: (agentIds: string[]) => number;
   onClose: () => void;
   onSuccess: (msg: string) => void;
 }) {
@@ -494,7 +494,7 @@ export function BatchUpgradeModal({
   const [error, setError] = useState("");
 
   const totalAffectedRules = isRelay && agentRuleCount
-    ? selectedRows.reduce((sum, r) => sum + agentRuleCount(r.id), 0)
+    ? agentRuleCount(selectedRows.map((r) => r.id))
     : 0;
 
   async function submit() {
@@ -532,7 +532,7 @@ export function BatchUpgradeModal({
         <code>{targetVersion}</code>
         。任一台失败、取消或进入超时状态不明时，剩余队列立即暂停并等待人工处理。
         {isRelay
-          ? ` 本批所选节点共涉及 ${totalAffectedRules} 条用户中转规则段。`
+          ? ` 本批所选节点共涉及 ${totalAffectedRules} 条用户中转规则（含待退出和待切换，按规则去重）。`
           : ""}
       </Notice>
       <div className="mt16">

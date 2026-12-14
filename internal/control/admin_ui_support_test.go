@@ -12,6 +12,19 @@ import (
 	"github.com/mozziexwz/node/internal/relayruntime"
 )
 
+func TestAdminPendingAndRetiringNames(t *testing.T) {
+	s := &State{Docs: map[string]map[string]json.RawMessage{}}
+	if err := SaveDoc(s, "relay_agents", "new", RelayAgent{ID: "new", Name: "New Exit"}); err != nil {
+		t.Fatal(err)
+	}
+	original := UserRule{Migration: &RuleMigration{PendingSegments: []RelaySegment{{AgentID: "new"}}}, RetiringSegments: []RetiringSegment{{RelaySegment: RelaySegment{AgentID: "old"}}}}
+	out := relaySanitizedRule(original)
+	relayEnrichAdminSegments(s, &out, original, Route{})
+	if out.Migration.PendingSegments[0].AgentName != "New Exit" || out.RetiringSegments[0].AgentName != "old" || original.Migration.PendingSegments[0].AgentName != "" || original.RetiringSegments[0].AgentName != "" {
+		t.Fatal("agent names missing or written to original")
+	}
+}
+
 func TestAdminUISupportD0ViewsAndHopStatus(t *testing.T) {
 	app, mux, admin, member := newTestControlServer(t)
 	now := time.Now().UnixMilli()
