@@ -187,7 +187,11 @@ func reconnectSelections(report RelayRecoveryReport, choose func(RelayRecoveryDi
 }
 
 func (a *App) evaluateReconnectReport(s *State, agent RelayAgent, snapshot relayruntime.V2RecoverySnapshot, now int64) (RelayRecoveryReport, []string, error) {
-	report, e := a.relayRecoveryReport(s, snapshot)
+	ownerIdx, err := buildRelayRecoveryOwnerIndex(s)
+	if err != nil {
+		return RelayRecoveryReport{}, nil, err
+	}
+	report, e := a.relayRecoveryReportWithIndex(s, snapshot, ownerIdx)
 	if e != nil {
 		return report, nil, e
 	}
@@ -208,12 +212,13 @@ func (a *App) evaluateReconnectReport(s *State, agent RelayAgent, snapshot relay
 		if !d.CanAdopt || cmd.Action != "upsert" {
 			continue
 		}
-		owner, found, ambiguous := relayRecoveryFindOwner(s, agent.ID, d.RuleID)
+		owner, found, ambiguous := ownerIdx.find(agent.ID, d.RuleID)
 		if ambiguous {
 			return report, nil, errRelayRecovery
 		}
 		if !found {
 			d.CanAdopt = false
+			d.Difference = "missing_rule_owner"
 			continue
 		}
 		var action string

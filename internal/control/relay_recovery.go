@@ -129,6 +129,14 @@ func (a *App) recoveryWireCommand(row RelayV2Command) (relayruntime.V2Command, e
 }
 
 func (a *App) relayRecoveryReport(s *State, snapshot relayruntime.V2RecoverySnapshot) (RelayRecoveryReport, error) {
+	ownerIdx, err := buildRelayRecoveryOwnerIndex(s)
+	if err != nil {
+		return RelayRecoveryReport{AgentID: snapshot.AgentID, RecoveryID: snapshot.RecoveryID, Fingerprint: recoveryDigest(snapshot), Differences: []RelayRecoveryDifference{}, MissingOnNode: []string{}, HistoryIncomplete: true}, err
+	}
+	return a.relayRecoveryReportWithIndex(s, snapshot, ownerIdx)
+}
+
+func (a *App) relayRecoveryReportWithIndex(s *State, snapshot relayruntime.V2RecoverySnapshot, ownerIdx relayRecoveryOwnerIndex) (RelayRecoveryReport, error) {
 	report := RelayRecoveryReport{AgentID: snapshot.AgentID, RecoveryID: snapshot.RecoveryID, Fingerprint: recoveryDigest(snapshot), Differences: []RelayRecoveryDifference{}, MissingOnNode: []string{}, HistoryIncomplete: true, Message: "仅比较原节点本机快照与当前数据库。已确认后被节点清除的旧用量不可据此重建；必须核对外部账本。相同配置可接管，差异只能保留冻结或明确停止，不会恢复营业。"}
 	if err := validateRelayRecoverySnapshot(snapshot); err != nil {
 		return report, err
@@ -155,7 +163,15 @@ func (a *App) relayRecoveryReport(s *State, snapshot relayruntime.V2RecoverySnap
 			ref := relayruntime.RecoveryCommandRef(wire)
 			if ref == relayruntime.RecoveryCommandRef(row.Command) && recoveryCommandDigest(wire) == recoveryCommandDigest(row.Command) {
 				if current.Action == "upsert" && row.LastApplied != nil && recoveryCommandDigest(*row.LastApplied) == recoveryCommandDigest(wire) && row.Running && row.State == "ready" && row.RuntimeHash == current.RuntimeHash {
-					diff.CanAdopt, diff.Difference = true, "same_applied_configuration"
+					_, found, ambiguous := ownerIdx.find(snapshot.AgentID, row.RuleID)
+					switch {
+					case ambiguous:
+						diff.CanAdopt, diff.Difference = false, "ambiguous_rule_owner"
+					case !found:
+						diff.CanAdopt, diff.Difference = false, "missing_rule_owner"
+					default:
+						diff.CanAdopt, diff.Difference = true, "same_applied_configuration"
+					}
 				} else if (current.Action == "revoke" || current.Action == "pause") && !row.Running && row.State == "stopped" {
 					diff.CanAdopt, diff.Difference = true, "same_stopped_tombstone"
 				}
@@ -218,7 +234,11 @@ func (a *App) prepareRelayRecovery(input RelayRecoveryRequest, now int64) (plan 
 				return errRelayRecovery
 			}
 		}
-		report, err := a.relayRecoveryReport(s, input.Snapshot)
+		ownerIdx, err := buildRelayRecoveryOwnerIndex(s)
+		if err != nil {
+			return err
+		}
+		report, err := a.relayRecoveryReportWithIndex(s, input.Snapshot, ownerIdx)
 		if err != nil {
 			return err
 		}
@@ -255,14 +275,29 @@ func (a *App) prepareRelayRecovery(input RelayRecoveryRequest, now int64) (plan 
 		for _, d := range report.Differences {
 			admissible[d.RuleID] = d.CanAdopt
 		}
+		// Validate every row's ownership, ambiguity, and adoption admissibility
+		// BEFORE mutating commands, user rules, agent tokens, or prepared state.
 		for _, row := range input.Snapshot.Records {
-			if _, _, ambiguous := relayRecoveryFindOwner(s, agent.ID, row.RuleID); ambiguous {
+			_, found, ambiguous := ownerIdx.find(agent.ID, row.RuleID)
+			if ambiguous {
 				return errRelayRecovery
 			}
 			action, exists := decisions[row.RuleID]
 			if !exists {
 				return errRelayRecovery
 			}
+			if action == "adopt" {
+				if !admissible[row.RuleID] || input.Snapshot.AccountingDegraded {
+					return errRelayRecovery
+				}
+				command, _ := LoadDoc[RelayV2Command](s, "relay_v2_commands", agent.ID+":"+row.RuleID)
+				if command.Action == "upsert" && !found {
+					return errRelayRecovery
+				}
+			}
+		}
+		for _, row := range input.Snapshot.Records {
+			action := decisions[row.RuleID]
 			d := relayruntime.V2RecoveryDecision{RuleID: row.RuleID, Action: action, ExpectedCommand: relayruntime.RecoveryCommandRef(row.Command), ExpectedRuntimeHash: row.RuntimeHash}
 			if row.LastApplied != nil {
 				v := relayruntime.RecoveryCommandRef(*row.LastApplied)
@@ -274,9 +309,6 @@ func (a *App) prepareRelayRecovery(input RelayRecoveryRequest, now int64) (plan 
 			case "hold":
 				prepared.AllDecided = false
 			case "adopt":
-				if !admissible[row.RuleID] || input.Snapshot.AccountingDegraded {
-					return errRelayRecovery
-				}
 				wire, e := a.recoveryWireCommand(command)
 				if e != nil {
 					return e
@@ -319,7 +351,7 @@ func (a *App) prepareRelayRecovery(input RelayRecoveryRequest, now int64) (plan 
 					state = "ready"
 				}
 				prepared.Expected = append(prepared.Expected, relayruntime.V2Ack{CommandID: command.CommandID, RuleID: row.RuleID, Generation: command.Generation, RuntimeHash: command.RuntimeHash, State: state})
-				if err := bindRelayRecoverySegment(s, command); err != nil {
+				if err := bindRelayRecoverySegmentWithIndex(s, ownerIdx, command); err != nil {
 					return err
 				}
 			}
@@ -332,7 +364,7 @@ func (a *App) prepareRelayRecovery(input RelayRecoveryRequest, now int64) (plan 
 			found bool
 		}, len(prepared.Expected))
 		for i, mine := range prepared.Expected {
-			owner, found, ambiguous := relayRecoveryFindOwner(s, agent.ID, mine.RuleID)
+			owner, found, ambiguous := ownerIdx.find(agent.ID, mine.RuleID)
 			if ambiguous {
 				return errRelayRecovery
 			}
@@ -359,7 +391,7 @@ func (a *App) prepareRelayRecovery(input RelayRecoveryRequest, now int64) (plan 
 				continue
 			}
 			for _, theirs := range other.Expected {
-				theirsOwner, theirsFound, ambiguous := relayRecoveryFindOwner(s, otherID, theirs.RuleID)
+				theirsOwner, theirsFound, ambiguous := ownerIdx.find(otherID, theirs.RuleID)
 				if ambiguous {
 					return errRelayRecovery
 				}
@@ -403,78 +435,118 @@ func (a *App) prepareRelayRecovery(input RelayRecoveryRequest, now int64) (plan 
 	return plan, err
 }
 
-type recoverySegmentOwner struct {
-	rule     UserRule
-	role     string // "active", "pending", "retiring"
-	segment  RelaySegment
-	retiring *RetiringSegment
+type recoveryOwnerKey struct {
+	agentID, v2RuleID string
 }
 
-func relayRecoveryFindOwner(s *State, agentID, v2RuleID string) (recoverySegmentOwner, bool, bool) {
-	var out recoverySegmentOwner
-	found := false
-	for _, raw := range s.Docs["user_rules"] {
+type recoverySegmentOwner struct {
+	docKey    string
+	rule      UserRule
+	role      string // "active", "pending", "retiring"
+	segment   RelaySegment
+	retiring  *RetiringSegment
+	ambiguous bool
+}
+
+type relayRecoveryOwnerIndex struct {
+	byKey       map[recoveryOwnerKey]recoverySegmentOwner
+	decodedDocs int
+}
+
+func buildRelayRecoveryOwnerIndex(s *State) (relayRecoveryOwnerIndex, error) {
+	idx := relayRecoveryOwnerIndex{
+		byKey: make(map[recoveryOwnerKey]recoverySegmentOwner, len(s.Docs["user_rules"])*2),
+	}
+	for docKey, raw := range s.Docs["user_rules"] {
 		var rule UserRule
 		if !backupPauseDecode(raw, &rule) {
-			return recoverySegmentOwner{}, false, true
+			return relayRecoveryOwnerIndex{}, errRelayRecovery
 		}
-		check := func(seg RelaySegment, role string, ret *RetiringSegment) bool {
-			if seg.AgentID != agentID || seg.effectiveRuleID(rule.ID) != v2RuleID {
-				return true
+		idx.decodedDocs++
+		add := func(seg RelaySegment, role string, ret *RetiringSegment) {
+			k := recoveryOwnerKey{agentID: seg.AgentID, v2RuleID: seg.effectiveRuleID(rule.ID)}
+			if _, dup := idx.byKey[k]; dup {
+				idx.byKey[k] = recoverySegmentOwner{ambiguous: true}
+				return
 			}
-			if found {
-				return false
+			idx.byKey[k] = recoverySegmentOwner{
+				docKey:   docKey,
+				rule:     rule,
+				role:     role,
+				segment:  seg,
+				retiring: ret,
 			}
-			out = recoverySegmentOwner{rule: rule, role: role, segment: seg, retiring: ret}
-			found = true
-			return true
 		}
 		// segments: active-only (pending and retiring segments follow with their role)
 		for _, seg := range rule.Segments {
-			if !check(seg, "active", nil) {
-				return recoverySegmentOwner{}, false, true
-			}
+			add(seg, "active", nil)
 		}
 		if rule.Migration != nil {
 			for _, seg := range rule.Migration.PendingSegments {
-				if !check(seg, "pending", nil) {
-					return recoverySegmentOwner{}, false, true
-				}
+				add(seg, "pending", nil)
 			}
 		}
 		for i := range rule.RetiringSegments {
 			ret := rule.RetiringSegments[i]
-			if !check(ret.RelaySegment, "retiring", &ret) {
-				return recoverySegmentOwner{}, false, true
-			}
+			add(ret.RelaySegment, "retiring", &ret)
 		}
 	}
-	return out, found, false
+	return idx, nil
+}
+
+func (idx relayRecoveryOwnerIndex) find(agentID, v2RuleID string) (recoverySegmentOwner, bool, bool) {
+	entry, ok := idx.byKey[recoveryOwnerKey{agentID: agentID, v2RuleID: v2RuleID}]
+	if !ok {
+		return recoverySegmentOwner{}, false, false
+	}
+	if entry.ambiguous {
+		return recoverySegmentOwner{}, false, true
+	}
+	return entry, true, false
+}
+
+func relayRecoveryFindOwner(s *State, agentID, v2RuleID string) (recoverySegmentOwner, bool, bool) {
+	idx, err := buildRelayRecoveryOwnerIndex(s)
+	if err != nil {
+		return recoverySegmentOwner{}, false, true
+	}
+	return idx.find(agentID, v2RuleID)
+}
+
+func bindRelayRecoverySegmentWithIndex(s *State, ownerIdx relayRecoveryOwnerIndex, command RelayV2Command) error {
+	entry, found, ambiguous := ownerIdx.find(command.AgentID, command.RuleID)
+	if ambiguous {
+		return errRelayRecovery
+	}
+	if !found {
+		return nil // an unknown post-snapshot or historical stopped record stays reserved in the catalogue
+	}
+	// Re-read the latest document by docKey so multiple segments owned by the
+	// same business rule doc on this node do not overwrite each other's updates.
+	rule, ok := LoadDoc[UserRule](s, "user_rules", entry.docKey)
+	if !ok || !relayRuleOwnsV2ID(rule, command.RuleID) {
+		return errRelayRecovery
+	}
+	relayRuleEachSegment(&rule, func(seg *RelaySegment) {
+		if seg.AgentID != command.AgentID || seg.effectiveRuleID(rule.ID) != command.RuleID {
+			return
+		}
+		seg.ProtocolVersion = 2
+		seg.LastCommandID, seg.LastCommandAction = command.CommandID, command.Action
+		seg.ConfigGeneration, seg.RuntimeHash = command.Generation, command.RuntimeHash
+		seg.StopConfirmed = false
+		seg.AckState = "pending"
+	})
+	rule.ReconcileState = "recovery_required"
+	return SaveDoc(s, "user_rules", entry.docKey, rule)
 }
 
 func bindRelayRecoverySegment(s *State, command RelayV2Command) error {
-	for key, raw := range s.Docs["user_rules"] {
-		var rule UserRule
-		if !backupPauseDecode(raw, &rule) {
-			return errRelayRecovery
-		}
-		if !relayRuleOwnsV2ID(rule, command.RuleID) {
-			continue
-		}
-		relayRuleEachSegment(&rule, func(seg *RelaySegment) {
-			if seg.AgentID != command.AgentID || seg.effectiveRuleID(rule.ID) != command.RuleID {
-				return
-			}
-			seg.ProtocolVersion = 2
-			seg.LastCommandID, seg.LastCommandAction = command.CommandID, command.Action
-			seg.ConfigGeneration, seg.RuntimeHash = command.Generation, command.RuntimeHash
-			seg.StopConfirmed = false
-			seg.AckState = "pending"
-		})
-		rule.ReconcileState = "recovery_required"
-		return SaveDoc(s, "user_rules", key, rule)
+	idx, err := buildRelayRecoveryOwnerIndex(s)
+	if err != nil {
+		return err
 	}
-	return nil // an unknown post-snapshot rule stays reserved in the catalogue
+	return bindRelayRecoverySegmentWithIndex(s, idx, command)
 }
 
 // relayRecoveryAckMatches compares a reported ACK with the prepared
@@ -577,6 +649,10 @@ func (a *App) finalizeRelayRecovery(confirmation string, now int64) error {
 		if !ok || !control.RecoveryRequired || !boolSetting(s, "maintenance") || confirmation != "OLD_CONTROL_ISOLATED_AND_FINANCES_REVIEWED "+control.Epoch {
 			return errRelayRecovery
 		}
+		ownerIdx, err := buildRelayRecoveryOwnerIndex(s)
+		if err != nil {
+			return err
+		}
 		for _, rule := range ListDocs[UserRule](s, "user_rules") {
 			for _, seg := range relayRuleAllSegments(rule) {
 				if seg.ProtocolVersion != 2 {
@@ -614,7 +690,7 @@ func (a *App) finalizeRelayRecovery(confirmation string, now int64) error {
 					return errRelayRecovery
 				}
 				if command.Action == "upsert" {
-					owner, found, ambiguous := relayRecoveryFindOwner(s, agent.ID, command.RuleID)
+					owner, found, ambiguous := ownerIdx.find(agent.ID, command.RuleID)
 					if !found || ambiguous {
 						return errRelayRecovery
 					}

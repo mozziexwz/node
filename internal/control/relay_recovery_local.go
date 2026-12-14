@@ -76,11 +76,7 @@ func RunLocalRelayRecovery(databaseURL, masterKey, publicURL string, args []stri
 			}
 			if args[0] == "inspect" {
 				err = app.Store.View(func(s *State) error {
-					r, e := app.relayRecoveryReport(s, in.Snapshot)
-					template := RelayRecoveryRequest{Snapshot: in.Snapshot, Fingerprint: r.Fingerprint, Review: &r, Decisions: []RelayRecoverySelection{}}
-					for _, row := range r.Differences {
-						template.Decisions = append(template.Decisions, RelayRecoverySelection{RuleID: row.RuleID, Action: "hold"})
-					}
+					template, e := app.relayRecoveryInspectTemplate(s, in.Snapshot)
 					result = template
 					return e
 				})
@@ -115,4 +111,13 @@ func RunLocalRelayRecovery(databaseURL, masterKey, publicURL string, args []stri
 		return errors.New("结果输出失败；提交状态未知，保留原请求文件重新核对，不要生成替代凭据")
 	}
 	return nil
+}
+
+func (a *App) relayRecoveryInspectTemplate(s *State, snap relayruntime.V2RecoverySnapshot) (RelayRecoveryRequest, error) {
+	r, e := a.relayRecoveryReport(s, snap)
+	template := RelayRecoveryRequest{Snapshot: snap, Fingerprint: r.Fingerprint, Review: &r, Decisions: []RelayRecoverySelection{}}
+	for _, row := range r.Differences {
+		template.Decisions = append(template.Decisions, RelayRecoverySelection{RuleID: row.RuleID, Action: "hold"})
+	}
+	return template, e
 }
