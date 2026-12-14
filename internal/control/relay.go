@@ -252,16 +252,17 @@ type RelayRuleView struct {
 	// Online changes (relay_rule_view.go). ConfigUpdatedAt is when the
 	// member's configuration last changed address or port: one downloaded
 	// before it must be downloaded again.
-	ConfigUpdatedAt  int64                    `json:"configUpdatedAt,omitempty"`
-	Migrating        bool                     `json:"migrating,omitempty"`
-	MigrationStage   string                   `json:"migrationStage,omitempty"`
-	MigrationStalled bool                     `json:"migrationStalled,omitempty"`
-	MigrationMessage string                   `json:"migrationMessage,omitempty"`
-	RetiringPending  int                      `json:"retiringPending,omitempty"`
-	GraceUntil       int64                    `json:"graceUntil,omitempty"`
-	FrontOpKind      string                   `json:"frontOpKind,omitempty"`
-	FrontOpStage     string                   `json:"frontOpStage,omitempty"`
-	CrossMigration   *RelayCrossMigrationView `json:"crossMigration,omitempty"`
+	ConfigUpdatedAt      int64                    `json:"configUpdatedAt,omitempty"`
+	Migrating            bool                     `json:"migrating,omitempty"`
+	MigrationBlocksFront bool                     `json:"migrationBlocksFront"`
+	MigrationStage       string                   `json:"migrationStage,omitempty"`
+	MigrationStalled     bool                     `json:"migrationStalled,omitempty"`
+	MigrationMessage     string                   `json:"migrationMessage,omitempty"`
+	RetiringPending      int                      `json:"retiringPending,omitempty"`
+	GraceUntil           int64                    `json:"graceUntil,omitempty"`
+	FrontOpKind          string                   `json:"frontOpKind,omitempty"`
+	FrontOpStage         string                   `json:"frontOpStage,omitempty"`
+	CrossMigration       *RelayCrossMigrationView `json:"crossMigration,omitempty"`
 }
 
 func relaySegmentReady(s *State, seg RelaySegment, now int64) bool {
@@ -273,6 +274,9 @@ func relaySegmentReady(s *State, seg RelaySegment, now int64) bool {
 }
 
 func relayRuleView(s *State, rule UserRule, admin bool, now int64) RelayRuleView {
+	return relayRuleViewWithIndex(s, rule, admin, now, nil)
+}
+func relayRuleViewWithIndex(s *State, rule UserRule, admin bool, now int64, idx *relayRuleIndex) RelayRuleView {
 	u := s.Users[rule.UserID]
 	route, _ := LoadDoc[Route](s, "routes", rule.RouteID)
 	out := RelayRuleView{UserRule: relayPublicRule(rule), EffectiveRateMbps: relayRate(u, route), SyncState: rule.State, TotalSegments: len(rule.Segments)}
@@ -371,7 +375,7 @@ func relayRuleView(s *State, rule UserRule, admin bool, now int64) RelayRuleView
 		}
 	}
 	relayVerifyView(s, &out, rule, admin)
-	relayChangeView(s, &out, rule, admin, now)
+	relayChangeView(s, &out, rule, admin, now, idx)
 	return out
 }
 
@@ -623,6 +627,7 @@ func relaySanitizedRule(rule UserRule) UserRule {
 	rule.Segments = sanitizeRelaySegments(rule.Segments)
 	if rule.Migration != nil {
 		migration := *rule.Migration
+		migration.WidenedACLs = nil
 		migration.PendingSegments = sanitizeRelaySegments(migration.PendingSegments)
 		migration.SealedConfig = ""
 		holds := make([]ACLHold, len(migration.ACLHolds))
@@ -1046,6 +1051,11 @@ func (a *App) relaySaveAgent(w http.ResponseWriter, r *http.Request) {
 			if err := relayConfirmImpact(impact, body.ConfirmImpact, body.PreviewFingerprint); err != nil {
 				return err
 			}
+			if old.Enabled != in.Enabled {
+				if err := commerceAuditNote(s, admin.ID, "relay_agent.enabled", in.ID, strconv.FormatBool(in.Enabled)); err != nil {
+					return err
+				}
+			}
 			if !reflect.DeepEqual(relayNodeAddresses(old), relayNodeAddresses(in)) {
 				return commerceAudit(s, admin.ID, "relay_agent.addresses", in.ID)
 			}
@@ -1231,6 +1241,7 @@ func (a *App) relaySaveRoute(w http.ResponseWriter, r *http.Request) {
 				changed bool
 				action  string
 			}{
+				{old.Enabled != route.Enabled, "relay_route.enabled"},
 				{old.AllowAnyFrontSource != route.AllowAnyFrontSource, "relay_route.front_sources"},
 				{old.AllowAnyHopSource != route.AllowAnyHopSource, "relay_route.hop_sources"},
 				{routeLevel(old.Level) != routeLevel(route.Level), "relay_route.level"},
@@ -1238,7 +1249,7 @@ func (a *App) relaySaveRoute(w http.ResponseWriter, r *http.Request) {
 				{old.TrafficMode != route.TrafficMode || old.TrafficMultiplierPermille != route.TrafficMultiplierPermille, "relay_route.billing"},
 				{impact.BillingRuleCount > 0, "relay_route.billing_existing"},
 				{old.EntryAddress != route.EntryAddress || !slices.Equal(old.EntryAddresses, route.EntryAddresses) || old.EntryAuto != route.EntryAuto, "relay_route.entry_addresses"},
-				{!reflect.DeepEqual(relayTopologyComparable(old), relayTopologyComparable(route)), "relay_route.topology"},
+				{impact.MigratingRuleCount > 0 || impact.InPlaceRuleCount > 0 || !reflect.DeepEqual(relayTopologyComparable(old), relayTopologyComparable(route)), "relay_route.topology"},
 			}
 			for _, audit := range audits {
 				if audit.changed {
@@ -1486,9 +1497,11 @@ func (a *App) relayUserRules(w http.ResponseWriter, r *http.Request) {
 			userTrafficUsed = s.Users[u.ID].TrafficUsed
 			userTrafficTotal = s.Users[u.ID].TrafficTotal
 		}
-		for _, rule := range ListDocs[UserRule](s, "user_rules") {
+		idx := newRelayRuleIndex(s)
+		now := time.Now().UnixMilli()
+		for _, rule := range idx.rules {
 			if rule.UserID == u.ID || admin {
-				view := relayRuleView(s, rule, admin, time.Now().UnixMilli())
+				view := relayRuleViewWithIndex(s, rule, admin, now, idx)
 				if admin {
 					q := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("q")))
 					if q != "" {

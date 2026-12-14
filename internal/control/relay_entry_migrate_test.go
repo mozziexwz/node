@@ -214,7 +214,17 @@ func TestRelayCrossRouteMigrationGraceAndSkips(t *testing.T) {
 	if got := h.rule(t, key); got.State == "revoking" {
 		t.Fatal("the old rule stopped before its grace ended")
 	}
-	if err := h.app.Store.Update(func(s *State) error { return relayCleanup(s, now+3*3600*1000) }); err != nil {
+	if err := h.app.Store.Update(func(s *State) error {
+		deadline := now + 3*3600*1000
+		for _, a := range h.agents[2:] {
+			agent, _ := LoadDoc[RelayAgent](s, "relay_agents", a.ID)
+			agent.LastSeen = deadline
+			if err := SaveDoc(s, "relay_agents", a.ID, agent); err != nil {
+				return err
+			}
+		}
+		return relayCleanup(s, deadline)
+	}); err != nil {
 		t.Fatal(err)
 	}
 	if got := h.rule(t, key); got.State != "revoking" {

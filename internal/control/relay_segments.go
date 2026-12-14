@@ -60,21 +60,30 @@ type RetiringSegment struct {
 	ForceRevoke   bool                  `json:"forceRevoke,omitempty"`
 }
 
+// ACLRestore records an outright widening without a post-cutover hold.
+type ACLRestore struct {
+	Target          SegmentRef `json:"target"`
+	OriginalSources []string   `json:"originalSources"`
+}
+
 // RuleMigration is a topology change in progress. PendingSegments holds only
 // new segments: kept segments stay in rule.Segments with their command and
 // ACK history, and are changed in place when traffic moves.
 type RuleMigration struct {
-	ID                string         `json:"id"`
-	TargetRouteVer    int64          `json:"targetRouteVer"`
-	Mode              string         `json:"mode"`
-	Stage             string         `json:"stage"`
-	StartedAt         int64          `json:"startedAt"`
-	DeadlineAt        int64          `json:"deadlineAt"`
-	Stalled           bool           `json:"stalled,omitempty"`
-	PendingSegments   []RelaySegment `json:"pendingSegments,omitempty"`
-	TargetOrder       []SegmentRef   `json:"targetOrder,omitempty"`
-	ACLHolds          []ACLHold      `json:"aclHolds,omitempty"`
-	ExitProbeVerified bool           `json:"exitProbeVerified,omitempty"`
+	ID                 string         `json:"id"`
+	TargetRouteVer     int64          `json:"targetRouteVer"`
+	Mode               string         `json:"mode"`
+	Stage              string         `json:"stage"`
+	StartedAt          int64          `json:"startedAt"`
+	DeadlineAt         int64          `json:"deadlineAt"`
+	Stalled            bool           `json:"stalled,omitempty"`
+	PendingSegments    []RelaySegment `json:"pendingSegments,omitempty"`
+	TargetOrder        []SegmentRef   `json:"targetOrder,omitempty"`
+	ACLRestoreRecorded bool           `json:"aclRestoreRecorded,omitempty"`
+	WidenedACLs        []ACLRestore   `json:"widenedAcls,omitempty"`
+	PolicyPaused       bool           `json:"policyPaused,omitempty"`
+	ACLHolds           []ACLHold      `json:"aclHolds,omitempty"`
+	ExitProbeVerified  bool           `json:"exitProbeVerified,omitempty"`
 	// GraceHours keeps a replaced entry serving after the cutover, so
 	// configurations already downloaded keep working for that long.
 	GraceHours int `json:"graceHours,omitempty"`

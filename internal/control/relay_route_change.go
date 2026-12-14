@@ -71,20 +71,35 @@ func (impact *relayImpact) warn(message string) {
 // relayFingerprint binds a preview to what it was computed from: the
 // subject's version, every rule it covers with its state and version, and
 // every node involved with its addresses, accounting state and catalogue use.
-func relayFingerprint(s *State, subject string, version int64, rules []UserRule, agentIDs []string) string {
+func relayFingerprint(s *State, subject string, version int64, rules []UserRule, agentIDs []string, now int64, plan any) string {
 	type ruleKey struct {
-		ID, State string
-		Version   int64
+		ID, State, Recovery, MigrationID, Stage, Mode, Batch, FrontOp string
+		Version                                                       int64
+		HasFront, Entitled                                            bool
+		Live                                                          []SegmentRef
+		Level                                                         int
 	}
 	type nodeKey struct {
-		ID        string
-		Addresses []string
-		Degraded  bool
-		Used      int
+		ID                        string
+		Addresses                 []string
+		Degraded, Enabled, Online bool
+		PortRanges                []PortRange
+		Used                      int
 	}
 	keys := make([]ruleKey, 0, len(rules))
 	for _, rule := range rules {
-		keys = append(keys, ruleKey{rule.ID, rule.State, rule.Version})
+		key := ruleKey{ID: rule.ID, State: rule.State, Version: rule.Version, Recovery: rule.ReconcileState, Batch: rule.CrossMigrationID, HasFront: rule.HasFront}
+		if user := s.Users[rule.UserID]; user != nil {
+			key.Level, key.Entitled = user.Level, relayEntitled(user, now)
+		}
+		if m := rule.Migration; m != nil {
+			key.MigrationID, key.Stage, key.Mode = m.ID, m.Stage, m.Mode
+		}
+		if op := rule.FrontOp; op != nil {
+			key.FrontOp = op.ID
+		}
+		relayRuleEachLiveSegment(&rule, 0, func(seg *RelaySegment) { key.Live = append(key.Live, relaySegmentRefOf(rule, *seg)) })
+		keys = append(keys, key)
 	}
 	sort.Slice(keys, func(i, j int) bool { return keys[i].ID < keys[j].ID })
 	ids := slices.Clone(agentIDs)
@@ -93,14 +108,15 @@ func relayFingerprint(s *State, subject string, version int64, rules []UserRule,
 	nodes := make([]nodeKey, 0, len(ids))
 	for _, id := range ids {
 		agent, _ := LoadDoc[RelayAgent](s, "relay_agents", id)
-		nodes = append(nodes, nodeKey{id, relayNodeAddresses(agent), agent.AccountingDegraded, relayAgentCatalogUsage(s, id)})
+		nodes = append(nodes, nodeKey{ID: id, Addresses: relayNodeAddresses(agent), Degraded: agent.AccountingDegraded, Enabled: agent.Enabled, Online: agent.LastSeen > now-relayLeaseMS, PortRanges: agent.PortRanges, Used: relayAgentCatalogUsage(s, id)})
 	}
 	return recoveryDigest(struct {
 		Subject string
 		Version int64
 		Rules   []ruleKey
 		Nodes   []nodeKey
-	}{subject, version, keys, nodes})
+		Plan    any
+	}{subject, version, keys, nodes, plan})
 }
 
 // relayTopologyComparable keeps the route fields that shape a rule's
@@ -278,7 +294,7 @@ func relayRecordChange(s *State, impact *relayImpact, change relayRuleChange, no
 		impact.raise("redownload")
 	}
 	if change.EntryReplaced {
-		impact.warn("入口节点或入口身份更换：无前置的用户需重新下载一次配置，旧入口在过渡期内继续服务；带前置的用户需在会员页「更新自备前置机」")
+		impact.warn("入口节点或入口身份更换：无前置的用户需重新下载一次配置，旧入口在过渡期内继续服务（强制绑定前置机时，旧直连入口保持停用）；带前置的用户需在会员页「更新自备前置机」")
 	}
 }
 
@@ -294,7 +310,15 @@ func (a *App) relayApplyRouteEdit(s *State, old Route, route Route, opts relayRo
 			rules = append(rules, rule)
 		}
 	}
-	impact.PreviewFingerprint = relayFingerprint(s, "route:"+route.ID, old.Version, rules, agentIDs)
+	// Hash the normalized edit, not clock readings or display-only fields.
+	plannedRoute := route
+	plannedRoute.Online, plannedRoute.Availability, plannedRoute.LegacyEntryBillingRuleCount = false, "", 0
+	plan := struct {
+		Route                     Route
+		Billing, Cancel, Parallel bool
+		Grace                     int
+	}{plannedRoute, opts.ApplyBillingToExisting, opts.CancelPendingMigration, opts.ParallelProtocol, opts.GraceHours}
+	impact.PreviewFingerprint = relayFingerprint(s, "route:"+route.ID, old.Version, rules, agentIDs, opts.Now, plan)
 	usedBefore := map[string]int{}
 	for _, id := range agentIDs {
 		usedBefore[id] = relayAgentCatalogUsage(s, id)
@@ -305,6 +329,7 @@ func (a *App) relayApplyRouteEdit(s *State, old Route, route Route, opts relayRo
 	billing := old.TrafficMode != route.TrafficMode || old.TrafficMultiplierPermille != route.TrafficMultiplierPermille
 	tightenLevel := routeLevel(route.Level) > routeLevel(old.Level)
 	requireFront := route.RequireFront && !old.RequireFront
+	disableRoute := old.Enabled && !route.Enabled
 	planned := map[string]int{}
 	commands := map[string]int{}
 	var migrated []string
@@ -314,7 +339,7 @@ func (a *App) relayApplyRouteEdit(s *State, old Route, route Route, opts relayRo
 		}
 		if rule.State != "revoking" {
 			u := s.Users[rule.UserID]
-			if tightenLevel && userCanUseRoute(u, old) && !userCanUseRoute(u, route) || requireFront && !rule.HasFront && rule.State != "awaiting_front" {
+			if relayCanPause(rule) && (disableRoute || tightenLevel && userCanUseRoute(u, old) && !userCanUseRoute(u, route) || requireFront && !rule.HasFront && rule.State != "awaiting_front") {
 				impact.PausedByPolicyCount++
 			}
 			if billing && opts.ApplyBillingToExisting {
@@ -340,8 +365,20 @@ func (a *App) relayApplyRouteEdit(s *State, old Route, route Route, opts relayRo
 				impact.BillingRuleCount++
 				impact.raise("metadata")
 			}
-			if topology {
+			// A pending entry replacement must be replanned against the
+			// new front requirement, even if the layout did not change again.
+			m := rule.Migration
+			pending := m != nil && m.Stage != "tightening_acl"
+			blockedFront := pending && route.RequireFront && !rule.HasFront && (requireFront || opts.CancelPendingMigration)
+			if blockedFront && !opts.CancelPendingMigration {
+				return impact, errors.New("关联规则尚未切流，开启前置要求会阻塞切换。请等待完成，或勾选「取消未切流的切换」后按新入口重新规划：" + relayRuleAssociation(s, rule))
+			}
+			retry := route.Enabled && old.AdmissionsClosed == route.AdmissionsClosed && relayRuleTopologyDiverged(rule, route)
+			if topology || blockedFront || retry {
 				if m := rule.Migration; m != nil && opts.CancelPendingMigration && m.Stage != "tightening_acl" {
+					if !m.ACLRestoreRecorded {
+						impact.warn("旧版切换缺少完整的原始白名单记录，请核对来源设置")
+					}
 					relayAbandonMigration(&rule, opts.Now, "superseded", true)
 				}
 				change, err := a.relayPlanRuleChange(s, rule, route, relayPlanOptions{GraceHours: opts.GraceHours, ParallelProtocol: opts.ParallelProtocol, OldRoute: &old, Now: opts.Now})
@@ -376,6 +413,9 @@ func (a *App) relayApplyRouteEdit(s *State, old Route, route Route, opts relayRo
 	}
 	if impact.PausedByPolicyCount > 0 {
 		impact.raise("pause")
+		if disableRoute {
+			impact.warn("关闭隧道将暂停现有中转，重新启用后符合条件的规则会自动恢复")
+		}
 		if requireFront {
 			impact.warn("开启「要求自备前置机」后，没有前置机的规则会被暂停；用户可在会员页「绑定自备前置机」恢复，或删除后重建")
 		}
@@ -523,9 +563,16 @@ func (a *App) relayPreviewRoute(w http.ResponseWriter, r *http.Request) {
 	WriteJSON(w, 200, impact)
 }
 
+func relayCanPause(r UserRule) bool {
+	return r.State == "active" || r.State == "pending" || r.State == "awaiting_front"
+}
+
 // relayConfirmImpact refuses a save that disturbs rules without a matching,
 // confirmed preview.
 func relayConfirmImpact(impact relayImpact, confirm bool, fingerprint string) error {
+	if fingerprint != "" && fingerprint != impact.PreviewFingerprint {
+		return errors.New("预览后配置、选项或关联状态已变化，请重新预览并确认")
+	}
 	if !impact.RequiresConfirm {
 		return nil
 	}
@@ -534,9 +581,6 @@ func relayConfirmImpact(impact relayImpact, confirm bool, fingerprint string) er
 			return fmt.Errorf("此变更影响 %d 条用户中转，请先预览影响并确认后再保存", n)
 		}
 		return errors.New("此变更存在中断风险，请先预览影响并确认后再保存")
-	}
-	if fingerprint != impact.PreviewFingerprint {
-		return errors.New("预览后线路、关联规则或节点已发生变化，请重新预览并确认")
 	}
 	return nil
 }

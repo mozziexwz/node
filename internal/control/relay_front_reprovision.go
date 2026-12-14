@@ -57,7 +57,7 @@ func relayFrontOpAllowed(s *State, rule UserRule, route Route, kind string, now 
 		return errors.New("此线路已暂停，请先恢复后再部署前置机")
 	case rule.FrontOp != nil:
 		return errors.New("前置机正在部署，请等待其完成或失败")
-	case rule.Migration != nil:
+	case relayMigrationBlocksFront(rule):
 		return errors.New("此线路正在切换节点，请稍后再部署前置机")
 	case relayRecoveryRequired(s, rule):
 		return errors.New("此线路正在恢复核对，请稍后再试")
@@ -125,6 +125,12 @@ func (a *App) relayStartFrontOp(w http.ResponseWriter, r *http.Request, kind str
 		if err := normalizeRelayRoute(s, &route); err != nil {
 			return err
 		}
+		if m := rule.Migration; m != nil && m.Mode == "immediate" && m.Stage == "preparing_downstream" && !relayRecoveryRequired(s, rule) {
+			// Keep this cutover and the front operation in the same transaction.
+			if err := relayAdvanceMigration(s, &rule, now); err != nil {
+				return err
+			}
+		}
 		if err := relayFrontOpAllowed(s, rule, route, kind, now); err != nil {
 			return err
 		}
@@ -137,6 +143,15 @@ func (a *App) relayStartFrontOp(w http.ResponseWriter, r *http.Request, kind str
 		forward, err := relayFrontForward(s, route, route.EntryAddress, in.Front.Host)
 		if err != nil {
 			return err
+		}
+		// Attaching lifts the policy pause so the new front can connect.
+		// A retiring direct entry has no front ACL and must not reopen with it.
+		if kind == "attach" && route.RequireFront {
+			for i := range rule.RetiringSegments {
+				if rule.RetiringSegments[i].GraceUntil > now {
+					rule.RetiringSegments[i].GraceUntil = now
+				}
+			}
 		}
 		entry := &rule.Segments[0]
 		op := RuleFrontOp{ID: commerceID(), Kind: kind, FrontHost: in.Front.Host, TargetHost: forward, TargetPort: entry.Runtime.ListenPort, StartedAt: now, PrevState: rule.State, PrevAllowedSources: slices.Clone(entry.Runtime.AllowedSources)}

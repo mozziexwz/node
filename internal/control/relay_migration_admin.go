@@ -52,7 +52,10 @@ func (a *App) relayMigrationAction(action string) http.HandlerFunc {
 					return errors.New("已完成切流，不能取消；保留节点的来源白名单将在上游确认后自动收紧，或使用「强制完成退场」")
 				}
 				relayAbandonMigration(&rule, now, "cancelled", true)
-				message = "已取消切换：新准备的节点段将撤销，已放宽的白名单恢复原状。此规则保持原节点；线路仍为新拓扑，之后再次保存该线路会重新发起切换"
+				message = "已取消切换，新准备的节点段将撤销，已放宽的白名单恢复原状。此规则保持原节点，再次保存该线路会重新发起切换"
+				if !m.ACLRestoreRecorded {
+					message = "已取消旧版切换。缺少完整的原始白名单记录，请管理员核对来源设置。再次保存线路可重新发起切换"
+				}
 			case "force-cutover":
 				if m == nil || m.Stage != "preparing_downstream" && m.Stage != "verifying_new_exit" {
 					return errors.New("此规则没有等待切流的节点切换")

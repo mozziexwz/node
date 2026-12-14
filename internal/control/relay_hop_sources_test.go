@@ -22,7 +22,7 @@ type hopFixture struct {
 
 // newHopFixture grows the v2 fixture to n Agents able to take new rules and
 // drops the fixture's own route and rule (one billed at its entry).
-func newHopFixture(t *testing.T, n int) *hopFixture {
+func newHopFixture(t testing.TB, n int) *hopFixture {
 	t.Helper()
 	f := newRelayV2Fixture(t)
 	addresses := []string{"8.8.8.8", "8.8.4.4", "208.67.222.222", "208.67.220.220", "4.2.2.1", "4.2.2.2"}
@@ -53,7 +53,7 @@ func newHopFixture(t *testing.T, n int) *hopFixture {
 }
 
 // tunnel saves a route entry → hops → exit candidates, by Agent index.
-func (h *hopFixture) tunnel(t *testing.T, id string, entry int, hops [][]int, exits []int) {
+func (h *hopFixture) tunnel(t testing.TB, id string, entry int, hops [][]int, exits []int) {
 	t.Helper()
 	stage := func(indexes []int) RouteStage {
 		out := RouteStage{Protocol: "tcp", Strategy: "round"}

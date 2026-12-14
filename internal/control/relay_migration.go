@@ -233,6 +233,43 @@ type relayRuleChange struct {
 	Mode           string
 }
 
+func relayMigrationBlocksFront(rule UserRule) bool {
+	m := rule.Migration
+	if m == nil {
+		return false
+	}
+	if m.Stage != "tightening_acl" || len(rule.Segments) == 0 {
+		return true
+	}
+	entry := relaySegmentRefOf(rule, rule.Segments[0])
+	for _, hold := range m.ACLHolds {
+		if hold.Target == entry {
+			return true
+		}
+	}
+	return false
+}
+
+// A cancelled cutover leaves the route ahead of its individual rule.
+func relayRuleTopologyDiverged(rule UserRule, route Route) bool {
+	if rule.State == "revoking" || len(rule.Segments) == 0 || rule.Migration != nil || rule.FrontOp != nil || rule.State == "awaiting_front" {
+		return false
+	}
+	stages := relayRouteStages(route)
+	layers, ok := relayRuleStages(rule, stages)
+	if !ok {
+		return true
+	}
+	// segments: active-only (compare the currently serving layout with the stored route)
+	for i, seg := range rule.Segments {
+		layer := layers[i]
+		if seg.Runtime.Protocol != stages[layer].Protocol || layer+1 < len(stages) && (seg.Runtime.Strategy != stages[layer+1].Strategy || len(seg.Runtime.Targets) != len(stages[layer+1].AgentIDs)) {
+			return true
+		}
+	}
+	return false
+}
+
 // relayPlanRuleChange plans moving one rule onto the route's layout and
 // applies what can be applied at once: in place, or by starting a
 // migration. The returned rule is to be saved by the caller.
@@ -461,7 +498,7 @@ func (a *App) relayPlanRuleChange(s *State, rule UserRule, route Route, opts rel
 	// A migration: prepare new segments, widen kept ones that must admit a
 	// new upstream, and leave the rest for the cutover.
 	change.Kind = "migration"
-	m := &RuleMigration{ID: commerceID(), TargetRouteVer: route.Version, Stage: "preparing_downstream", StartedAt: opts.Now, DeadlineAt: opts.Now + relayMigrationDeadlineMS, ExitCount: len(layout[len(layout)-1])}
+	m := &RuleMigration{ACLRestoreRecorded: true, ID: commerceID(), TargetRouteVer: route.Version, Stage: "preparing_downstream", StartedAt: opts.Now, DeadlineAt: opts.Now + relayMigrationDeadlineMS, ExitCount: len(layout[len(layout)-1])}
 	for _, layer := range layout {
 		for _, seg := range layer {
 			if isNew[seg] {
@@ -484,7 +521,8 @@ func (a *App) relayPlanRuleChange(s *State, rule UserRule, route Route, opts rel
 				continue
 			}
 			if relaySourcesCover(final, cur) {
-				// Widening is safe at any time.
+				// No hold is needed, but cancellation must restore this ACL too.
+				m.WidenedACLs = append(m.WidenedACLs, ACLRestore{Target: ref, OriginalSources: slices.Clone(cur)})
 				current.Runtime.AllowedSources = slices.Clone(final)
 				current.FrontSourcesPending = true
 				change.ACLWidened++
@@ -504,7 +542,8 @@ func (a *App) relayPlanRuleChange(s *State, rule UserRule, route Route, opts rel
 	}
 	m.PendingSegments = pending
 	m.Mode = "make_before_break"
-	if out.State != "active" && out.State != "pending" {
+	if !relayMigrationUpsertAllowedForRoute(s, route, out, opts.Now) {
+		m.PolicyPaused = true
 		m.Mode = "immediate"
 	}
 	// segments: active-only (the leaving segments are the running ones not kept)
@@ -699,6 +738,10 @@ func relayMigrationNeedsProbe(s *State, rule UserRule, now int64) (RelaySegment,
 // run. A paused or blocked rule holds its migration until it may run again,
 // unless the migration was planned for a stopped rule (Mode immediate).
 func relayMigrationUpsertAllowed(s *State, rule UserRule, now int64) bool {
+	route, ok := LoadDoc[Route](s, "routes", rule.RouteID)
+	return ok && relayMigrationUpsertAllowedForRoute(s, route, rule, now)
+}
+func relayMigrationUpsertAllowedForRoute(s *State, route Route, rule UserRule, now int64) bool {
 	if rule.State != "active" && rule.State != "pending" {
 		return false
 	}
@@ -707,7 +750,7 @@ func relayMigrationUpsertAllowed(s *State, rule UserRule, now int64) bool {
 		return false
 	}
 	agent.Enabled = true
-	action, _ := relayV2Desired(s, agent, rule, now)
+	action, _ := relayV2DesiredForRoute(s, agent, route, true, rule, now)
 	return action == "upsert"
 }
 
@@ -741,6 +784,10 @@ func relayAdvanceMigration(s *State, rule *UserRule, now int64) error {
 	}
 	switch m.Stage {
 	case "preparing_downstream":
+		// Policy may have been relaxed between planning and the first sync.
+		if m.PolicyPaused && relayMigrationUpsertAllowed(s, *rule, now) {
+			m.Mode, m.PolicyPaused = "make_before_break", false
+		}
 		if m.Mode != "immediate" {
 			if !relayMigrationReady(s, *rule, now) || !relayMigrationUpsertAllowed(s, *rule, now) {
 				m.Stalled = m.Stalled || now > m.DeadlineAt
@@ -799,14 +846,20 @@ func relayAbandonMigration(rule *UserRule, now int64, reason string, restore boo
 		rule.RetiringSegments = append(rule.RetiringSegments, RetiringSegment{RelaySegment: seg, RetiredAt: now, Reason: reason, ForceRevoke: true})
 	}
 	if restore {
-		for _, hold := range m.ACLHolds {
-			if seg := relayRuleFindSegment(rule, hold.Target); seg != nil && !relaySameSources(seg.Runtime.AllowedSources, hold.OriginalSources) {
-				seg.Runtime.AllowedSources = slices.Clone(hold.OriginalSources)
+		restoreACL := func(ref SegmentRef, original []string) {
+			if seg := relayRuleFindSegment(rule, ref); seg != nil && !relaySameSources(seg.Runtime.AllowedSources, original) {
+				seg.Runtime.AllowedSources = append([]string{}, original...)
 				seg.FrontSourcesPending = true
 				if rule.State == "active" {
 					rule.State = "pending"
 				}
 			}
+		}
+		for _, hold := range m.ACLHolds {
+			restoreACL(hold.Target, hold.OriginalSources)
+		}
+		for _, acl := range m.WidenedACLs {
+			restoreACL(acl.Target, acl.OriginalSources)
 		}
 	}
 	rule.Migration = nil
@@ -1110,6 +1163,7 @@ func relayMigrationCutover(s *State, rule *UserRule, now int64) error {
 	if rule.State == "active" {
 		rule.State = "pending"
 	}
+	m.WidenedACLs = nil
 	m.PendingSegments, m.SealedConfig, m.Stalled, m.ProbeMessage = nil, "", false, ""
 	if len(m.ACLHolds) == 0 {
 		rule.Migration = nil
