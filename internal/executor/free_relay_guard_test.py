@@ -3,11 +3,36 @@
 import socket
 import threading
 import unittest
+from unittest import mock
 
 import free_relay_guard
 
 
 class FreeRelayGuardTest(unittest.TestCase):
+    def test_thread_start_failure_keeps_other_connections_and_releases_slot(self):
+        existing = object()
+        active, lock = {existing}, threading.Lock()
+        permits = threading.BoundedSemaphore(1)
+        for fail_in_constructor in (True, False):
+            client = mock.Mock()
+            with mock.patch.object(threading, "Thread") as worker:
+                if fail_in_constructor:
+                    worker.side_effect = MemoryError()
+                else:
+                    worker.return_value.start.side_effect = RuntimeError()
+                free_relay_guard._start_worker(client, 123, active, lock, permits)
+            client.close.assert_called_once()
+            self.assertEqual(active, {existing})
+            self.assertTrue(permits.acquire(False))
+            self.assertFalse(permits.acquire(False))
+            permits.release()
+        with mock.patch.object(threading, "Thread") as worker:
+            next_client = mock.Mock()
+            free_relay_guard._start_worker(next_client, 123, active, lock, permits)
+            worker.return_value.start.assert_called_once()
+            self.assertIn(next_client, active)
+            self.assertFalse(permits.acquire(False))
+
     def check(self, parts, expected_blocked):
         writer, reader = socket.socketpair()
         sent = b"".join(parts)

@@ -125,6 +125,37 @@ def _public_listener(port):
     raise OSError("public relay port is unavailable")
 
 
+_next_worker_warning = 0.0
+
+
+def _start_worker(client, backend_port, active, active_lock, permits):
+    global _next_worker_warning
+    if not permits.acquire(blocking=False):
+        client.close()
+        return
+    try:
+        with active_lock:
+            active.add(client)
+        threading.Thread(target=_serve_connection,
+                         args=(client, backend_port, active, active_lock,
+                               permits), daemon=True).start()
+    except (RuntimeError, OSError, MemoryError):
+        with active_lock:
+            active.discard(client)
+        permits.release()
+        try:
+            client.close()
+        except OSError:
+            pass
+        now = time.monotonic()
+        if now >= _next_worker_warning:
+            _next_worker_warning = now + 60
+            try:
+                print("relay worker unavailable; connection closed", file=sys.stderr)
+            except OSError:
+                pass
+
+
 def main():
     if len(sys.argv) != 4:
         return 2
@@ -182,14 +213,7 @@ def main():
                 client, _ = listener.accept()
             except socket.timeout:
                 continue
-            if not permits.acquire(blocking=False):
-                client.close()
-                continue
-            with active_lock:
-                active.add(client)
-            threading.Thread(target=_serve_connection,
-                             args=(client, backend_port, active, active_lock,
-                                   permits), daemon=True).start()
+            _start_worker(client, backend_port, active, active_lock, permits)
         return 1
     finally:
         listener.close()
