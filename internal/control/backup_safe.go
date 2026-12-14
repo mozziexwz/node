@@ -124,6 +124,9 @@ func restoreScopeFingerprint(s *State) (string, error) {
 }
 
 func validateRestoreIdle(s *State) error {
+	if err := checkRestoreUpgrades(s, time.Now().UnixMilli()); err != nil {
+		return err
+	}
 	if backupPauseGatePresent(s) {
 		return ErrBackupPauseActive
 	}
@@ -386,6 +389,11 @@ func validateRestoreReferences(s *State) error {
 }
 
 func isolateRestoredState(s *State, disaster bool) error {
+	if disaster {
+		if err := quarantineRestoredUpgrades(s, time.Now().UnixMilli()); err != nil {
+			return err
+		}
+	}
 	// A snapshot's local orchestration gate is not ownership of the new site.
 	// Relay recovery isolation below is separate and must remain in force.
 	delete(s.Docs, backupPauseCollection)

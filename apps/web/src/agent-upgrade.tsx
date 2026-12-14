@@ -352,7 +352,7 @@ export function AgentBatchBanner({
                 disabled={busy}
                 onClick={() => onResume(batch.id)}
               >
-                继续剩余
+                {batch.failedAgentId ? "重试失败节点并继续" : "继续剩余"}
               </Button>
             )}
             <Button

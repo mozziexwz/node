@@ -1973,6 +1973,9 @@ func (t *TaskService) deleteExecutor(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	err := t.app.Store.Update(func(s *State) error {
+		if upgradePreventsRemoval(s, "executor", r.PathValue("id"), time.Now().UnixMilli()) {
+			return errors.New("执行机正在升级或属于未结束的批次，请先核实升级状态")
+		}
 		if pending := executorPending(s, r.PathValue("id")); len(pending) > 0 {
 			return errors.New("执行机有未结束或待核对任务，不能删除；请先查看任务记录，或停用以等待现有任务完成")
 		}

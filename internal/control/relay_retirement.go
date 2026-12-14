@@ -205,6 +205,9 @@ func validateRelayRetirements(s *State, now int64) (map[string]relayAgentRetirem
 // identities retain their established deletion behaviour; v2 traces require a
 // complete irreversible-stop proof and a non-registerable retirement record.
 func retireRelayAgent(s *State, id string, now int64) error {
+	if upgradePreventsRemoval(s, "relay", id, now) {
+		return errors.New("节点正在升级或属于未结束的批次，请先核实升级状态")
+	}
 	if _, err := validateRelayRetirements(s, now); err != nil {
 		return err
 	}

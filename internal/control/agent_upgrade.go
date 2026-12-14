@@ -327,6 +327,11 @@ func (a *App) startSingleUpgradeLocked(s *State, role, agentID, targetVersion, a
 	if !settings.Enabled {
 		return AgentUpgradeRecord{}, 403, errors.New("面板一键升级 Agent 功能当前未开启，请先在系统设置中开启")
 	}
+	if batchID != "" {
+		if err := a.checkBatchAdvance(s, role, batchID, targetVersion); err != nil {
+			return AgentUpgradeRecord{}, 409, err
+		}
+	}
 	if role != "executor" && role != "relay" {
 		return AgentUpgradeRecord{}, 400, errors.New("无效的 Agent 角色")
 	}
@@ -731,6 +736,13 @@ func (a *App) adminResumeBatchUpgrade(w http.ResponseWriter, r *http.Request) {
 			status = 409
 			return errors.New("仅已暂停的批量升级可以继续")
 		}
+		if e := a.checkBatchAdvance(s, b.Role, b.ID, b.TargetVersion); e != nil {
+			status = 409
+			return e
+		}
+		if b.FailedAgentID != "" && !slices.Contains(b.Queue, b.FailedAgentID) {
+			b.Queue = append([]string{b.FailedAgentID}, b.Queue...)
+		}
 		if len(b.Queue) == 0 {
 			b.Status = "completed"
 			b.CurrentAgentID = ""
@@ -851,6 +863,9 @@ func (a *App) processAgentUpgradeSyncLocked(s *State, role, agentID string, in A
 	rec, ok := LoadDoc[AgentUpgradeRecord](s, agentUpgradeCollection, key)
 	if !ok {
 		return AgentUpgradeSyncResponse{}, nil
+	}
+	if rec.Phase == "restore_isolated" {
+		return AgentUpgradeSyncResponse{State: rec.State}, nil
 	}
 	rec = evaluateUpgradeTimeoutCopy(rec, now)
 
@@ -982,7 +997,9 @@ func (a *App) processAgentUpgradeSyncLocked(s *State, role, agentID string, in A
 	// Advance batch on terminal state OR immediately pause batch if sync
 	// transitioned the current agent into timeout_unknown.
 	if (!agentUpgradeBlockingState(rec.State) || rec.State == "timeout_unknown") && rec.BatchID != "" {
-		_ = a.advanceAgentUpgradeBatchForAppLocked(s, rec, now)
+		if err := a.advanceAgentUpgradeBatchForAppLocked(s, rec, now); err != nil {
+			return AgentUpgradeSyncResponse{}, err
+		}
 	}
 
 	if rec.State == "queued" || rec.State == "draining" {

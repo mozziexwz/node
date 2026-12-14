@@ -113,6 +113,16 @@ func backupPausePreflight(s *State, now int64) BackupPauseReport {
 	if len(s.Docs["backup_operations"]) > 0 {
 		block("", "", "operation_in_progress", "存在进行中或崩溃后未核实的外部备份操作，需先核对")
 	}
+	for _, raw := range s.Docs[agentUpgradeBatchCollection] {
+		var batch AgentUpgradeBatch
+		if !backupPauseDecode(raw, &batch) {
+			malformed(agentUpgradeBatchCollection)
+			continue
+		}
+		if liveUpgradeBatch(batch) {
+			block("", batch.CurrentAgentID, "agent_upgrade_in_progress", "请先完成或取消尚未结束的升级批次")
+		}
+	}
 	for _, raw := range s.Docs[agentUpgradeCollection] {
 		var upgrade AgentUpgradeRecord
 		if !backupPauseDecode(raw, &upgrade) {
