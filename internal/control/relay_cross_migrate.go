@@ -47,47 +47,68 @@ func newRelayCrossMigrationReport(id string) relayCrossMigrationReport {
 	return relayCrossMigrationReport{MigrationID: id, Accepted: empty, Ready: slices.Clone(empty), Completed: slices.Clone(empty), Skipped: slices.Clone(empty), Failed: slices.Clone(empty)}
 }
 
-// relayRuleByID finds a live rule by its ID.
-func relayRuleByID(s *State, id string) (string, UserRule, bool) {
-	if id == "" {
-		return "", UserRule{}, false
-	}
-	for _, rule := range ListDocs[UserRule](s, "user_rules") {
-		if rule.ID == id {
-			return rule.UserID + ":" + rule.RouteID, rule, true
-		}
-	}
-	return "", UserRule{}, false
+// Transaction-local pointers keep later lookups current after a state change.
+type relayRuleIndex struct {
+	rules []UserRule
+	byID  map[string]*UserRule
 }
 
-// relayCrossMigrationStatus places a source rule already in batch id.
-func relayCrossMigrationStatus(s *State, report *relayCrossMigrationReport, source UserRule) {
+func newRelayRuleIndex(s *State) *relayRuleIndex {
+	rules := ListDocs[UserRule](s, "user_rules")
+	idx := &relayRuleIndex{rules: rules, byID: make(map[string]*UserRule, len(rules))}
+	for i := range rules {
+		idx.byID[rules[i].ID] = &rules[i]
+	}
+	return idx
+}
+
+func saveCrossRule(s *State, r *UserRule) error {
+	return SaveDoc(s, "user_rules", r.UserID+":"+r.RouteID, r)
+}
+
+func relayCrossPair(source, target *UserRule) bool {
+	return source != nil && target != nil && source.UserID == target.UserID && source.CrossMigrationID != "" && target.CrossMigrationID == source.CrossMigrationID && source.MigratedToRuleID == target.ID && target.MigratedFromRuleID == source.ID
+}
+
+// A historical success does not establish that a member can switch now.
+func relayCrossMigrationTargetUsable(s *State, source, target *UserRule, now int64) bool {
+	if !relayCrossPair(source, target) || source.State == "revoking" || (target.State != "active" && target.State != "pending") || target.SealedConfig == "" || len(target.Segments) == 0 || relayRecoveryRequired(s, *source) || relayRecoveryRequired(s, *target) || target.ReconcileState == "config_error" || target.FrontReprovisionNeeded || target.FrontOp != nil {
+		return false
+	}
+	if check := target.Verify; relayVerifySettings(s).Donation == "enforce" && (check == nil || check.State != "exempt" && (check.State != "ok" || check.PassedAt == 0)) {
+		return false
+	}
+	route, ok := LoadDoc[Route](s, "routes", target.RouteID)
+	if !ok || target.EntitlementVersion != entitlementVersion(s, target.UserID) {
+		return false
+	}
+	rate := relayRate(s.Users[target.UserID], route)
+	// segments: active-only (only the current download path must be serving)
+	for _, seg := range target.Segments {
+		if seg.Runtime.Version != target.Version || seg.Runtime.RateMbps != rate || !relaySegmentReady(s, seg, now) || seg.FirewallStatus == "error" || seg.FirewallStatus == "pending" || seg.ConfigError {
+			return false
+		}
+		agent, _ := LoadDoc[RelayAgent](s, "relay_agents", seg.AgentID)
+		if action, _ := relayV2DesiredForRoute(s, agent, route, true, *target, now); action != "upsert" {
+			return false
+		}
+	}
+	return true
+}
+
+func relayCrossMigrationStatus(s *State, report *relayCrossMigrationReport, source, target *UserRule, now int64) {
 	item := relayCrossMigrationItem{RuleID: source.ID, TargetRuleID: source.MigratedToRuleID}
-	_, target, ok := relayRuleByID(s, source.MigratedToRuleID)
 	switch {
 	case source.State == "revoking":
 		report.Completed = append(report.Completed, item)
-	case ok && target.DownloadReadyAt > 0:
+	case !relayCrossPair(source, target) || target.State == "revoking":
+		item.Reason = "目标规则已撤销或迁移关系已解除"
+		report.Failed = append(report.Failed, item)
+	case target.DownloadReadyAt > 0 && relayCrossMigrationTargetUsable(s, source, target, now):
 		report.Ready = append(report.Ready, item)
 	default:
 		report.Accepted = append(report.Accepted, item)
 	}
-}
-
-// relayCrossMigrationDownloadable reports whether a rule's configuration may
-// be handed out: every segment runs and, under enforcement, its target passed.
-func relayCrossMigrationDownloadable(s *State, rule UserRule, now int64) bool {
-	if rule.SealedConfig == "" || len(rule.Segments) == 0 || rule.State == "revoking" {
-		return false
-	}
-	// segments: active-only (the member downloads for the running topology)
-	for _, seg := range rule.Segments {
-		if !relaySegmentReady(s, seg, now) {
-			return false
-		}
-	}
-	check := rule.Verify
-	return check == nil || check.PassedAt > 0 || check.State != "pending" && check.State != "failed" || relayVerifySettings(s).Donation != "enforce"
 }
 
 func (a *App) relayMigrateRules(w http.ResponseWriter, r *http.Request) {
@@ -117,7 +138,16 @@ func (a *App) relayMigrateRules(w http.ResponseWriter, r *http.Request) {
 	sourceID := r.PathValue("id")
 	report := newRelayCrossMigrationReport(in.MigrationID)
 	now := time.Now().UnixMilli()
+	slices.Sort(in.RuleIDs)
+	batch := RelayCrossMigrationBatch{ID: in.MigrationID, SourceRouteID: sourceID, TargetRouteID: in.TargetRouteID, GraceHours: grace, RuleIDs: slices.Compact(in.RuleIDs), CreatedAt: now}
 	err = a.Store.Update(func(s *State) error {
+		idx := newRelayRuleIndex(s)
+		if replay, err := batch.replay(s, idx); err != nil {
+			return err
+		} else if replay {
+			report = batch.report(s, idx, now)
+			return nil
+		}
 		if boolSetting(s, "maintenance") {
 			return errors.New("站点维护期间暂停迁移规则")
 		}
@@ -138,6 +168,8 @@ func (a *App) relayMigrateRules(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case !target.Enabled:
 			return errors.New("目标线路未启用")
+		case target.AdmissionsClosed:
+			return errors.New("目标线路已停止接纳新配置，请先开放接纳后再迁移")
 		case requireFront:
 			return errors.New("目标线路要求自备前置机，批量迁移暂不支持")
 		case !online:
@@ -152,8 +184,9 @@ func (a *App) relayMigrateRules(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		var sources []UserRule
-		for _, rule := range ListDocs[UserRule](s, "user_rules") {
-			if rule.RouteID == sourceID && (len(in.RuleIDs) == 0 || slices.Contains(in.RuleIDs, rule.ID)) {
+		for _, rule := range idx.rules {
+			_, selected := slices.BinarySearch(batch.RuleIDs, rule.ID)
+			if rule.RouteID == sourceID && (len(batch.RuleIDs) == 0 || selected) {
 				sources = append(sources, rule)
 			}
 		}
@@ -164,8 +197,8 @@ func (a *App) relayMigrateRules(w http.ResponseWriter, r *http.Request) {
 				report.Skipped = append(report.Skipped, relayCrossMigrationItem{RuleID: source.ID, Reason: reason})
 			}
 			switch {
-			case source.CrossMigrationID == in.MigrationID && source.MigratedToRuleID != "":
-				relayCrossMigrationStatus(s, &report, source)
+			case source.MigratedFromRuleID != "" && idx.byID[source.MigratedFromRuleID] != nil:
+				skip("upstream_migrating")
 				continue
 			case source.MigratedToRuleID != "":
 				skip("already_migrating")
@@ -202,6 +235,9 @@ func (a *App) relayMigrateRules(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			built.MigratedFromRuleID, built.CrossMigrationID, built.SourceGraceHours = source.ID, in.MigrationID, grace
+			// A former destination can become a source after the upstream
+			// is archived. Its previous readiness must not start the next grace.
+			source.MigratedFromRuleID, source.DownloadReadyAt, source.SourceGraceUntil = "", 0, 0
 			source.MigratedToRuleID, source.CrossMigrationID, source.SourceGraceHours = built.ID, in.MigrationID, grace
 			if err := SaveDoc(s, "user_rules", built.UserID+":"+built.RouteID, built); err != nil {
 				return err
@@ -211,6 +247,10 @@ func (a *App) relayMigrateRules(w http.ResponseWriter, r *http.Request) {
 			}
 			report.Accepted = append(report.Accepted, relayCrossMigrationItem{RuleID: source.ID, TargetRuleID: built.ID})
 			accepted++
+		}
+		batch.Items, batch.Skipped, batch.Failed = report.Accepted, report.Skipped, report.Failed
+		if err := batch.save(s, idx); err != nil {
+			return err
 		}
 		if accepted == 0 {
 			return nil
@@ -261,41 +301,40 @@ func (a *App) relayBuildCrossMigrationRule(s *State, user *User, target Route, s
 	return built, nil
 }
 
-// relayAdvanceCrossMigrations runs after every cleanup pass: a target rule
-// that became downloadable starts its source's grace period, a source whose
-// grace ended is revoked, and a source whose target is gone before being
-// ready keeps running as an ordinary rule.
+// Start the grace period and retire the source using the same readiness
+// check. A temporary outage does not erase the original deadline.
 func relayAdvanceCrossMigrations(s *State, now int64) error {
-	for _, target := range ListDocs[UserRule](s, "user_rules") {
-		if target.MigratedFromRuleID == "" || target.DownloadReadyAt > 0 || !relayCrossMigrationDownloadable(s, target, now) {
-			continue
-		}
-		target.DownloadReadyAt = now
-		if err := SaveDoc(s, "user_rules", target.UserID+":"+target.RouteID, target); err != nil {
-			return err
-		}
-		if key, source, ok := relayRuleByID(s, target.MigratedFromRuleID); ok && source.MigratedToRuleID == target.ID && source.SourceGraceUntil == 0 {
-			source.DownloadReadyAt = now
-			source.SourceGraceUntil = now + int64(source.SourceGraceHours)*3600*1000
-			if err := SaveDoc(s, "user_rules", key, source); err != nil {
-				return err
-			}
-		}
-	}
-	for _, source := range ListDocs[UserRule](s, "user_rules") {
+	idx := newRelayRuleIndex(s)
+	for i := range idx.rules {
+		source := &idx.rules[i]
 		if source.MigratedToRuleID == "" || source.State == "revoking" {
 			continue
 		}
-		key := source.UserID + ":" + source.RouteID
-		_, target, ok := relayRuleByID(s, source.MigratedToRuleID)
-		if !ok || target.State == "revoking" && target.DownloadReadyAt == 0 {
+		target := idx.byID[source.MigratedToRuleID]
+		if !relayCrossPair(source, target) || target.State == "revoking" {
+			if relayRecoveryRequired(s, *source) {
+				continue
+			}
 			source.MigratedToRuleID, source.CrossMigrationID, source.SourceGraceHours, source.SourceGraceUntil, source.DownloadReadyAt = "", "", 0, 0, 0
-		} else if source.SourceGraceUntil > 0 && source.SourceGraceUntil <= now {
-			relayRevoke(&source, now, true)
 		} else {
-			continue
+			if source.SourceGraceUntil > now && target.DownloadReadyAt > 0 {
+				continue
+			}
+			if !relayCrossMigrationTargetUsable(s, source, target, now) {
+				continue
+			}
+			if target.DownloadReadyAt == 0 || source.SourceGraceUntil == 0 {
+				target.DownloadReadyAt, source.DownloadReadyAt = now, now
+				source.SourceGraceUntil = now + int64(source.SourceGraceHours)*3600000
+				if err := saveCrossRule(s, target); err != nil {
+					return err
+				}
+			}
+			if source.SourceGraceUntil <= now {
+				relayRevoke(source, now, true)
+			}
 		}
-		if err := SaveDoc(s, "user_rules", key, source); err != nil {
+		if err := saveCrossRule(s, source); err != nil {
 			return err
 		}
 	}
@@ -305,23 +344,26 @@ func relayAdvanceCrossMigrations(s *State, now int64) error {
 // relayFinalizeCrossMigration revokes a migrated source now, once its target
 // is downloadable. rule may be the source or the target.
 func relayFinalizeCrossMigration(s *State, rule UserRule, now int64) (UserRule, error) {
-	source := rule
+	idx := newRelayRuleIndex(s)
+	source := idx.byID[rule.ID]
 	if rule.MigratedToRuleID == "" {
-		_, found, ok := relayRuleByID(s, rule.MigratedFromRuleID)
-		if !ok || found.MigratedToRuleID != rule.ID {
+		source = idx.byID[rule.MigratedFromRuleID]
+		if !relayCrossPair(source, &rule) {
 			return UserRule{}, errors.New("此规则没有进行中的线路迁移")
 		}
-		source = found
+	}
+	if source == nil || source.MigratedToRuleID == "" {
+		return UserRule{}, errors.New("此规则没有进行中的线路迁移")
 	}
 	if source.State == "revoking" {
-		return source, nil
+		return *source, nil
 	}
-	_, target, ok := relayRuleByID(s, source.MigratedToRuleID)
-	if !ok || target.DownloadReadyAt == 0 {
-		return UserRule{}, errors.New("新线路尚未就绪，请先确认新配置可以下载并使用")
+	target := idx.byID[source.MigratedToRuleID]
+	if target == nil || target.DownloadReadyAt == 0 || !relayCrossMigrationTargetUsable(s, source, target, now) {
+		return UserRule{}, errors.New("新线路尚未就绪、已撤销或当前不可用，或有规则正在恢复核对，无法停用旧线路")
 	}
-	relayRevoke(&source, now, true)
-	return source, SaveDoc(s, "user_rules", source.UserID+":"+source.RouteID, source)
+	relayRevoke(source, now, true)
+	return *source, saveCrossRule(s, source)
 }
 
 func (a *App) relayFinalizeMigrationAdmin(w http.ResponseWriter, r *http.Request) {

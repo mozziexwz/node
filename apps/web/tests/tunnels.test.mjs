@@ -17,6 +17,8 @@ test(
           import {createRoot} from 'react-dom/client';
           import './app.css';
           import {RouteBuilder} from './tunnels';
+          import {memberFrontAction} from './rule-change';
+          window.memberFrontAction = memberFrontAction;
           createRoot(document.getElementById('fixture')).render(React.createElement(RouteBuilder));
         `,
         resolveDir: fileURLToPath(new URL("../src/", import.meta.url)),
@@ -120,6 +122,17 @@ test(
           method: request.method(),
           body: request.postDataJSON(),
         });
+        if (url.pathname.endsWith("/migrate-rules"))
+          return requestRoute.fulfill({
+            json: {
+              migrationId: request.postDataJSON().migrationId,
+              accepted: [{ruleId: "test-pair"}],
+              ready: [],
+              completed: [],
+              skipped: [],
+              failed: [],
+            },
+          });
         return requestRoute.fulfill({ json: { ok: true } });
       }
       return requestRoute.fulfill({
@@ -131,6 +144,17 @@ test(
       await page.goto(base);
       await page.addStyleTag({ content: style });
       await page.addScriptTag({ content: script });
+      const actions = await page.evaluate(() => {
+        const cut = { migrating: true, migrationStage: "tightening_acl" };
+        return [
+          window.memberFrontAction(cut),
+          window.memberFrontAction({ ...cut, hasFront: true }),
+          window.memberFrontAction({ ...cut, migrationBlocksFront: true }),
+          window.memberFrontAction({ ...cut, reconcileState: "recovery_required" }),
+          window.memberFrontAction({ ...cut, migrationStage: "preparing_downstream" }),
+        ];
+      });
+      assert.deepEqual(actions, ["attach", "reprovision", "", "", ""]);
       const row = page.getByRole("row").filter({ hasText: "日本线路" });
       await expect(row).toContainText("L2");
       // The line description sits under the name; a carrier left blank is not shown.
@@ -273,6 +297,32 @@ test(
       assert.equal(tunnelUpdate.body.allowAnyHopSource, false);
       assert.equal(tunnelUpdate.body.allowAnyFrontSource, false);
       assert.deepEqual(tunnelUpdate.body.lineInfo, { mode: "private" });
+      await expect(dialog).toHaveCount(0);
+      await row.getByRole("button", { name: "迁移规则" }).click();
+      const target = dialog.getByLabel("目标线路");
+      await target.selectOption("route-us");
+      const batches = () => writes.filter((r) => r.path.endsWith("/migrate-rules"));
+      const submit = async (name, n) => {
+        await dialog.getByRole("button", { name }).click();
+        await expect.poll(() => batches().length).toBe(n);
+        await expect(dialog.getByText("test-pair")).toBeVisible();
+        await expect(target).toBeEnabled();
+        return batches()[n - 1].body.migrationId;
+      };
+      const id = await submit("开始迁移", 1);
+      assert.equal(await submit("刷新当前批次进度", 2), id);
+      const grace = dialog.getByLabel(/旧规则过渡时长/);
+      await grace.fill("");
+      await grace.pressSequentially("24");
+      await expect(grace).toHaveValue("24");
+      await expect(grace).toBeFocused();
+      await expect(dialog.getByText("test-pair")).toHaveCount(0);
+      const changed = await submit("开始迁移", 3);
+      assert.notEqual(changed, id);
+      await dialog.getByRole("button", { name: "重新发起新批次" }).click();
+      assert.notEqual(await submit("开始迁移", 4), changed);
+      await target.selectOption("");
+      await expect(dialog.getByText("test-pair")).toHaveCount(0);
       assert.deepEqual(errors, []);
     } finally {
       await browser.close();

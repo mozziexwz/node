@@ -15,10 +15,11 @@ type RelayCrossMigrationView struct {
 // relayChangeView adds a rule's topology change, front operation, grace
 // period and route move to its view. Members see where they stand; node
 // identities, addresses and diagnostics stay administrator-only.
-func relayChangeView(s *State, out *RelayRuleView, rule UserRule, admin bool, now int64) {
+func relayChangeView(s *State, out *RelayRuleView, rule UserRule, admin bool, now int64, idx *relayRuleIndex) {
 	out.ConfigUpdatedAt = rule.EntryAddressUpdatedAt
 	if m := rule.Migration; m != nil {
 		out.Migrating, out.MigrationStage = true, m.Stage
+		out.MigrationBlocksFront = relayMigrationBlocksFront(rule) && !(m.Mode == "immediate" && m.Stage == "preparing_downstream")
 		if admin {
 			out.MigrationStalled = m.Stalled || now > m.DeadlineAt
 			out.MigrationMessage = m.ProbeMessage
@@ -40,20 +41,27 @@ func relayChangeView(s *State, out *RelayRuleView, rule UserRule, admin bool, no
 			out.FrontOpStage = "deploying"
 		}
 	}
-	var view *RelayCrossMigrationView
-	switch {
-	case rule.MigratedToRuleID != "":
-		view = &RelayCrossMigrationView{Role: "source", DownloadReadyAt: rule.DownloadReadyAt, SourceGraceUntil: rule.SourceGraceUntil}
-		if _, other, ok := relayRuleByID(s, rule.MigratedToRuleID); ok {
-			view.OtherRouteID, view.OtherRouteName = other.RouteID, other.RouteName
+	if rule.MigratedToRuleID == "" && rule.MigratedFromRuleID == "" {
+		return
+	}
+	if idx == nil {
+		idx = newRelayRuleIndex(s)
+	}
+	source, target := &rule, idx.byID[rule.MigratedToRuleID]
+	other, role := target, "source"
+	if rule.MigratedToRuleID == "" {
+		source, target = idx.byID[rule.MigratedFromRuleID], &rule
+		if source == nil || source.State == "revoking" {
+			return
 		}
-	case rule.MigratedFromRuleID != "":
-		view = &RelayCrossMigrationView{Role: "target", DownloadReadyAt: rule.DownloadReadyAt}
-		if _, other, ok := relayRuleByID(s, rule.MigratedFromRuleID); ok && other.MigratedToRuleID == rule.ID && other.State != "revoking" {
-			view.OtherRouteID, view.OtherRouteName, view.SourceGraceUntil = other.RouteID, other.RouteName, other.SourceGraceUntil
-		} else {
-			view = nil // the old rule is gone: nothing left to explain
-		}
+		other, role = source, "target"
+	}
+	if !relayCrossPair(source, target) || target.State == "revoking" {
+		return
+	}
+	view := &RelayCrossMigrationView{Role: role, OtherRouteID: other.RouteID, OtherRouteName: other.RouteName}
+	if target.DownloadReadyAt > 0 && relayCrossMigrationTargetUsable(s, source, target, now) {
+		view.DownloadReadyAt, view.SourceGraceUntil = target.DownloadReadyAt, source.SourceGraceUntil
 	}
 	out.CrossMigration = view
 }

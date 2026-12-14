@@ -20,7 +20,7 @@ import (
 	"github.com/mozziexwz/node/internal/relayruntime"
 )
 
-func commerceTestApp(t *testing.T) (*App, *http.ServeMux, *User) {
+func commerceTestApp(t testing.TB) (*App, *http.ServeMux, *User) {
 	t.Helper()
 	a, err := New(Config{DataDir: t.TempDir(), PublicURL: "https://msboost.example", AdminEmail: "123456789@qq.com", AdminPassword: "Safe-Test-Password-123!"})
 	if err != nil {

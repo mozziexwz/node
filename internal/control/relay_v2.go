@@ -157,6 +157,33 @@ func relayV2KnownAck(s *State, agent RelayAgent, ack relayruntime.V2Ack) bool {
 	}
 }
 func relayV2ApplyAck(s *State, agent RelayAgent, ack relayruntime.V2Ack, now int64) error {
+	return relayV2ApplyAcks(s, agent, []relayruntime.V2Ack{ack}, now)
+}
+
+// Several deployments on the same node can belong to one business rule.
+// Use the same mutable owner for all its ACKs in this transaction.
+func relayV2ApplyAcks(s *State, agent RelayAgent, acks []relayruntime.V2Ack, now int64) error {
+	if len(acks) == 0 {
+		return nil
+	}
+	rules := ListDocs[UserRule](s, "user_rules")
+	owners := make(map[string]*UserRule, len(acks))
+	for i := range rules {
+		r := &rules[i]
+		relayRuleEachSegment(r, func(seg *RelaySegment) {
+			if seg.AgentID == agent.ID {
+				owners[seg.effectiveRuleID(r.ID)] = r
+			}
+		})
+	}
+	for _, ack := range acks {
+		if err := relayV2ApplyIndexedAck(s, agent, ack, now, owners[ack.RuleID]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+func relayV2ApplyIndexedAck(s *State, agent RelayAgent, ack relayruntime.V2Ack, now int64, rule *UserRule) error {
 	key := agent.ID + ":" + ack.RuleID
 	command, ok := LoadDoc[RelayV2Command](s, "relay_v2_commands", key)
 	if !ok || !relayV2AckMatches(command, ack) {
@@ -173,11 +200,8 @@ func relayV2ApplyAck(s *State, agent RelayAgent, ack relayruntime.V2Ack, now int
 	if err := SaveDoc(s, "relay_v2_commands", key, command); err != nil {
 		return err
 	}
-	for _, rule := range ListDocs[UserRule](s, "user_rules") {
-		if !relayRuleOwnsV2ID(rule, ack.RuleID) {
-			continue
-		}
-		relayRuleEachSegment(&rule, func(seg *RelaySegment) {
+	if rule != nil {
+		relayRuleEachSegment(rule, func(seg *RelaySegment) {
 			if seg.AgentID != agent.ID || seg.effectiveRuleID(rule.ID) != ack.RuleID || seg.LastCommandID != command.CommandID || seg.ConfigGeneration != ack.Generation {
 				return
 			}
@@ -227,11 +251,14 @@ func relayV2NewInstance(s *State, agentID string) error {
 }
 
 func relayV2Desired(s *State, agent RelayAgent, rule UserRule, now int64) (string, string) {
+	route, exists := LoadDoc[Route](s, "routes", rule.RouteID)
+	return relayV2DesiredForRoute(s, agent, route, exists, rule, now)
+}
+func relayV2DesiredForRoute(s *State, agent RelayAgent, route Route, exists bool, rule UserRule, now int64) (string, string) {
 	u := s.Users[rule.UserID]
 	if rule.State == "revoking" || u == nil || u.ExpiresAt <= now {
 		return "revoke", "expired_or_revoked"
 	}
-	route, exists := LoadDoc[Route](s, "routes", rule.RouteID)
 	if !agent.Enabled {
 		return "pause", "node_disabled"
 	}
@@ -530,10 +557,8 @@ func (a *App) relaySyncAgentV2(w http.ResponseWriter, r *http.Request) {
 				out.TrafficAcks = append(out.TrafficAcks, ack)
 			}
 			if freshObservation {
-				for _, ack := range in.Acks {
-					if err := relayV2ApplyAck(s, agent, ack, now); err != nil {
-						return err
-					}
+				if err := relayV2ApplyAcks(s, agent, in.Acks, now); err != nil {
+					return err
 				}
 			}
 			// Persist capability before cleanup, so previously unissued segments

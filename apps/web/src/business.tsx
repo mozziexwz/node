@@ -991,7 +991,7 @@ export function Routes({
                     >
                       {rule.state === "paused" ? "恢复" : "暂停"}
                     </Button>
-                    {memberFrontAction(rule) && !relayNeedsRecovery(rule) && (
+                    {memberFrontAction(rule) && !rule.frontReprovisionNeeded && (
                       <Button
                         onClick={() =>
                           openFront(

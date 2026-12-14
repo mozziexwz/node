@@ -126,12 +126,33 @@ func (a *App) relayApplyAgentEdit(s *State, old, next RelayAgent, in relayAgentE
 	for _, route := range routes {
 		agentIDs = append(agentIDs, relayRouteAgents(route)...)
 	}
-	for _, rule := range ListDocs[UserRule](s, "user_rules") {
+	var affected []UserRule
+	allRules := ListDocs[UserRule](s, "user_rules")
+	for _, rule := range allRules {
+		live := false
+		relayRuleEachLiveSegment(&rule, now, func(seg *RelaySegment) { live = live || seg.AgentID == next.ID })
+		if old.Enabled && !next.Enabled && live && relayCanPause(rule) {
+			impact.PausedByPolicyCount++
+		}
+		if live || using[rule.RouteID] {
+			affected = append(affected, rule)
+		}
 		if using[rule.RouteID] {
 			rules = append(rules, rule)
 		}
 	}
-	impact.PreviewFingerprint = relayFingerprint(s, "agent:"+next.ID, 0, rules, agentIDs)
+	if impact.PausedByPolicyCount > 0 {
+		impact.raise("pause")
+		impact.warn("停用节点会暂停该节点上的中转段，包括过渡期旧入口。重新启用后符合条件的规则会自动恢复")
+		impact.RequiresConfirm = true
+	}
+	plan := struct {
+		Name, Address  string
+		Addresses      []string
+		Ports          []PortRange
+		Enabled, Force bool
+	}{next.Name, next.Address, next.Addresses, next.PortRanges, next.Enabled, in.ForceSingleStepReplace}
+	impact.PreviewFingerprint = relayFingerprint(s, "agent:"+next.ID, 0, affected, agentIDs, now, plan)
 	before, after := relayNodeAddresses(old), relayNodeAddresses(next)
 	if slices.Equal(before, after) {
 		return impact, SaveDoc(s, "relay_agents", next.ID, next)
@@ -148,7 +169,7 @@ func (a *App) relayApplyAgentEdit(s *State, old, next RelayAgent, in relayAgentE
 		}
 	}
 	referenced := len(rules) > 0
-	for _, rule := range ListDocs[UserRule](s, "user_rules") {
+	for _, rule := range allRules {
 		if using[rule.RouteID] || rule.State == "revoking" {
 			continue
 		}
@@ -264,7 +285,7 @@ func (a *App) relayApplyAgentEdit(s *State, old, next RelayAgent, in relayAgentE
 		}
 	}
 	impact.EstimatedSeconds = relayEstimateSeconds(impact, commands)
-	impact.RequiresConfirm = impact.AffectedRuleCount > 0 || forcedSwap
+	impact.RequiresConfirm = impact.AffectedRuleCount > 0 || impact.PausedByPolicyCount > 0 || forcedSwap
 	return impact, nil
 }
 

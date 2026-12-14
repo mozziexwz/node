@@ -444,7 +444,7 @@ func TestRelayV2MaximumInventoryHasExplicitBoundedBody(t *testing.T) {
 	}
 }
 
-func newRelayV2Fixture(t *testing.T) *relayV2Fixture {
+func newRelayV2Fixture(t testing.TB) *relayV2Fixture {
 	t.Helper()
 	a, mux, user := commerceTestApp(t)
 	f := &relayV2Fixture{app: a, mux: mux, user: user, ruleID: commerceID()}
@@ -475,7 +475,7 @@ func newRelayV2Fixture(t *testing.T) *relayV2Fixture {
 	}
 	return f
 }
-func (f *relayV2Fixture) send(t *testing.T, index int, in relayruntime.V2SyncRequest, status int) relayruntime.V2SyncResponse {
+func (f *relayV2Fixture) send(t testing.TB, index int, in relayruntime.V2SyncRequest, status int) relayruntime.V2SyncResponse {
 	t.Helper()
 	if in.Sequence == 0 {
 		f.requests[index].Sequence++
@@ -499,7 +499,7 @@ func (f *relayV2Fixture) send(t *testing.T, index int, in relayruntime.V2SyncReq
 	}
 	return out
 }
-func (f *relayV2Fixture) sync(t *testing.T, index int, acks ...relayruntime.V2Ack) relayruntime.V2SyncResponse {
+func (f *relayV2Fixture) sync(t testing.TB, index int, acks ...relayruntime.V2Ack) relayruntime.V2SyncResponse {
 	t.Helper()
 	f.requests[index].Sequence++
 	in := f.requests[index]

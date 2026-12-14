@@ -457,10 +457,8 @@ func relayRecoverySync(s *State, agent *RelayAgent, in relayruntime.V2SyncReques
 		prepared.VerifiedAt, prepared.InstanceID, prepared.Sequence = now, in.AgentInstanceID, in.Sequence
 		agent.LastSeen, agent.BootID, agent.ControlStatus = now, in.AgentInstanceID, "online"
 		agent.AccountingDegraded = agent.AccountingDegraded || in.AccountingDegraded
-		for _, ack := range in.Acks {
-			if err := relayV2ApplyAck(s, *agent, ack, now); err != nil {
-				return true, err
-			}
+		if err := relayV2ApplyAcks(s, *agent, in.Acks, now); err != nil {
+			return true, err
 		}
 		// Preserve raw samples for explicit later reconciliation. Do not ACK data
 		// that has not been applied to its historical ledger in this transaction.

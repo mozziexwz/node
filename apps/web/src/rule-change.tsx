@@ -1,5 +1,6 @@
 import { useState, type ReactNode } from "react";
 import { post, RecordData } from "./api";
+import { relayNeedsRecovery } from "./relay-status";
 import { Badge, Button, Notice, date } from "./ui";
 
 // What a rule shows of the online changes it is going through: a topology
@@ -105,7 +106,11 @@ export function MemberRuleChange({
     );
   };
   const notices: ReactNode[] = [];
-  if (rule.migrating)
+  if (
+    rule.migrating &&
+    rule.migrationStage !== "tightening_acl" &&
+    rule.migrationBlocksFront !== false
+  )
     notices.push(
       <Notice key="migrating">
         线路正在切换节点（先建后拆），当前配置继续可用，无需操作。
@@ -114,11 +119,14 @@ export function MemberRuleChange({
   // A fronted rule's configuration points at its front: downloading again
   // only helps once the front forwards to the new entry.
   const frontFirst = !!rule.frontReprovisionNeeded;
+  const canUpdateFront = memberFrontAction(rule) === "reprovision";
   if (rule.graceUntil > now)
     notices.push(
       <Notice key="grace" tone="orange">
         {frontFirst
-          ? "线路入口已更换。请先点「更新自备前置机」，部署完成后再重新下载配置。"
+          ? canUpdateFront
+            ? "线路入口已更换。请先点「更新自备前置机」，部署完成后再重新下载配置。"
+            : "线路入口已更换，前置机更新完成后请重新下载配置。"
           : "线路入口已更换，请重新下载配置。"}
         旧入口还会服务约 {hoursLeft(rule.graceUntil)} 小时（至{" "}
         {date(rule.graceUntil)}），之后
@@ -137,7 +145,7 @@ export function MemberRuleChange({
         更新。若客户端无法连接，请重新下载配置。
       </Notice>,
     );
-  if (rule.frontReprovisionNeeded && !rule.frontOpKind)
+  if (frontFirst && canUpdateFront)
     notices.push(
       <Notice key="front-needed" tone="orange">
         <div>
@@ -228,8 +236,10 @@ export function memberFrontAction(
 ): "attach" | "reprovision" | "" {
   if (
     !rule ||
+    relayNeedsRecovery(rule) ||
     rule.frontOpKind ||
-    rule.migrating ||
+    (rule.migrating &&
+      (rule.migrationBlocksFront ?? rule.migrationStage !== "tightening_acl")) ||
     ["revoking", "failed", "awaiting_front", "paused"].includes(rule.state) ||
     rule.crossMigration?.role === "source"
   )

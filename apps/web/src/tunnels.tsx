@@ -1037,6 +1037,7 @@ export function RouteBuilder() {
 }
 
 const migrateReasons: Record<string, string> = {
+  upstream_migrating: "上一批次的旧规则尚未完成撤销归档",
   already_migrating: "已在迁移中",
   front_not_supported_in_batch: "带自备前置机，需用户在新线路自行重建",
   not_running: "未在运行",
@@ -1075,11 +1076,16 @@ function MigrateRulesModal({
   routes: RecordData[];
   onClose: () => void;
 }) {
-  // One id per dialog: submitting again resumes the same batch.
-  const [migrationId] = useState(newMigrationID);
+  // Retain the key on retries, including after an uncertain network result.
+  const [migrationId, setMigrationId] = useState(newMigrationID);
+  const [submitting, setSubmitting] = useState(false);
   const [target, setTarget] = useState("");
   const [graceHours, setGraceHours] = useState("48");
   const [report, setReport] = useState<MigrateReport | null>(null);
+  function resetBatch() {
+    setMigrationId(newMigrationID());
+    setReport(null);
+  }
   const targets = routes.filter((route) => route.id !== source.id);
   const list = (items: MigrateItem[] | undefined, label: string) =>
     items && items.length > 0 ? (
@@ -1105,31 +1111,42 @@ function MigrateRulesModal({
         为此线路上的每条规则在目标线路建一条新规则，沿用原规则的目标与凭据，用户无需重新上传配置。新规则就绪后用户下载新配置；开启强制目标校验时，新规则通过校验后才算就绪（已豁免校验的规则保留豁免）。旧规则从新配置就绪起继续服务过渡时长后自动停用，用户也可提前确认停用。带自备前置机的规则不参与批量迁移。
       </p>
       <AsyncForm
-        label={report ? "再次提交（同一批次）" : "开始迁移"}
+        resetKey={migrationId}
+        label={report ? "刷新当前批次进度" : "开始迁移"}
         onSubmit={async () => {
           const grace = Number(graceHours);
           if (!Number.isInteger(grace) || grace < 0 || grace > 72)
             throw new Error("过渡时长须为 0–72 小时");
           if (!target) throw new Error("请选择目标线路");
-          setReport(
-            await post<MigrateReport>(
-              `/api/admin/routes/${source.id}/migrate-rules`,
-              { targetRouteId: target, migrationId, graceHours: grace },
-            ),
-          );
+          setSubmitting(true);
+          try {
+            setReport(
+              await post<MigrateReport>(
+                `/api/admin/routes/${source.id}/migrate-rules`,
+                { targetRouteId: target, migrationId, graceHours: grace },
+              ),
+            );
+          } finally {
+            setSubmitting(false);
+          }
         }}
       >
         <Select
           label="目标线路"
           required
           value={target}
-          onChange={(e) => setTarget(e.target.value)}
+          disabled={submitting}
+          onChange={(e) => {
+            setTarget(e.target.value);
+            resetBatch();
+          }}
         >
           <option value="">选择目标线路</option>
           {targets.map((route) => (
             <option key={route.id} value={route.id}>
               {route.name}
               {route.enabled ? "" : " · 未启用"}
+              {route.admissionsClosed ? " · 不接纳新配置" : ""}
             </option>
           ))}
         </Select>
@@ -1141,7 +1158,11 @@ function MigrateRulesModal({
           step={1}
           required
           value={graceHours}
-          onChange={(e) => setGraceHours(e.target.value)}
+          disabled={submitting}
+          onChange={(e) => {
+            setGraceHours(e.target.value);
+            resetBatch();
+          }}
           hint="从新配置可下载起计算，0–72，默认 48。"
         />
         <small className="muted">
@@ -1149,6 +1170,9 @@ function MigrateRulesModal({
         </small>
         {report && (
           <div className="mt16">
+            <Button disabled={submitting} onClick={resetBatch}>
+              重新发起新批次
+            </Button>
             {list(report.accepted, "已建新规则，等待就绪")}
             {list(report.ready, "新配置已就绪，等待用户切换")}
             {list(report.completed, "已完成")}

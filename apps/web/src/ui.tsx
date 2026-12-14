@@ -588,11 +588,13 @@ export function Loading() {
   );
 }
 export function AsyncForm({
+  resetKey,
   onSubmit,
   children,
   label = "保存",
   onDone,
 }: {
+  resetKey?: string;
   onSubmit: (f: FormData) => Promise<unknown>;
   children: React.ReactNode;
   label?: string;
@@ -601,6 +603,11 @@ export function AsyncForm({
   const [busy, setBusy] = useState(false),
     [error, setError] = useState(""),
     [success, setSuccess] = useState(false);
+  // Clear feedback from an earlier submission without remounting focused inputs.
+  useEffect(() => {
+    setError("");
+    setSuccess(false);
+  }, [resetKey]);
   return (
     <form
       onSubmit={async (e) => {
