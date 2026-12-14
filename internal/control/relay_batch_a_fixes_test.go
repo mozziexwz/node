@@ -720,17 +720,22 @@ func TestRelayTLSExpiresAtRecomputedOnProtocolAndSegmentChanges(t *testing.T) {
 		t.Fatalf("TLSExpiresAt changed before cutover: %d", got)
 	}
 	h.settle(t)
-	if got := h.rule(t, key).TLSExpiresAt; got <= soonExpiry.Add(300*24*time.Hour).UnixMilli() {
-		t.Fatalf("TLSExpiresAt remained pinned to removed segment expiry: %d", got)
+	// Assert exact NotAfter expiry after migration settles.
+	migratedSeg2 := h.rule(t, key).Segments[1]
+	seg2Expiry := relayTestCertExpiry(t, migratedSeg2.Runtime.TLSCertificate)
+	if got := h.rule(t, key).TLSExpiresAt; got != seg2Expiry || got <= soonExpiry.Add(300*24*time.Hour).UnixMilli() {
+		t.Fatalf("TLSExpiresAt=%d want exact seg2 NotAfter=%d", got, seg2Expiry)
 	}
 
-	// Cancelled migration leaves TLSExpiresAt intact.
-	h.editRule(t, key, func(r *UserRule) { r.TLSExpiresAt = 9876543210000 })
+	// Superseded migration (TLS -> TLS) must keep active segment expiry intact.
 	h.confirmRoute(t, "route", func(p map[string]any) {
 		exit := h.stage(3)
 		exit.Protocol = "tls"
 		p["exit"] = exit
 	})
+	if got := h.rule(t, key).TLSExpiresAt; got != seg2Expiry {
+		t.Fatalf("TLSExpiresAt changed during TLS->TLS preparation: got=%d want=%d", got, seg2Expiry)
+	}
 	h.confirmRoute(t, "route", func(p map[string]any) {
 		exit := h.stage(2)
 		exit.Protocol = "tls"
@@ -738,8 +743,8 @@ func TestRelayTLSExpiresAtRecomputedOnProtocolAndSegmentChanges(t *testing.T) {
 		p["cancelPendingMigration"] = true
 	})
 	h.settle(t)
-	if got := h.rule(t, key).TLSExpiresAt; got == 0 {
-		t.Fatal("TLSExpiresAt lost after cancelled migration")
+	if got := h.rule(t, key).TLSExpiresAt; got != seg2Expiry {
+		t.Fatalf("TLSExpiresAt after superseded TLS migration = %d, want %d", got, seg2Expiry)
 	}
 
 	// Switching from TLS to TCP in-place must reset TLSExpiresAt to 0.
@@ -749,6 +754,112 @@ func TestRelayTLSExpiresAtRecomputedOnProtocolAndSegmentChanges(t *testing.T) {
 	h.settle(t)
 	if got := h.rule(t, key).TLSExpiresAt; got != 0 {
 		t.Fatalf("TLSExpiresAt not cleared after switching to TCP: %d", got)
+	}
+
+	// A3 follow-up: pure TCP -> pending TLS migration -> admin cancel-migration
+	// must never write pending cert expiry onto the active rule and must leave 0.
+	h.confirmRoute(t, "route", func(p map[string]any) {
+		exit := h.stage(3)
+		exit.Protocol = "tls"
+		p["exit"] = exit
+	})
+	if r := h.rule(t, key); r.Migration == nil || r.TLSExpiresAt != 0 {
+		t.Fatalf("pure TCP rule leaked TLSExpiresAt during pending TLS migration: migration=%v tlsExpiresAt=%d", r.Migration != nil, r.TLSExpiresAt)
+	}
+	if w := commerceTestRequest(h.mux, frontSourceAdmin, http.MethodPost, "/api/admin/user-rules/"+h.rule(t, key).ID+"/cancel-migration", nil); w.Code != http.StatusOK {
+		t.Fatalf("admin cancel-migration failed: %d %s", w.Code, w.Body.String())
+	}
+	if got := h.rule(t, key).TLSExpiresAt; got != 0 {
+		t.Fatalf("TLSExpiresAt non-zero immediately after cancel-migration on pure TCP: %d", got)
+	}
+	h.settle(t)
+	if r := h.rule(t, key); len(r.RetiringSegments) != 0 || r.TLSExpiresAt != 0 || r.Segments[1].AgentID != h.agents[2].ID || r.Segments[1].Runtime.Protocol != "tcp" {
+		t.Fatalf("pure TCP rule invalid after cancel-migration settle: tlsExpiresAt=%d retiring=%d seg=%+v", r.TLSExpiresAt, len(r.RetiringSegments), r.Segments[1])
+	}
+
+	// Pure TCP -> pending TLS migration -> supersede back to TCP (cancelPendingMigration=true) must leave 0.
+	h.confirmRoute(t, "route", func(p map[string]any) {
+		exit := h.stage(3)
+		exit.Protocol = "tls"
+		p["exit"] = exit
+	})
+	if got := h.rule(t, key).TLSExpiresAt; got != 0 {
+		t.Fatalf("pure TCP rule leaked TLSExpiresAt before supersede: %d", got)
+	}
+	h.confirmRoute(t, "route", func(p map[string]any) {
+		p["exit"] = h.stage(2)
+		p["cancelPendingMigration"] = true
+	})
+	h.settle(t)
+	if r := h.rule(t, key); r.TLSExpiresAt != 0 || r.Segments[1].AgentID != h.agents[2].ID || r.Segments[1].Runtime.Protocol != "tcp" {
+		t.Fatalf("pure TCP rule non-zero TLSExpiresAt after supersede back to TCP: %+v", r)
+	}
+
+	// Mixed active TLS chain (hop + exit with T1 < T2): pending exit replacement, admin cancel,
+	// and supersede must all keep/recompute exact earliest active cert NotAfter == T1.
+	h.confirmRoute(t, "route", func(p map[string]any) {
+		hop := h.stage(1)
+		hop.Protocol = "tls"
+		exit := h.stage(2)
+		exit.Protocol = "tls"
+		p["hops"] = []RouteStage{hop}
+		p["exit"] = exit
+	})
+	h.settle(t)
+	rMixed := h.rule(t, key)
+	t1 := time.Now().Add(400 * 24 * time.Hour).Truncate(time.Second)
+	t2 := time.Now().Add(450 * 24 * time.Hour).Truncate(time.Second)
+	cert1, _, err := relayruntime.NewTLSIdentity(relayTLSServerName(rMixed.Segments[1].AgentID, rMixed.Segments[1].effectiveRuleID(rMixed.ID)), t1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert2, _, err := relayruntime.NewTLSIdentity(relayTLSServerName(rMixed.Segments[2].AgentID, rMixed.Segments[2].effectiveRuleID(rMixed.ID)), t2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.editRule(t, key, func(r *UserRule) {
+		r.Segments[1].Runtime.TLSCertificate = cert1
+		r.Segments[2].Runtime.TLSCertificate = cert2
+		r.TLSExpiresAt = relayRecomputeTLSExpiresAt(r.Segments)
+	})
+	wantT1 := t1.UnixMilli()
+	if got := h.rule(t, key).TLSExpiresAt; got != wantT1 {
+		t.Fatalf("setup mixed TLS chain got TLSExpiresAt=%d want=%d", got, wantT1)
+	}
+	// Pending exit 3 mints ~365d (< 400d), so prep must NOT lower TLSExpiresAt to ~365d.
+	h.confirmRoute(t, "route", func(p map[string]any) {
+		exit := h.stage(3)
+		exit.Protocol = "tls"
+		p["exit"] = exit
+	})
+	if got := h.rule(t, key).TLSExpiresAt; got != wantT1 {
+		t.Fatalf("mixed TLS chain TLSExpiresAt overwritten during pending prep: got=%d want=%d", got, wantT1)
+	}
+	if w := commerceTestRequest(h.mux, frontSourceAdmin, http.MethodPost, "/api/admin/user-rules/"+h.rule(t, key).ID+"/cancel-migration", nil); w.Code != http.StatusOK {
+		t.Fatalf("mixed chain cancel-migration failed: %d %s", w.Code, w.Body.String())
+	}
+	h.settle(t)
+	if got := h.rule(t, key).TLSExpiresAt; got != wantT1 {
+		t.Fatalf("mixed TLS chain TLSExpiresAt after cancel-migration: got=%d want=%d", got, wantT1)
+	}
+	// Repeat with supersede back to active exit 2.
+	h.confirmRoute(t, "route", func(p map[string]any) {
+		exit := h.stage(3)
+		exit.Protocol = "tls"
+		p["exit"] = exit
+	})
+	if got := h.rule(t, key).TLSExpiresAt; got != wantT1 {
+		t.Fatalf("mixed TLS chain overwritten before supersede: got=%d want=%d", got, wantT1)
+	}
+	h.confirmRoute(t, "route", func(p map[string]any) {
+		exit := h.stage(2)
+		exit.Protocol = "tls"
+		p["exit"] = exit
+		p["cancelPendingMigration"] = true
+	})
+	h.settle(t)
+	if got := h.rule(t, key).TLSExpiresAt; got != wantT1 {
+		t.Fatalf("mixed TLS chain TLSExpiresAt after supersede: got=%d want=%d", got, wantT1)
 	}
 
 	// Switching back to TLS, then tunnel -> port_forward must also reset TLSExpiresAt to 0.
@@ -769,5 +880,164 @@ func TestRelayTLSExpiresAtRecomputedOnProtocolAndSegmentChanges(t *testing.T) {
 	h.settle(t)
 	if got := h.rule(t, key).TLSExpiresAt; got != 0 {
 		t.Fatalf("TLSExpiresAt not cleared after tunnel -> port_forward: %d", got)
+	}
+}
+
+func relayTestCertExpiry(t *testing.T, certPEM string) int64 {
+	t.Helper()
+	block, _ := pem.Decode([]byte(certPEM))
+	if block == nil {
+		t.Fatal("missing certificate PEM")
+	}
+	cert, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cert.NotAfter.UnixMilli()
+}
+
+func probeBusy(a *App, ruleID string) bool {
+	a.relayProbe.mu.Lock()
+	defer a.relayProbe.mu.Unlock()
+	return a.relayProbe.busy[ruleID]
+}
+
+// A2 follow-up: late results from an old exit node after cutover must not
+// pollute the new exit probe series, while still freeing job and busy slots.
+func TestRelayProbeDropsLateOldExitResultsAfterCutover(t *testing.T) {
+	h := newHopFixture(t, 5)
+	for i := range h.requests {
+		h.requests[i].Capabilities = append(h.requests[i].Capabilities, relayruntime.TargetProbeCapability)
+		h.agents[i].Capabilities = append(h.agents[i].Capabilities, relayruntime.TargetProbeCapability)
+	}
+	t.Cleanup(func() { h.app.relayWorkCancel(); h.app.relayWorkWG.Wait() })
+	h.tunnel(t, "route", 0, [][]int{{1}}, []int{2})
+	key := h.user.ID + ":route"
+	orig := h.create(t, "route")
+	h.settle(t)
+
+	// Record one pre-cutover probe sample under business rule.ID.
+	start := time.Now()
+	h.app.relayProbeTick(context.Background(), start)
+	ch0 := h.sync(t, 2)
+	if len(ch0.TargetProbes) != 1 || ch0.TargetProbes[0].RuleID != orig.ID {
+		t.Fatalf("pre-cutover probe wrong RuleID: %+v", ch0.TargetProbes)
+	}
+	h.requests[2].TargetProbeResults = []relayruntime.TargetProbeResult{{ID: ch0.TargetProbes[0].ID, RuleID: orig.ID, Status: "success", LatencyMS: 7}}
+	h.sync(t, 2)
+	h.requests[2].TargetProbeResults = nil
+	deadline := time.Now().Add(2 * time.Second)
+	for len(h.app.relayProbe.series(orig.ID, time.Now().UnixMilli())) != 1 {
+		if time.Now().After(deadline) {
+			t.Fatal("pre-cutover probe sample not recorded")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	completeExitCutover := func(newIdx int) {
+		for round := 0; round < 2; round++ {
+			h.step(t, newIdx)
+		}
+		h.app.relayCheckMigrationExits(context.Background())
+		out := h.sync(t, newIdx, h.acks(newIdx)...)
+		if len(out.TargetProbes) != 1 {
+			t.Fatalf("missing pre-cutover probe on exit %d: %+v", newIdx, out.TargetProbes)
+		}
+		h.requests[newIdx].TargetProbeResults = []relayruntime.TargetProbeResult{{ID: out.TargetProbes[0].ID, RuleID: out.TargetProbes[0].RuleID, Status: "success", LatencyMS: 5}}
+		h.step(t, newIdx)
+		h.requests[newIdx].TargetProbeResults = nil
+		h.awaitRule(t, key, func(r UserRule) bool {
+			return r.Migration == nil || len(r.Migration.VerifiedExits) == 1
+		})
+		h.settle(t)
+		if got := h.rule(t, key); got.Migration != nil {
+			t.Fatalf("migration did not finish cutover to exit %d: %+v", newIdx, got.Migration)
+		}
+	}
+
+	// Phase 1: start periodic probe on old exit 2, cut over to exit 3, then inject late "failed".
+	t1 := start.Add(6 * time.Minute)
+	h.tickAt(t, t1)
+	chOldFail := h.sync(t, 2)
+	if len(chOldFail.TargetProbes) != 1 {
+		t.Fatalf("missing scheduled probe on old exit 2: %+v", chOldFail.TargetProbes)
+	}
+	oldFail := chOldFail.TargetProbes[0]
+
+	h.confirmRoute(t, "route", func(p map[string]any) { p["exit"] = h.stage(3) })
+	completeExitCutover(3)
+
+	h.requests[2].TargetProbeResults = []relayruntime.TargetProbeResult{{ID: oldFail.ID, RuleID: oldFail.RuleID, Status: "failed"}}
+	h.sync(t, 2)
+	h.requests[2].TargetProbeResults = nil
+	deadline = time.Now().Add(2 * time.Second)
+	for probeJobs(h.app) != 0 || probeBusy(h.app, orig.ID) {
+		if time.Now().After(deadline) {
+			t.Fatalf("late failed probe did not release job/busy: jobs=%d busy=%v", probeJobs(h.app), probeBusy(h.app, orig.ID))
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	series := h.app.relayProbe.series(orig.ID, time.Now().UnixMilli())
+	if len(series) != 1 || series[0][1] != 7 {
+		t.Fatalf("late failed result from old exit polluted series: %v", series)
+	}
+
+	// Phase 2: start periodic probe on exit 3, cut over to exit 4, then inject late "success".
+	t2 := t1.Add(6 * time.Minute)
+	h.tickAt(t, t2)
+	chOldSucc := h.sync(t, 3)
+	if len(chOldSucc.TargetProbes) != 1 {
+		t.Fatalf("missing scheduled probe on exit 3: %+v", chOldSucc.TargetProbes)
+	}
+	oldSucc := chOldSucc.TargetProbes[0]
+
+	h.confirmRoute(t, "route", func(p map[string]any) { p["exit"] = h.stage(4) })
+	completeExitCutover(4)
+
+	h.requests[3].TargetProbeResults = []relayruntime.TargetProbeResult{{ID: oldSucc.ID, RuleID: oldSucc.RuleID, Status: "success", LatencyMS: 99}}
+	h.sync(t, 3)
+	h.requests[3].TargetProbeResults = nil
+	deadline = time.Now().Add(2 * time.Second)
+	for probeJobs(h.app) != 0 || probeBusy(h.app, orig.ID) {
+		if time.Now().After(deadline) {
+			t.Fatalf("late success probe did not release job/busy: jobs=%d busy=%v", probeJobs(h.app), probeBusy(h.app, orig.ID))
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	series = h.app.relayProbe.series(orig.ID, time.Now().UnixMilli())
+	if len(series) != 1 || series[0][1] != 7 {
+		t.Fatalf("late success result from old exit polluted series: %v", series)
+	}
+
+	// Next periodic probe runs on active exit 4 and appends into the same business rule series.
+	migrated := h.rule(t, key)
+	var exit4DeployID string
+	for _, seg := range migrated.Segments {
+		if seg.AgentID == h.agents[4].ID {
+			exit4DeployID = seg.effectiveRuleID(orig.ID)
+		}
+	}
+	if exit4DeployID == "" {
+		t.Fatalf("missing exit 4 segment: %+v", migrated.Segments)
+	}
+	t3 := t2.Add(6 * time.Minute)
+	h.tickAt(t, t3)
+	chNew := h.sync(t, 4)
+	if len(chNew.TargetProbes) != 1 || chNew.TargetProbes[0].RuleID != exit4DeployID {
+		t.Fatalf("expected active probe on exit 4 DeployID %s, got %+v", exit4DeployID, chNew.TargetProbes)
+	}
+	h.requests[4].TargetProbeResults = []relayruntime.TargetProbeResult{{ID: chNew.TargetProbes[0].ID, RuleID: exit4DeployID, Status: "success", LatencyMS: 13}}
+	h.sync(t, 4)
+	h.requests[4].TargetProbeResults = nil
+	deadline = time.Now().Add(2 * time.Second)
+	for len(h.app.relayProbe.series(orig.ID, time.Now().UnixMilli())) != 2 {
+		if time.Now().After(deadline) {
+			t.Fatalf("new exit probe not recorded: %v", h.app.relayProbe.series(orig.ID, time.Now().UnixMilli()))
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	series = h.app.relayProbe.series(orig.ID, time.Now().UnixMilli())
+	if series[0][1] != 7 || series[1][1] != 13 {
+		t.Fatalf("unexpected final probe series: %v", series)
 	}
 }

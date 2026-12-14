@@ -511,9 +511,17 @@ func getSMTP(s *State) (SMTPConfig, error) {
 	err = json.Unmarshal(raw, &c)
 	return c, err
 }
+func smtpStoredBindingValid(c SMTPConfig) bool {
+	if c.SecretBinding == "" {
+		return true
+	}
+	binding, err := smtpCredentialBinding(c)
+	return err == nil && c.SecretBinding == binding
+}
+
 func smtpReady(s *State) bool {
 	c, err := getSMTP(s)
-	return err == nil && boolSetting(s, "smtp") && c.Secret != "" && c.TestedAt > 0
+	return err == nil && boolSetting(s, "smtp") && c.Secret != "" && c.TestedAt > 0 && smtpStoredBindingValid(c)
 }
 
 func (a *App) emailSend(w http.ResponseWriter, r *http.Request) {
@@ -805,7 +813,7 @@ func (a *App) adminSettings(w http.ResponseWriter, r *http.Request) {
 					if e != nil {
 						return e
 					}
-					if config.Host != old.Host || config.Port != old.Port || config.Username != old.Username || config.Sender != old.Sender || config.Encryption != old.Encryption || config.Name != old.Name || config.Secret != old.Secret {
+					if config.Host != old.Host || config.Port != old.Port || config.Username != old.Username || config.Sender != old.Sender || config.Encryption != old.Encryption || config.Name != old.Name || config.Secret != old.Secret || !smtpStoredBindingValid(old) {
 						config.TestedAt = 0
 					} else {
 						config.TestedAt = old.TestedAt
@@ -988,10 +996,13 @@ func (a *App) prepareSMTP(in, old SMTPConfig) (SMTPConfig, error) {
 		in.Name = "MSBOOST"
 	}
 	oldBinding, oldErr := smtpCredentialBinding(old)
-	sameTarget := old.Secret != "" && oldErr == nil && inBinding == oldBinding
+	oldBindingValid := old.SecretBinding == "" || (oldErr == nil && old.SecretBinding == oldBinding)
+	sameTarget := old.Secret != "" && oldBindingValid && oldErr == nil && inBinding == oldBinding
 	if in.Secret == "" {
 		if sameTarget {
 			in.Secret = old.Secret
+		} else if old.Secret != "" && !oldBindingValid {
+			return in, errors.New("当前保存的 SMTP 凭据绑定异常，请重新填写 SMTP 授权码")
 		} else if old.Secret != "" {
 			return in, errors.New("SMTP 主机、端口、加密方式或登录账号已变更，请重新填写 SMTP 授权码")
 		} else {

@@ -283,3 +283,303 @@ func TestBackupTargetCredentialBindingRejectsTargetChangeAndMismatchedUpload(t *
 		t.Fatalf("targets list leaked credentialBinding: %s", string(rawList))
 	}
 }
+
+func TestSMTPCredentialBindingRejectsCorruptedStoredBindingAndPreservesLegacyEmpty(t *testing.T) {
+	a, h := identityFixture(t, true)
+	cookie, csrf := identityLoginAdmin(t, h)
+
+	var mailCalls atomic.Int32
+	var lastSecret string
+	a.mailSender = func(_ context.Context, _ SMTPConfig, secret, _ string, _ EmailMessage) error {
+		mailCalls.Add(1)
+		lastSecret = secret
+		return nil
+	}
+
+	base := map[string]any{
+		"host":       "smtp.example.com",
+		"port":       465,
+		"sender":     "sender@example.com",
+		"name":       "MSBOOST",
+		"encryption": "tls",
+		"secret":     "smtp-secret-one",
+	}
+	identityResponse(t, identityRequest(h, "PUT", "/api/admin/settings", map[string]any{"smtp": true, "smtpConfig": base}, cookie, csrf), 200)
+	identityResponse(t, identityRequest(h, "POST", "/api/admin/smtp/test", map[string]any{}, cookie, csrf), 200)
+
+	// Corrupt stored non-empty SecretBinding while leaving target fields and TestedAt > 0 intact.
+	var sealedSecret string
+	if err := a.Store.Update(func(s *State) error {
+		cfg, err := getSMTP(s)
+		if err != nil {
+			return err
+		}
+		cfg.SecretBinding = "corrupted-binding"
+		sealedSecret = cfg.Secret
+		s.Settings["smtpConfig"] = cfg
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := a.Store.View(func(s *State) error {
+		if smtpReady(s) {
+			t.Fatal("smtpReady returned true with corrupted SecretBinding")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Saving display Name only with empty secret must refuse to rebind corrupted state.
+	nameOnly := map[string]any{
+		"host":       "smtp.example.com",
+		"port":       465,
+		"sender":     "sender@example.com",
+		"name":       "MSBOOST Renamed",
+		"encryption": "tls",
+		"secret":     "",
+	}
+	identityResponse(t, identityRequest(h, "PUT", "/api/admin/settings", map[string]any{"smtpConfig": nameOnly}, cookie, csrf), 400)
+
+	// Both smtp/test with {} and smtp/test with empty secret must not send email or clear corrupted binding.
+	a.rateMu.Lock()
+	clear(a.rates)
+	a.rateMu.Unlock()
+	identityResponse(t, identityRequest(h, "POST", "/api/admin/smtp/test", map[string]any{}, cookie, csrf), 502)
+	identityResponse(t, identityRequest(h, "POST", "/api/admin/smtp/test", map[string]any{"smtpConfig": nameOnly}, cookie, csrf), 400)
+	if mailCalls.Load() != 1 {
+		t.Fatalf("mailSender called on corrupted SecretBinding: calls=%d", mailCalls.Load())
+	}
+	if err := a.Store.View(func(s *State) error {
+		cfg, err := getSMTP(s)
+		if err != nil {
+			return err
+		}
+		if cfg.SecretBinding != "corrupted-binding" || cfg.Secret != sealedSecret || cfg.TestedAt == 0 {
+			t.Fatalf("rejected update mutated stored SMTP config: %+v", cfg)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Re-supplying secret repairs SecretBinding, resets TestedAt to 0, and allows testing again.
+	repaired := map[string]any{
+		"host":       "smtp.example.com",
+		"port":       465,
+		"sender":     "sender@example.com",
+		"name":       "MSBOOST Renamed",
+		"encryption": "tls",
+		"secret":     "smtp-secret-fixed",
+	}
+	identityResponse(t, identityRequest(h, "PUT", "/api/admin/settings", map[string]any{"smtpConfig": repaired}, cookie, csrf), 200)
+	if err := a.Store.View(func(s *State) error {
+		cfg, err := getSMTP(s)
+		if err != nil {
+			return err
+		}
+		wantBinding, err := smtpCredentialBinding(cfg)
+		if err != nil {
+			return err
+		}
+		if cfg.SecretBinding != wantBinding || cfg.TestedAt != 0 || smtpReady(s) {
+			t.Fatalf("re-supplied secret did not reset TestedAt or bind properly: %+v", cfg)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	a.rateMu.Lock()
+	clear(a.rates)
+	a.rateMu.Unlock()
+	identityResponse(t, identityRequest(h, "POST", "/api/admin/smtp/test", map[string]any{}, cookie, csrf), 200)
+	if lastSecret != "smtp-secret-fixed" {
+		t.Fatalf("expected repaired secret on test delivery, got %q", lastSecret)
+	}
+	if err := a.Store.View(func(s *State) error {
+		if !smtpReady(s) {
+			t.Fatal("smtpReady false after test of repaired SMTP config")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Legacy record without SecretBinding keeps TestedAt & Secret on same-field save (and reuses Secret on Name change), backfilling binding.
+	if err := a.Store.Update(func(s *State) error {
+		cfg, err := getSMTP(s)
+		if err != nil {
+			return err
+		}
+		cfg.SecretBinding = ""
+		sealedSecret = cfg.Secret
+		s.Settings["smtpConfig"] = cfg
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Store.View(func(s *State) error {
+		if !smtpReady(s) {
+			t.Fatal("legacy empty SecretBinding record rejected by smtpReady")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	sameLegacy := map[string]any{
+		"host":       "smtp.example.com",
+		"port":       465,
+		"sender":     "sender@example.com",
+		"name":       "MSBOOST Renamed",
+		"encryption": "tls",
+		"secret":     "",
+	}
+	identityResponse(t, identityRequest(h, "PUT", "/api/admin/settings", map[string]any{"smtpConfig": sameLegacy}, cookie, csrf), 200)
+	if err := a.Store.View(func(s *State) error {
+		cfg, err := getSMTP(s)
+		if err != nil {
+			return err
+		}
+		wantBinding, err := smtpCredentialBinding(cfg)
+		if err != nil {
+			return err
+		}
+		if cfg.Secret != sealedSecret || cfg.SecretBinding != wantBinding || !smtpReady(s) {
+			t.Fatalf("legacy same-field save did not reuse secret & backfill binding cleanly: %+v", cfg)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Reset SecretBinding="" and verify Name-only edit on legacy record also reuses Secret & backfills binding.
+	if err := a.Store.Update(func(s *State) error {
+		cfg, _ := getSMTP(s)
+		cfg.SecretBinding = ""
+		s.Settings["smtpConfig"] = cfg
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	nameLegacy := map[string]any{
+		"host":       "smtp.example.com",
+		"port":       465,
+		"sender":     "sender@example.com",
+		"name":       "MSBOOST Legacy",
+		"encryption": "tls",
+		"secret":     "",
+	}
+	identityResponse(t, identityRequest(h, "PUT", "/api/admin/settings", map[string]any{"smtpConfig": nameLegacy}, cookie, csrf), 200)
+	if err := a.Store.View(func(s *State) error {
+		cfg, err := getSMTP(s)
+		if err != nil {
+			return err
+		}
+		wantBinding, err := smtpCredentialBinding(cfg)
+		if err != nil {
+			return err
+		}
+		if cfg.Secret != sealedSecret || cfg.SecretBinding != wantBinding {
+			t.Fatalf("legacy name edit did not reuse secret & backfill binding cleanly: %+v", cfg)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	targetChangeLegacy := map[string]any{
+		"host":       "other-smtp.example.com",
+		"port":       465,
+		"sender":     "sender@example.com",
+		"name":       "MSBOOST Legacy",
+		"encryption": "tls",
+		"secret":     "",
+	}
+	identityResponse(t, identityRequest(h, "PUT", "/api/admin/settings", map[string]any{"smtpConfig": targetChangeLegacy}, cookie, csrf), 400)
+}
+
+func TestBackupTargetCredentialBindingRejectsCorruptedStoredBindingAndPreservesLegacyEmpty(t *testing.T) {
+	a, identity := identityFixture(t, true)
+	cookie, csrf := identityLoginAdmin(t, identity)
+	mux := http.NewServeMux()
+	b := NewBackupService(a)
+	b.Register(mux)
+	h := a.Authenticate(mux)
+
+	_, signer := backupTestKey(t)
+	fp := ssh.FingerprintSHA256(signer.PublicKey())
+	created := identityResponse(t, identityRequest(h, "POST", "/api/admin/backup-targets", BackupTarget{
+		Name:        "Primary SFTP",
+		Host:        "8.8.8.8",
+		Port:        22,
+		User:        "backup",
+		Path:        "/srv/backup-a",
+		Fingerprint: fp,
+		AuthMode:    "password",
+		Password:    "sftp-secret-1",
+		Enabled:     true,
+	}, cookie, csrf), 200)
+	id := created["id"].(string)
+
+	// Mark tested=passed AND corrupt CredentialBinding.
+	var origSealed string
+	if err := a.Store.Update(func(s *State) error {
+		doc, ok := LoadDoc[BackupTarget](s, "backup_targets", id)
+		if !ok {
+			return errors.New("missing target")
+		}
+		origSealed = doc.SealedPassword
+		doc.TestedAt = time.Now().UnixMilli()
+		doc.TestStatus = "passed"
+		doc.CredentialBinding = "corrupted-binding"
+		return SaveDoc(s, "backup_targets", id, doc)
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Renaming target with empty Password must fail 400 and leave corrupted binding & sealed password intact.
+	cur := backupStoredTarget(t, a, id)
+	nameEdit := cur
+	nameEdit.Password, nameEdit.SealedPassword, nameEdit.CredentialBinding = "", "", ""
+	nameEdit.Name = "Renamed Corrupted SFTP"
+	identityResponse(t, identityRequest(h, "PUT", "/api/admin/backup-targets/"+id, nameEdit, cookie, csrf), 400)
+	afterRejected := backupStoredTarget(t, a, id)
+	if afterRejected.SealedPassword != origSealed || afterRejected.CredentialBinding != "corrupted-binding" || afterRejected.TestStatus != "passed" || afterRejected.TestedAt == 0 {
+		t.Fatalf("rejected rename altered corrupted backup target: %+v", afterRejected)
+	}
+
+	// Re-supplying Password with same target repairs CredentialBinding and resets TestedAt / TestStatus.
+	repair := cur
+	repair.SealedPassword, repair.CredentialBinding = "", ""
+	repair.Password = "sftp-secret-fixed"
+	identityResponse(t, identityRequest(h, "PUT", "/api/admin/backup-targets/"+id, repair, cookie, csrf), 200)
+	repaired := backupStoredTarget(t, a, id)
+	if repaired.CredentialBinding != backupCredentialBinding(repaired) || repaired.TestStatus != "untested" || repaired.TestedAt != 0 || repaired.SealedPassword == origSealed {
+		t.Fatalf("repaired backup target did not reset test status or rebind cleanly: %+v", repaired)
+	}
+
+	// Legacy target without CredentialBinding keeps reusable credential + passed status across rename and backfills binding.
+	if err := a.Store.Update(func(s *State) error {
+		doc, _ := LoadDoc[BackupTarget](s, "backup_targets", id)
+		doc.CredentialBinding = ""
+		doc.TestedAt = time.Now().UnixMilli()
+		doc.TestStatus = "passed"
+		return SaveDoc(s, "backup_targets", id, doc)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	legacy := backupStoredTarget(t, a, id)
+	legacyRename := legacy
+	legacyRename.Password, legacyRename.SealedPassword, legacyRename.CredentialBinding = "", "", ""
+	legacyRename.Name = "Legacy Renamed SFTP"
+	identityResponse(t, identityRequest(h, "PUT", "/api/admin/backup-targets/"+id, legacyRename, cookie, csrf), 200)
+	afterLegacy := backupStoredTarget(t, a, id)
+	if afterLegacy.SealedPassword != legacy.SealedPassword || afterLegacy.CredentialBinding != backupCredentialBinding(afterLegacy) || afterLegacy.TestStatus != "passed" || afterLegacy.TestedAt == 0 {
+		t.Fatalf("legacy backup target rename did not preserve secret/test status or backfill binding: %+v", afterLegacy)
+	}
+
+	// Target mutation on legacy record without CredentialBinding still requires credential.
+	legacyHostChange := afterLegacy
+	legacyHostChange.Password, legacyHostChange.SealedPassword, legacyHostChange.CredentialBinding = "", "", ""
+	legacyHostChange.Host = "8.8.4.4"
+	identityResponse(t, identityRequest(h, "PUT", "/api/admin/backup-targets/"+id, legacyHostChange, cookie, csrf), 400)
+}

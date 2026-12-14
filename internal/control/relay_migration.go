@@ -398,12 +398,8 @@ func (a *App) relayPlanRuleChange(s *State, rule UserRule, route Route, opts rel
 					change.ProtocolSwitch = true
 					seg.Runtime.Protocol = stages[i].Protocol
 					if stages[i].Protocol == "tls" {
-						expires, err := a.relayIssueSegmentTLS(seg, seg.effectiveRuleID(rule.ID))
-						if err != nil {
+						if _, err := a.relayIssueSegmentTLS(seg, seg.effectiveRuleID(rule.ID)); err != nil {
 							return change, err
-						}
-						if out.TLSExpiresAt == 0 || expires < out.TLSExpiresAt {
-							out.TLSExpiresAt = expires
 						}
 					} else {
 						seg.Runtime.TLSCertificate, seg.Runtime.TLSPrivateKey, seg.SealedTLSKey = "", "", ""
@@ -430,12 +426,8 @@ func (a *App) relayPlanRuleChange(s *State, rule UserRule, route Route, opts rel
 			deploy := commerceID()
 			*seg = RelaySegment{AgentID: sl.agentID, DeployID: deploy, AckState: "pending", Runtime: relayruntime.Rule{ID: deploy, Version: out.Version, ListenPort: port, Protocol: stages[i].Protocol, RateMbps: rate, Billing: sl.billing, EntitlementVersion: out.EntitlementVersion, UDP: out.UDP == "on"}}
 			if stages[i].Protocol == "tls" {
-				expires, err := a.relayIssueSegmentTLS(seg, deploy)
-				if err != nil {
+				if _, err := a.relayIssueSegmentTLS(seg, deploy); err != nil {
 					return change, err
-				}
-				if out.TLSExpiresAt == 0 || expires < out.TLSExpiresAt {
-					out.TLSExpiresAt = expires
 				}
 			}
 			isNew[seg] = true
@@ -868,6 +860,7 @@ func relayAbandonMigration(rule *UserRule, now int64, reason string, restore boo
 		}
 	}
 	rule.Migration = nil
+	rule.TLSExpiresAt = relayRecomputeTLSExpiresAt(rule.Segments)
 }
 
 // relayCutoverWait is what "U has switched" means: U applied a command issued

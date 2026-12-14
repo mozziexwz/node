@@ -254,7 +254,8 @@ func (b *BackupService) saveTarget(w http.ResponseWriter, r *http.Request) {
 		}
 		// Encrypted values from the request are never accepted as credentials.
 		v.SealedKey, v.SealedPassword, v.CredentialBinding = "", "", ""
-		sameCredentialTarget := exists && backupCredentialBinding(old) == backupCredentialBinding(v)
+		oldBindingValid := exists && backupStoredBindingValid(old)
+		sameCredentialTarget := oldBindingValid && backupCredentialBinding(old) == backupCredentialBinding(v)
 		switch v.AuthMode {
 		case "private_key":
 			if v.Password != "" {
@@ -276,6 +277,9 @@ func (b *BackupService) saveTarget(w http.ResponseWriter, r *http.Request) {
 				v.SealedKey = old.SealedKey
 			}
 			if v.SealedKey == "" {
+				if exists && !oldBindingValid {
+					return errors.New("当前保存的备份凭据绑定异常，请重新填写备份专用 SSH 私钥")
+				}
 				if exists && !sameCredentialTarget {
 					return errors.New("SFTP 主机、端口、用户名、主机指纹或认证方式已变更，请重新填写备份专用 SSH 私钥")
 				}
@@ -298,6 +302,9 @@ func (b *BackupService) saveTarget(w http.ResponseWriter, r *http.Request) {
 				v.SealedPassword = old.SealedPassword
 			}
 			if v.SealedPassword == "" {
+				if exists && !oldBindingValid {
+					return errors.New("当前保存的备份凭据绑定异常，请重新填写 SSH 密码")
+				}
 				if exists && !sameCredentialTarget {
 					return errors.New("SFTP 主机、端口、用户名、主机指纹或认证方式已变更，请重新填写 SSH 密码")
 				}
@@ -307,7 +314,7 @@ func (b *BackupService) saveTarget(w http.ResponseWriter, r *http.Request) {
 		v.PrivateKey, v.Password = "", ""
 		v.CredentialBinding = backupCredentialBinding(v)
 		v.TestedAt, v.TestStatus = 0, "untested"
-		if exists && backupTargetIdentity(v) == backupTargetIdentity(old) {
+		if oldBindingValid && backupTargetIdentity(v) == backupTargetIdentity(old) {
 			v.TestedAt, v.TestStatus = old.TestedAt, old.TestStatus
 		}
 		return SaveDoc(s, "backup_targets", v.ID, v)
@@ -317,6 +324,10 @@ func (b *BackupService) saveTarget(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	WriteJSON(w, 200, publicBackupTarget(v))
+}
+
+func backupStoredBindingValid(t BackupTarget) bool {
+	return t.CredentialBinding == "" || t.CredentialBinding == backupCredentialBinding(t)
 }
 
 func backupCredentialBinding(t BackupTarget) string {

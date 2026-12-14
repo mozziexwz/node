@@ -83,7 +83,7 @@ type probeSample struct {
 }
 
 type relayProbeTarget struct {
-	ruleID, deployID, agentID, target string
+	docKey, ruleID, deployID, agentID, target string
 }
 
 type relayProbeMonitor struct {
@@ -267,7 +267,7 @@ func relayProbeTargetFor(s *State, rule UserRule, now int64) (relayProbeTarget, 
 			}
 			return none, "waiting"
 		}
-		return relayProbeTarget{ruleID: rule.ID, deployID: segment.effectiveRuleID(rule.ID), agentID: exitID, target: target}, "active"
+		return relayProbeTarget{docKey: rule.UserID + ":" + rule.RouteID, ruleID: rule.ID, deployID: segment.effectiveRuleID(rule.ID), agentID: exitID, target: target}, "active"
 	}
 	return none, "waiting"
 }
@@ -371,6 +371,25 @@ func (a *App) relayProbeTick(ctx context.Context, now time.Time) {
 	}
 }
 
+func (a *App) relayProbeTargetCurrent(target relayProbeTarget, now int64) bool {
+	current := false
+	if err := a.Store.View(func(s *State) error {
+		if !relayProbeSettings(s).Enabled {
+			return nil
+		}
+		rule, ok := LoadDoc[UserRule](s, "user_rules", target.docKey)
+		if !ok || rule.ID != target.ruleID {
+			return nil
+		}
+		live, state := relayProbeTargetFor(s, rule, now)
+		current = state == "active" && live.ruleID == target.ruleID && live.deployID == target.deployID && live.agentID == target.agentID && live.target == target.target
+		return nil
+	}); err != nil {
+		return false
+	}
+	return current
+}
+
 func (a *App) relayProbeWait(ctx context.Context, target relayProbeTarget, job *relayDiagnosticJob) {
 	defer a.relayWorkWG.Done()
 	timer := time.NewTimer(time.Until(job.expires))
@@ -386,12 +405,16 @@ func (a *App) relayProbeWait(ctx context.Context, target relayProbeTarget, job *
 	}
 	a.relayDiagnostics.end(job.id)
 	now := time.Now().UnixMilli()
+	accept := answered && (report.Status == "success" || report.Status == "failed") && a.relayProbeTargetCurrent(target, now)
 	m := &a.relayProbe
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	delete(m.busy, target.ruleID)
 	if !answered {
 		m.agentAt[target.agentID] = max(m.agentAt[target.agentID], now+relayProbeAgentRest.Milliseconds())
+		return
+	}
+	if !accept {
 		return
 	}
 	// "unavailable" means the node is not running this rule right now; that
