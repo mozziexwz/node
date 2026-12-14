@@ -22,6 +22,7 @@ type RelayRecoveryDifference struct {
 	DatabaseGeneration int64  `json:"databaseGeneration"`
 }
 type RelayRecoveryReport struct {
+	reconnectDigest   string
 	AgentID           string                    `json:"agentId"`
 	RecoveryID        string                    `json:"recoveryId"`
 	Fingerprint       string                    `json:"fingerprint"`
@@ -201,6 +202,14 @@ func (a *App) relayRecoveryReportWithIndex(s *State, snapshot relayruntime.V2Rec
 }
 
 func (a *App) prepareRelayRecovery(input RelayRecoveryRequest, now int64) (plan relayruntime.V2RecoveryPlan, err error) {
+	return a.prepareRecoveryChecked(input, now, false, "")
+}
+
+var errReconnectReview = errors.New("恢复条件已变化，请重新核对后确认")
+
+// A resumed wizard may only replay an already committed plan. Only a
+// freshly reviewed decision can authorize a new plan and enable routes.
+func (a *App) prepareRecoveryChecked(input RelayRecoveryRequest, now int64, wizard bool, review string) (plan relayruntime.V2RecoveryPlan, err error) {
 	if now <= 0 || input.Confirmation != "OLD_CONTROL_ISOLATED "+input.Snapshot.RecoveryID || input.Fingerprint != recoveryDigest(input.Snapshot) || !relayRecoveryOrigin(a.Config.PublicURL) {
 		return plan, errRelayRecovery
 	}
@@ -234,6 +243,9 @@ func (a *App) prepareRelayRecovery(input RelayRecoveryRequest, now int64) (plan 
 				return errRelayRecovery
 			}
 		}
+		if wizard && review == "" {
+			return errReconnectReview
+		}
 		ownerIdx, err := buildRelayRecoveryOwnerIndex(s)
 		if err != nil {
 			return err
@@ -259,6 +271,31 @@ func (a *App) prepareRelayRecovery(input RelayRecoveryRequest, now int64) (plan 
 			return errRelayRecovery
 		}
 		agent, _ := LoadDoc[RelayAgent](s, "relay_agents", input.Snapshot.AgentID)
+		if wizard {
+			if agent.ReconcileState != "recovery_required" {
+				return errRelayRecovery
+			}
+			fresh, routes, e := a.reviewReconnect(s, agent, input.Snapshot, now, ownerIdx)
+			if e != nil || fresh.reconnectDigest != review {
+				return errReconnectReview
+			}
+			for _, diff := range fresh.Differences {
+				if diff.Difference == "ambiguous_rule_owner" || diff.CanAdopt != (decisions[diff.RuleID] == "adopt") {
+					return errReconnectReview
+				}
+			}
+			agent.Enabled = true
+			for _, id := range routes {
+				route, ok := LoadDoc[Route](s, "routes", id)
+				if !ok {
+					return errRelayRecovery
+				}
+				route.Enabled = true
+				if e := SaveDoc(s, "routes", id, route); e != nil {
+					return e
+				}
+			}
+		}
 		// An archived node is retired: issuing it a new recovery token would
 		// bring it back without the explicit restore its archive requires.
 		if agent.Archived {

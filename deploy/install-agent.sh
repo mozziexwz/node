@@ -181,7 +181,7 @@ relay_fresh_state_manifest_at() (
     name=${entry##*/}
     [[ ! -L $entry ]] || return 1
     case $name in
-      relay-token.json|relay-enrollment.json|relay-v2-state.json|relay-health.json|relay-v2.lock|traffic-v2-journal.json|traffic-journal.json)
+      relay-token.json|relay-enrollment.json|relay-v2-state.json|relay-v2-continuity.json|relay-health.json|relay-v2.lock|traffic-v2-journal.json|traffic-journal.json)
         [[ -f $entry && $(stat -c %h -- "$entry") == 1 ]] || return 1 ;;
       recovery.sock) [[ -S $entry ]] || return 1 ;;
       rule-*.json)

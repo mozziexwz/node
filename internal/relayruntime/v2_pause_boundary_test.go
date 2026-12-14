@@ -69,6 +69,57 @@ func v2ColdRestart(t *testing.T, cfg Config, recoveryRequired bool) (*runtimeSta
 	return cold, ctx
 }
 
+func TestContinuousOfflineFallback(t *testing.T) {
+	for _, recovery := range []bool{false, true} {
+		for _, skip := range []bool{false, true} {
+			s, ctx, target := v2TestFixture(t)
+			first := v2TestCommand(t, "continuous-rule-v2", target)
+			req, resp := v2TestResponse(s, []V2Command{first})
+			if err := s.applyV2Response(ctx, req, resp); err != nil {
+				t.Fatal(err)
+			}
+			v2WaitState(t, s, ctx, first.RuleID, "ready")
+			bin := s.cfg.GostBinary
+			s.cfg.GostBinary = filepath.Join(t.TempDir(), "nonexistent")
+			for n := 2; n <= 4; n++ {
+				if skip && n == 3 {
+					continue
+				}
+				cmd := v2TestCommand(t, first.RuleID, target)
+				cmd.CommandID = first.RuleID + "-cmd-" + strconv.Itoa(n)
+				cmd.Generation = int64(n)
+				req, resp = v2TestResponse(s, []V2Command{cmd})
+				if err := s.applyV2Response(ctx, req, resp); err != nil {
+					t.Fatal(err)
+				}
+				if n == 2 {
+					v2WaitState(t, s, ctx, first.RuleID, "failed")
+				}
+				row := s.v2.disk.Records[first.RuleID]
+				if row.Command.Generation != int64(n) || row.LastApplied == nil || row.LastApplied.Generation != 1 {
+					t.Fatal("intent not retained")
+				}
+			}
+			s.cfg.GostBinary = bin
+			stopAllProcesses(t, s)
+			cold, _ := v2ColdRestart(t, s.cfg, recovery)
+			cold.mu.Lock()
+			p := cold.processes[first.RuleID]
+			cold.mu.Unlock()
+			if (p == nil) != skip {
+				t.Fatalf("recovery=%v skipped generation=%v running=%v", recovery, skip, p != nil)
+			}
+			if !skip {
+				if p.rule.ListenPort != first.Rule.ListenPort || p.v2BillingPeriod != first.BillingPeriodID {
+					t.Fatal("wrong fallback")
+				}
+				c := v2Connect(t, first)
+				c.Close()
+			}
+			stopAllProcesses(t, cold)
+		}
+	}
+}
 func stopAllProcesses(t *testing.T, s *runtimeState) {
 	t.Helper()
 	s.mu.Lock()

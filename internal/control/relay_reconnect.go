@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"net"
 	"os"
 	"path/filepath"
@@ -168,6 +169,11 @@ func reconnectSelections(report RelayRecoveryReport, choose func(RelayRecoveryDi
 	if len(report.MissingOnNode) > 0 {
 		return nil, errors.New("面板记录的部分中转不在此节点中；需先核对节点磁盘或原节点，不能推定这些中转已经停止")
 	}
+	for _, row := range report.Differences {
+		if row.Difference == "ambiguous_rule_owner" {
+			return nil, errors.New("中转归属重复，请核对规则后重新恢复；未停止任何中转")
+		}
+	}
 	out := []RelayRecoverySelection{}
 	for _, row := range report.Differences {
 		action := "adopt"
@@ -191,12 +197,19 @@ func (a *App) evaluateReconnectReport(s *State, agent RelayAgent, snapshot relay
 	if err != nil {
 		return RelayRecoveryReport{}, nil, err
 	}
+	return a.reviewReconnect(s, agent, snapshot, now, ownerIdx)
+}
+func (a *App) reviewReconnect(s *State, agent RelayAgent, snapshot relayruntime.V2RecoverySnapshot, now int64, ownerIdx relayRecoveryOwnerIndex) (RelayRecoveryReport, []string, error) {
 	report, e := a.relayRecoveryReportWithIndex(s, snapshot, ownerIdx)
 	if e != nil {
 		return report, nil, e
 	}
-	// Store.View loads a detached transaction snapshot. Restore only
-	// previously enabled routes in this in-memory policy simulation.
+	// Simulate route activation without changing the transaction's real routes.
+	shadow := *s
+	shadow.Docs = maps.Clone(s.Docs)
+	shadow.Docs["routes"] = maps.Clone(s.Docs["routes"])
+	s = &shadow
+	var evidence []any
 	for _, route := range ListDocs[Route](s, "routes") {
 		prior, _ := LoadDoc[map[string]bool](s, "relay_recovery_route_states", route.ID)
 		route.Enabled = route.Enabled || prior["enabled"]
@@ -209,12 +222,15 @@ func (a *App) evaluateReconnectReport(s *State, agent RelayAgent, snapshot relay
 	for i := range report.Differences {
 		d := &report.Differences[i]
 		cmd, _ := LoadDoc[RelayV2Command](s, "relay_v2_commands", agent.ID+":"+d.RuleID)
-		if !d.CanAdopt || cmd.Action != "upsert" {
-			continue
-		}
 		owner, found, ambiguous := ownerIdx.find(agent.ID, d.RuleID)
 		if ambiguous {
-			return report, nil, errRelayRecovery
+			d.CanAdopt = false
+			d.Difference = "ambiguous_rule_owner"
+			continue
+		}
+		evidence = append(evidence, []any{cmd.CommandID, cmd.RuntimeHash, owner.docKey, owner.rule.ID, owner.rule.Version, owner.role})
+		if !d.CanAdopt || cmd.Action != "upsert" {
+			continue
 		}
 		if !found {
 			d.CanAdopt = false
@@ -236,6 +252,7 @@ func (a *App) evaluateReconnectReport(s *State, agent RelayAgent, snapshot relay
 			routes = append(routes, owner.rule.RouteID)
 		}
 	}
+	report.reconnectDigest = recoveryDigest([]any{report, evidence, routes, a.Config.PublicURL})
 	return report, routes, nil
 }
 
@@ -331,6 +348,25 @@ func (a *App) reconnectOne(agent RelayAgent, directory string, ui reconnectPromp
 	if err != nil || uid != 0 {
 		return errors.New("节点工作目录不是 root 所有")
 	}
+	if cp.Request != nil && cp.Request.Snapshot.AgentID != agent.ID {
+		return errRelayRecovery
+	}
+	var review string
+	if cp.Request != nil {
+		// If the previous attempt never committed, its STOP choices are obsolete.
+		if err := a.Store.View(func(s *State) error {
+			p, ok := LoadDoc[relayRecoveryPrepared](s, "relay_v2_recovery_prepared", agent.ID)
+			input := *cp.Request
+			input.Review = nil
+			if !ok || p.FinalizedAt != 0 || p.RequestHash != recoveryDigest(input) {
+				cp.Request = nil
+				cp.Routes = nil
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+	}
 	if cp.Request == nil {
 		ui.Print("正在核对节点身份和正在运行的中转…\n")
 		if _, checkErr := sf.Lstat(cp.RemoteDir + "/snapshot.json"); os.IsNotExist(checkErr) {
@@ -357,7 +393,8 @@ func (a *App) reconnectOne(agent RelayAgent, directory string, ui reconnectPromp
 		}); err != nil {
 			return errRelayRecovery
 		}
-		cp.Routes = append(cp.Routes, routes...)
+		review = report.reconnectDigest
+		cp.Routes = routes
 		decisions, err := reconnectSelections(report, func(row RelayRecoveryDifference) (string, error) {
 			ui.Print("中转 %s 的配置或当前使用资格不符，不能直接恢复。保留现状请选择退出；停止这条中转会断开其连接。\n", row.RuleID)
 			answer, e := ui.Read("明确停止这条差异中转？输入 STOP，其余退出：", false)
@@ -385,28 +422,10 @@ func (a *App) reconnectOne(agent RelayAgent, directory string, ui reconnectPromp
 			return errors.New("无法保存本次确认，未提交恢复")
 		}
 	}
-	if err = a.Store.Update(func(s *State) error {
-		v, ok := LoadDoc[RelayAgent](s, "relay_agents", agent.ID)
-		if !ok || !boolSetting(s, "maintenance") || v.ReconcileState != "recovery_required" {
-			return errRelayRecovery
-		}
-		v.Enabled = true
-		for _, id := range cp.Routes {
-			route, ok := LoadDoc[Route](s, "routes", id)
-			prior, _ := LoadDoc[map[string]bool](s, "relay_recovery_route_states", id)
-			if !ok || !route.Enabled && !prior["enabled"] {
-				return errRelayRecovery
-			}
-			route.Enabled = true
-			if e := SaveDoc(s, "routes", id, route); e != nil {
-				return e
-			}
-		}
-		return SaveDoc(s, "relay_agents", v.ID, v)
-	}); err != nil {
+	plan, err := a.prepareRecoveryChecked(*cp.Request, time.Now().UnixMilli(), true, review)
+	if errors.Is(err, errReconnectReview) {
 		return err
 	}
-	plan, err := a.prepareRelayRecovery(*cp.Request, time.Now().UnixMilli())
 	if err != nil {
 		return errRelayRecovery
 	}

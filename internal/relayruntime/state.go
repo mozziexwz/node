@@ -2,6 +2,8 @@ package relayruntime
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -17,6 +19,7 @@ const maxV2Records = 4096
 const maxV2StateBytes = 32 << 20
 
 type v2Record struct {
+	continuous  bool       // derived only from local, generation-bound evidence
 	Command     V2Command  `json:"command"`
 	State       string     `json:"state"`
 	LastApplied *V2Command `json:"lastApplied,omitempty"`
@@ -243,6 +246,10 @@ func loadV2State(cfg Config, agentID string) (v2DiskState, error) {
 	if err := validateV2RecoveryCheckpoint(state); err != nil {
 		return state, err
 	}
+	var proofs map[string]string
+	if err := readV2PrivateJSON(filepath.Join(cfg.StateDir, v2ContinuityFile), &proofs); err != nil {
+		proofs = nil
+	}
 	seenCommands := map[string]bool{}
 	for id, record := range state.Records {
 		if id != record.Command.RuleID || validateV2Command(record.Command) != nil {
@@ -267,9 +274,32 @@ func loadV2State(cfg Config, agentID string) (v2DiskState, error) {
 		if record.State == "ready" && (record.LastApplied == nil || !sameV2Command(record.Command, *record.LastApplied)) {
 			return state, errors.New("cached ready status does not match applied configuration")
 		}
+		if proof := proofs[id]; proof != "" && record.LastApplied != nil && v2RunningAction(record.Command.Action) && proof == continuityDigest(state, record) {
+			record.continuous = true
+			state.Records[id] = record
+		}
 		if record.State == "stopped" && v2RunningAction(record.Command.Action) {
 			return state, errors.New("cached stop status has no stop command")
 		}
 	}
 	return state, nil
+}
+
+// Keep the strict v2 state schema readable on rollback. An absent or stale
+// companion can only prevent fallback, never authorize a different intent.
+const v2ContinuityFile = "relay-v2-continuity.json"
+
+func continuityDigest(d v2DiskState, r v2Record) string {
+	raw, _ := json.Marshal([]any{d.AgentID, d.ServerURL, d.ControlEpoch, r.LastApplied, r.Command})
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])
+}
+func persistContinuity(dir string, d v2DiskState) error {
+	proofs := map[string]string{}
+	for id, r := range d.Records {
+		if r.continuous && r.LastApplied != nil && r.Command.Generation-r.LastApplied.Generation > 1 {
+			proofs[id] = continuityDigest(d, r)
+		}
+	}
+	return writeV2PrivateJSON(filepath.Join(dir, v2ContinuityFile), proofs)
 }

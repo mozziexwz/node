@@ -165,6 +165,7 @@ func (s *runtimeState) applyV2Response(ctx context.Context, request V2SyncReques
 	for id, record := range s.v2.disk.Records {
 		next.Records[id] = record
 	}
+	newProof := false
 	seenRules, seenCommands := map[string]bool{}, map[string]bool{}
 	for _, raw := range response.Commands {
 		command := normalizedV2Command(raw)
@@ -215,7 +216,9 @@ func (s *runtimeState) applyV2Response(ctx context.Context, request V2SyncReques
 		if !v2RunningAction(command.Action) || (exists && !v2RunningAction(previous.Command.Action)) {
 			lastApplied = nil
 		}
-		next.Records[command.RuleID] = v2Record{Command: command, State: "persisted", LastApplied: lastApplied}
+		continuous := lastApplied != nil && command.Generation-lastApplied.Generation > 1 && command.Generation == previous.Command.Generation+1 && v2FrozenLastAppliedTrustworthy(previous)
+		newProof = newProof || continuous
+		next.Records[command.RuleID] = v2Record{Command: command, State: "persisted", LastApplied: lastApplied, continuous: continuous}
 	}
 	next.ControlEpoch, next.Revision = response.ControlEpoch, response.Revision
 	if next.RecoveryRequired && next.Recovery != nil && next.Recovery.PlanSequence > 0 && !next.Recovery.HasHolds && response.Status == "ready" && len(response.Commands) == 0 {
@@ -230,6 +233,11 @@ func (s *runtimeState) applyV2Response(ctx context.Context, request V2SyncReques
 		return errors.New("v2 intent persistence unavailable")
 	}
 	s.v2.disk = next
+	if newProof {
+		if err := persistContinuity(s.cfg.StateDir, next); err != nil {
+			log.Printf("relay v2 continuity evidence unavailable; offline restart of unconfirmed updates may be held")
+		}
+	}
 	s.v2.cacheOnly = false
 	if err := s.reconcileV2Locked(ctx); err != nil {
 		return err
@@ -459,7 +467,7 @@ func v2FrozenLastAppliedTrustworthy(record v2Record) bool {
 	if record.Command.Generation == record.LastApplied.Generation {
 		return sameV2Command(record.Command, *record.LastApplied)
 	}
-	return record.Command.Generation == record.LastApplied.Generation+1
+	return record.continuous || record.Command.Generation == record.LastApplied.Generation+1
 }
 
 func (s *runtimeState) v2Request(instanceID string) V2SyncRequest {

@@ -98,7 +98,7 @@ scan_state() {
     name=${p##*/}
     [[ ! -L $p ]] || return 1
     case $name in
-      relay-token.json|relay-enrollment.json|relay-v2-state.json|relay-health.json|relay-v2.lock|traffic-v2-journal.json|traffic-journal.json) [[ -f $p && $(stat -c %h "$p") == 1 ]] || return 1 ;;
+      relay-token.json|relay-enrollment.json|relay-v2-state.json|relay-v2-continuity.json|relay-health.json|relay-v2.lock|traffic-v2-journal.json|traffic-journal.json) [[ -f $p && $(stat -c %h "$p") == 1 ]] || return 1 ;;
       rule-*.json) [[ $name =~ ^rule-[a-f0-9]{48}\.json$ && -f $p && $(stat -c %h "$p") == 1 ]] || return 1 ;;
       .msboost-*|.relay-v2-*) [[ $name =~ ^\.(msboost|relay-v2)-[0-9]+$ && -f $p && $(stat -c %h "$p") == 1 ]] || return 1 ;;
       # TLS files of a running multi-hop TLS rule (relayruntime tls.go).

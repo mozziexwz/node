@@ -33,7 +33,7 @@ relay_uninstall_state_manifest() (
     name=${entry##*/}
     [[ ! -L $entry ]] || return 1
     case $name in
-      relay-token.json|relay-enrollment.json|relay-v2-state.json|relay-health.json|relay-v2.lock|traffic-v2-journal.json|traffic-journal.json)
+      relay-token.json|relay-enrollment.json|relay-v2-state.json|relay-v2-continuity.json|relay-health.json|relay-v2.lock|traffic-v2-journal.json|traffic-journal.json)
         relay_uninstall_regular "$entry" || return 1 ;;
       .msboost-*|.relay-v2-*)
         [[ $name =~ ^\.(msboost|relay-v2)-[0-9]+$ ]] && relay_uninstall_regular "$entry" || return 1 ;;
