@@ -42,72 +42,157 @@ func (b *BackupService) deleteBackup(w http.ResponseWriter, r *http.Request) {
 	WriteJSON(w, 200, map[string]any{"ok": true, "scope": "local", "message": "本机副本已删除，历史记录和远程副本保留。已删除的本机文件不能从本站撤销。"})
 }
 
-// The caller holds b.mu, excluding backup creation/restore/retention. Rename
-// first so a database failure can restore the exact file; never remove it until
-// the metadata transaction has committed.
+// A single pass validates copies outside the shared store mutex. Only
+// metadata and file identities are checked again during the short commit.
+type backupReview struct {
+	records []BackupRecord
+	plan    BackupPlan
+	digest  string
+	files   map[string]os.FileInfo
+	valid   map[string]bool
+}
+
+var errBackupChanged = errors.New("备份清单、保留策略或文件已变化，请重新检查")
+
+func backupInventory(s *State) string {
+	return recoveryDigest([]any{s.Docs["backups"], s.Docs["backup_plans"]["default"]})
+}
+func (b *BackupService) localPath(id string) string {
+	return filepath.Join(b.app.Config.DataDir, "backups", id+".msb")
+}
+func sameBackupFile(file string, old os.FileInfo) bool {
+	info, e := os.Lstat(file)
+	if old == nil {
+		return os.IsNotExist(e)
+	}
+	return e == nil && info.Mode() == old.Mode() && info.Size() == old.Size() && info.ModTime().Equal(old.ModTime()) && os.SameFile(info, old)
+}
+func (b *BackupService) reviewCopies(verify func(BackupRecord) bool) (*backupReview, error) {
+	r := &backupReview{files: map[string]os.FileInfo{}, valid: map[string]bool{}}
+	err := b.app.Store.View(func(s *State) error {
+		if backupOperationPending(s) {
+			return errBackupChanged
+		}
+		r.digest = backupInventory(s)
+		if raw, ok := s.Docs["backup_plans"]["default"]; ok && !backupPauseDecode(raw, &r.plan) {
+			return errBackupChanged
+		}
+		for key, raw := range s.Docs["backups"] {
+			var rec BackupRecord
+			if !backupPauseDecode(raw, &rec) || key != rec.ID || !validBackupID(key) {
+				return errBackupChanged
+			}
+			if rec.Targets["local"] != "removed" {
+				r.records = append(r.records, rec)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	for _, rec := range r.records {
+		file := b.localPath(rec.ID)
+		info, e := os.Lstat(file)
+		if e != nil && !os.IsNotExist(e) {
+			return nil, e
+		}
+		r.files[rec.ID] = info
+		if info != nil && info.Mode().IsRegular() && verify(rec) {
+			r.valid[rec.ID] = true
+		}
+		if !sameBackupFile(file, info) {
+			return nil, errBackupChanged
+		}
+	}
+	return r, nil
+}
 func (b *BackupService) removeLocalBackup(id string) error {
 	if !validBackupID(id) {
 		return errors.New("备份标识无效")
 	}
-	var original, quarantine string
+	review, e := b.reviewCopies(b.verifiedLocalBackup)
+	if e != nil {
+		return e
+	}
+	return b.removeReviewed(review, []string{id})
+}
+
+// The caller holds b.mu. Stage the complete batch and roll it back if
+// any rename, metadata write or transaction commit fails.
+func (b *BackupService) removeReviewed(r *backupReview, ids []string) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	type move struct{ from, to string }
+	var moves []move
 	err := b.app.Store.Update(func(s *State) error {
-		record, ok := LoadDoc[BackupRecord](s, "backups", id)
-		if !ok || record.ID != id {
-			return errors.New("备份记录不存在")
+		if backupOperationPending(s) || backupInventory(s) != r.digest {
+			return errBackupChanged
 		}
-		if record.Protected {
-			return errors.New("该副本为受保护的恢复前回滚备份，不能从网页删除")
+		for id, info := range r.files {
+			if !sameBackupFile(b.localPath(id), info) {
+				return errBackupChanged
+			}
 		}
-		if record.Targets["local"] == "removed" {
-			return errors.New("本机副本已删除；远程副本未改变")
-		}
-		plan, _ := LoadDoc[BackupPlan](s, "backup_plans", "default")
-		minimum := plan.MinCopies
+		minimum := r.plan.MinCopies
 		if minimum < 1 {
 			minimum = 3
 		}
-		if b.verifiedLocalBackup(record) {
-			remaining := 0
-			for _, other := range ListDocs[BackupRecord](s, "backups") {
-				if other.ID != id && b.verifiedLocalBackup(other) {
-					remaining++
+		remaining := len(r.valid)
+		for _, id := range ids {
+			info, known := r.files[id]
+			rec, ok := LoadDoc[BackupRecord](s, "backups", id)
+			if !validBackupID(id) || !ok || !known || rec.ID != id || rec.Targets["local"] == "removed" {
+				return errors.New("备份记录不存在或本机副本已删除")
+			}
+			if rec.Protected {
+				return errors.New("该副本为受保护的恢复前回滚备份，不能从网页删除")
+			}
+			if r.valid[id] {
+				remaining--
+				if remaining < minimum {
+					return errors.New("删除后有效本机副本少于保留策略的最少份数，请先创建更多有效备份")
 				}
 			}
-			if remaining < minimum {
-				return errors.New("删除后有效本机副本少于保留策略的最少份数，请先创建更多有效备份")
+			if info != nil {
+				if !info.Mode().IsRegular() {
+					return errors.New("备份路径不是普通文件，拒绝删除")
+				}
+				file := b.localPath(id)
+				tmp := filepath.Join(filepath.Dir(file), ".deleting-"+ID())
+				if e := os.Rename(file, tmp); e != nil {
+					return errors.New("无法隔离待删除备份，请检查存储权限")
+				}
+				moves = append(moves, move{file, tmp})
+				if !sameBackupFile(tmp, info) {
+					return errBackupChanged
+				}
+			}
+			if rec.Targets == nil {
+				rec.Targets = map[string]string{}
+			}
+			rec.Targets["local"], rec.Status = "removed", "local_removed"
+			contentAudit(s, "system", "backup.delete_local", id)
+			if e := SaveDoc(s, "backups", id, rec); e != nil {
+				return e
 			}
 		}
-		file := filepath.Join(b.app.Config.DataDir, "backups", id+".msb")
-		if info, statErr := os.Lstat(file); statErr == nil {
-			if !info.Mode().IsRegular() {
-				return errors.New("备份路径不是普通文件，拒绝删除")
-			}
-			quarantine = filepath.Join(b.app.Config.DataDir, "backups", ".deleting-"+ID())
-			if err := os.Rename(file, quarantine); err != nil {
-				return errors.New("无法隔离待删除备份，请检查存储权限")
-			}
-			original = file
-		} else if !os.IsNotExist(statErr) {
-			return statErr
-		}
-		if record.Targets == nil {
-			record.Targets = map[string]string{}
-		}
-		record.Targets["local"], record.Status = "removed", "local_removed"
-		contentAudit(s, "system", "backup.delete_local", id)
-		return SaveDoc(s, "backups", id, record)
+		return nil
 	})
-	if err != nil {
-		if original != "" {
-			if renameErr := os.Rename(quarantine, original); renameErr != nil {
-				return errors.New("删除失败且文件回迁失败；原文件仍在 backups/.deleting-* 私有隔离文件中，请人工检查")
+	for _, m := range moves {
+		if err != nil {
+			if !sameBackupFile(m.from, nil) || os.Rename(m.to, m.from) != nil {
+				err = errors.New("删除失败且文件回迁失败；原文件仍在 backups/.deleting-* 私有隔离文件中，请人工检查")
 			}
 		}
+	}
+	if err != nil {
 		return err
 	}
-	if quarantine != "" {
-		if err := os.Remove(quarantine); err != nil {
-			return errors.New("下载副本已移除，但私有隔离文件无法删除，请检查 backups/.deleting-* 和存储权限")
+	for _, m := range moves {
+		if os.Remove(m.to) != nil {
+			return errors.New("本机副本已移除，但私有隔离文件无法删除，请检查 backups/.deleting-* 和存储权限")
 		}
 	}
 	return nil

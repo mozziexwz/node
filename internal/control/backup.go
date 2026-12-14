@@ -42,22 +42,22 @@ type BackupPlan struct {
 	LastAt        int64    `json:"lastAt"`
 }
 type BackupTarget struct {
-	ID             string `json:"id"`
-	Name           string `json:"name"`
-	Host           string `json:"host"`
-	Port           int    `json:"port"`
-	User           string `json:"user"`
-	Path           string `json:"path"`
-	Fingerprint    string `json:"fingerprint"`
-	AuthMode       string `json:"authMode"`
-	PrivateKey     string `json:"privateKey,omitempty"`
+	ID                string `json:"id"`
+	Name              string `json:"name"`
+	Host              string `json:"host"`
+	Port              int    `json:"port"`
+	User              string `json:"user"`
+	Path              string `json:"path"`
+	Fingerprint       string `json:"fingerprint"`
+	AuthMode          string `json:"authMode"`
+	PrivateKey        string `json:"privateKey,omitempty"`
 	SealedKey         string `json:"sealedKey,omitempty"`
 	Password          string `json:"password,omitempty"`
 	SealedPassword    string `json:"sealedPassword,omitempty"`
 	CredentialBinding string `json:"credentialBinding,omitempty"`
 	Enabled           bool   `json:"enabled"`
-	TestedAt       int64  `json:"testedAt,omitempty"`
-	TestStatus     string `json:"testStatus,omitempty"`
+	TestedAt          int64  `json:"testedAt,omitempty"`
+	TestStatus        string `json:"testStatus,omitempty"`
 }
 type BackupRecord struct {
 	ID        string            `json:"id"`
@@ -1038,31 +1038,31 @@ func (b *BackupService) retention(w http.ResponseWriter, r *http.Request) {
 	}
 	defer b.mu.Unlock()
 	candidates := []string{}
-	err := b.app.Store.View(func(s *State) error {
-		p, ok := LoadDoc[BackupPlan](s, "backup_plans", "default")
-		if !ok || p.MinCopies < 1 {
-			return errors.New("请先配置保留策略")
-		}
-		all := ListDocs[BackupRecord](s, "backups")
-		sort.Slice(all, func(i, j int) bool { return all[i].CreatedAt > all[j].CreatedAt })
-		protected := 0
+	review, err := b.reviewCopies(b.verifiedLocalBackup)
+	if err == nil && review.plan.MinCopies < 1 {
+		err = errors.New("请先配置保留策略")
+	}
+	if err == nil {
+		all, p := review.records, review.plan
+		sort.Slice(all, func(i, j int) bool {
+			if all[i].CreatedAt == all[j].CreatedAt {
+				return all[i].ID < all[j].ID
+			}
+			return all[i].CreatedAt > all[j].CreatedAt
+		})
+		cutoff := time.Now().AddDate(0, 0, -p.RetentionDays).UnixMilli()
+		count := 0
 		for _, v := range all {
-			if !b.verifiedLocalBackup(v) {
+			if !review.valid[v.ID] {
 				continue
 			}
-			protected++
-			if v.Protected || protected <= p.MinCopies || v.CreatedAt > time.Now().AddDate(0, 0, -p.RetentionDays).UnixMilli() {
-				continue
+			count++
+			if !v.Protected && count > p.MinCopies && v.CreatedAt <= cutoff {
+				candidates = append(candidates, v.ID)
 			}
-			candidates = append(candidates, v.ID)
 		}
-		return nil
-	})
-	if err == nil && in.Confirm {
-		for _, id := range candidates {
-			if err = b.removeLocalBackup(id); err != nil {
-				break
-			}
+		if in.Confirm {
+			err = b.removeReviewed(review, candidates)
 		}
 	}
 	if err != nil {
