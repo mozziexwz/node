@@ -396,9 +396,14 @@ func (e *Engine) probeGostMirrors(ctx context.Context, job Job, r Result) Result
 		return failed(r, "validate", "执行机缺少固定版本下载配置")
 	}
 	client := &http.Client{Timeout: 8 * time.Second, CheckRedirect: httpsOnlyRedirect, Transport: &http.Transport{Proxy: http.ProxyFromEnvironment, TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12}}}
+	r.MirrorProbe = append(r.MirrorProbe, probeMirrorBatch(ctx, client, gostMirrorsFor(job), source)...)
+	r.State, r.Phase, r.Message = "succeeded", "complete", "已完成加速站点测试"
+	return r
+}
+
+func probeMirrorBatch(ctx context.Context, client *http.Client, mirrors []string, source string) []MirrorProbeResult {
 	// Mirrors are probed a few at a time: one after another, a list of slow
 	// or dead mirrors took a full timeout each. Results keep the list order.
-	mirrors := gostMirrorsFor(job)
 	results := make([]MirrorProbeResult, len(mirrors))
 	limit := make(chan struct{}, gostMirrorProbeParallel)
 	var wg sync.WaitGroup
@@ -417,9 +422,8 @@ func (e *Engine) probeGostMirrors(ctx context.Context, job Job, r Result) Result
 		}()
 	}
 	wg.Wait()
-	r.MirrorProbe = append(r.MirrorProbe, results...)
-	r.State, r.Phase, r.Message = "succeeded", "complete", "已完成加速站点测试"
-	return r
+	client.CloseIdleConnections()
+	return results
 }
 
 // gostMirrorProbeParallel bounds concurrent mirror probes per job.

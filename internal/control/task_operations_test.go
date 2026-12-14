@@ -31,6 +31,68 @@ func operationExecutor(t *testing.T, a *App) (string, *User) {
 	return token, admin
 }
 
+func TestRevokedReadOnlyClaimAllowsImmediateRenewal(t *testing.T) {
+	a, service, u := taskFixture(t)
+	token, admin := operationExecutor(t, a)
+	req := taskRequest(t, u, "POST", "/api/tasks/fingerprint", "", map[string]any{"host": taskSSHFixture().Host, "port": 22})
+	ctx, cancel := context.WithCancel(req.Context())
+	defer cancel()
+	done := make(chan int, 1)
+	go func() { w := httptest.NewRecorder(); service.fingerprint(w, req.WithContext(ctx)); done <- w.Code }()
+	for until := time.Now().Add(3 * time.Second); ; {
+		service.mu.Lock()
+		queued := len(service.envelopes) > 0
+		service.mu.Unlock()
+		if queued {
+			break
+		}
+		if time.Now().After(until) {
+			t.Fatal("no read-only task queued")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	next := httptest.NewRequest("GET", "/api/executor/next", nil)
+	next.Header.Set("Authorization", "Bearer "+token)
+	claim := httptest.NewRecorder()
+	service.next(claim, next)
+	var job executor.Job
+	if claim.Code != 200 || json.Unmarshal(claim.Body.Bytes(), &job) != nil || job.Request.Kind != "fingerprint" {
+		t.Fatalf("claim %d %s", claim.Code, claim.Body)
+	}
+
+	r := taskRequest(t, admin, "POST", "/api/admin/executors/executor-test/revoke", "", map[string]string{"confirm": "REVOKE_EXECUTOR"})
+	r.SetPathValue("id", "executor-test")
+	w := httptest.NewRecorder()
+	service.revokeExecutor(w, r)
+	if w.Code != 200 {
+		t.Fatal(w.Body.String())
+	}
+	w = httptest.NewRecorder()
+	service.renewExecutor(w, r)
+	if w.Code != 200 {
+		t.Fatalf("renewal after read-only revocation: %d %s", w.Code, w.Body.String())
+	}
+	select {
+	case code := <-done:
+		if code != 502 {
+			t.Fatal(code)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("check still waiting")
+	}
+	if w := operationResult(t, service, u, token, executor.Result{ID: job.ID, Lease: job.Lease, State: "succeeded"}); w.Code != 401 {
+		t.Fatal("accepted late result")
+	}
+	_ = a.Store.View(func(s *State) error {
+		op, _ := LoadDoc[taskOperation](s, "task_operations", job.ID)
+		saved, _ := LoadDoc[Task](s, "tasks", job.ID)
+		if op.Status != "resolved" || saved.State != "interrupted" || saved.NeedsReview {
+			t.Fatalf("unexpected task: %s %s", op.Status, saved.State)
+		}
+		return nil
+	})
+}
+
 func operationClaim(t *testing.T, s *TaskService, u *User, token string, request executor.Request) executor.Job {
 	t.Helper()
 	w := httptest.NewRecorder()

@@ -144,7 +144,8 @@ func (t *TaskService) revokeExecutor(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Claims and results re-check the executor record inside their own
-	// transactions, so revocation needs no in-memory lock.
+	// transactions. Release only committed read-only claims after the write.
+	var resolved []string
 	err = t.app.Store.Update(func(s *State) error {
 		a, ok := LoadDoc[ExecutorRecord](s, "executors", r.PathValue("id"))
 		if !ok {
@@ -159,6 +160,7 @@ func (t *TaskService) revokeExecutor(w http.ResponseWriter, r *http.Request) {
 			case readOnlyTaskKind(job.Kind) || readOnlyTaskKind(o.Request.Kind):
 				// A check changes nothing on a server: nothing to verify
 				// and nothing to hold the host for.
+				resolved = append(resolved, id)
 				o.Status, job.NeedsReview = "resolved", false
 				job.Message, job.NextStep = "执行机已紧急撤销；此检查不改动服务器", "可直接重新发起检查"
 			case job.Kind == "dd":
@@ -185,5 +187,18 @@ func (t *TaskService) revokeExecutor(w http.ResponseWriter, r *http.Request) {
 		Fail(w, 409, err.Error())
 		return
 	}
+	t.mu.Lock()
+	for _, id := range resolved {
+		e := t.envelopes[id]
+		if e == nil || e.AgentID != r.PathValue("id") || e.Job.ID != id || !readOnlyTaskKind(e.Job.Request.Kind) {
+			continue
+		}
+		delete(t.envelopes, id)
+		select {
+		case e.Result <- executor.Result{ID: id, State: "failed", Phase: "executor_revoked"}:
+		default:
+		}
+	}
+	t.mu.Unlock()
 	WriteJSON(w, 200, map[string]bool{"ok": true})
 }
