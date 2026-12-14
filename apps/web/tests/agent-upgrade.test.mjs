@@ -486,7 +486,7 @@ test(
       await batchStartBtn.click();
       await expect(page.locator("main")).toContainText("批量顺序升级已暂停");
       await expect(page.locator("main")).toContainText("签名校验失败，已自动回滚至 v2.20.0");
-      await page.getByRole("button", { name: "继续剩余" }).click();
+      await page.getByRole("button", { name: "重试失败节点并继续" }).click();
       await expect(page.locator("main")).toContainText("批量顺序升级进行中");
       await page.getByRole("button", { name: "取消剩余" }).click();
       const cancelBatchDialog = page.getByRole("dialog");

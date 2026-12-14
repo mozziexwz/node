@@ -886,7 +886,7 @@ export function Routes({
                 {rule?.udp && (
                   <div>
                     <small>UDP</small>
-                    <b>{rule.udp === "on" ? "已开启" : "校验通过后开启"}</b>
+                    <b>{rule.udp === "on" ? "已开启" : rule.verify?.state === "exempt" ? "仅 TCP，需联系管理员取消豁免并通过校验后开启 UDP" : "校验通过后开启"}</b>
                   </div>
                 )}
               </div>

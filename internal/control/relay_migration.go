@@ -214,8 +214,9 @@ type relayPlanOptions struct {
 	// cutover, instead of switching the protocol in place.
 	ParallelProtocol bool
 	// OldRoute is the route before the change, for entry address baselines.
-	OldRoute *Route
-	Now      int64
+	OldRoute        *Route
+	oldFrontTargets map[string]string
+	Now             int64
 }
 
 // relayRuleChange is the outcome of planning one rule.
@@ -353,6 +354,22 @@ func (a *App) relayPlanRuleChange(s *State, rule UserRule, route Route, opts rel
 		// A cutover moves traffic onto prepared segments; a segment whose own
 		// protocol changes is prepared as a new one rather than switched in place.
 		slots, kept = classify(true)
+	}
+	// Reusing listeners in opposite order creates a cycle while only
+	// some agents have applied the new targets. Parallel new ports are safe.
+	highest := -1
+	for _, layer := range slots {
+		next := highest
+		for _, sl := range layer {
+			if sl.kept < 0 {
+				continue
+			}
+			if oldLayer[sl.kept] < highest {
+				return change, errors.New("中间跳顺序反转可能导致中转环路，请分步调整或迁移至新线路：" + association)
+			}
+			next = max(next, oldLayer[sl.kept])
+		}
+		highest = next
 	}
 	change.NewSegments = countNew(slots)
 	change.Removed = len(rule.Segments) - len(kept)
@@ -567,6 +584,13 @@ func (a *App) relayPlanRuleChange(s *State, rule UserRule, route Route, opts rel
 		}
 		m.EntryAddress, m.EntryPort = route.EntryAddress, entry.Runtime.ListenPort
 		if out.HasFront {
+			host, e := relayRuleFrontHost(out, oldEntry)
+			if e != nil {
+				return change, fmt.Errorf("请先核对前置机地址：%s", association)
+			}
+			if _, e = relayFrontForward(s, route, route.EntryAddress, host); e != nil {
+				return change, fmt.Errorf("%v：%s", e, association)
+			}
 			change.FrontRedeploy = true
 		} else if out.SealedConfig != "" {
 			sealed, err := a.relayResealConfig(out.SealedConfig, route.EntryAddress, entry.Runtime.ListenPort, out.UDP == "on")
@@ -621,6 +645,11 @@ func (a *App) relayPlanEntryAddress(s *State, rule *UserRule, route Route, opts 
 	if rule.HasFront {
 		host, err := relayRuleFrontHost(*rule, rule.Segments[0])
 		if err != nil {
+			if opts.oldFrontTargets != nil || opts.OldRoute != nil && opts.OldRoute.EntryAddress != route.EntryAddress {
+				rule.FrontReprovisionNeeded = true
+				rule.EntryAddressUpdatedAt = opts.Now
+				change.FrontRedeploy = true
+			}
 			return nil
 		}
 		forward, err := relayFrontForward(s, route, route.EntryAddress, host)
@@ -631,13 +660,17 @@ func (a *App) relayPlanEntryAddress(s *State, rule *UserRule, route Route, opts 
 		if previous == "" && opts.OldRoute != nil {
 			// A front deployed before FrontTargetHost existed forwards to what
 			// the route before this change gave it.
-			previous, _ = relayFrontForward(s, *opts.OldRoute, opts.OldRoute.EntryAddress, host)
+			if opts.oldFrontTargets != nil {
+				previous = opts.oldFrontTargets[rule.ID]
+			} else {
+				previous, _ = relayFrontForward(s, *opts.OldRoute, opts.OldRoute.EntryAddress, host)
+			}
 		}
 		changed := previous != "" && previous != forward
 		if previous == "" && opts.OldRoute != nil {
 			// Where the front forwards is unknown: any change of the entry
 			// addresses may have moved it, so the member is asked to check.
-			changed = opts.OldRoute.EntryAddress != route.EntryAddress || !slices.Equal(opts.OldRoute.EntryAddresses, route.EntryAddresses)
+			changed = opts.oldFrontTargets != nil || opts.OldRoute.EntryAddress != route.EntryAddress || !slices.Equal(opts.OldRoute.EntryAddresses, route.EntryAddresses)
 		}
 		if changed {
 			rule.FrontReprovisionNeeded = true

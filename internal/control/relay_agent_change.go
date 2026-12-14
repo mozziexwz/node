@@ -245,6 +245,22 @@ func (a *App) relayApplyAgentEdit(s *State, old, next RelayAgent, in relayAgentE
 			return impact, fmt.Errorf("隧道「%s」：%v", route.Name, err)
 		}
 	}
+	oldFrontTargets := map[string]string{}
+	for _, r := range rules {
+		if !r.HasFront || r.FrontTargetHost != "" || len(r.Segments) == 0 {
+			continue
+		}
+		host, e := relayRuleFrontHost(r, r.Segments[0])
+		if e != nil {
+			continue
+		}
+		for _, route := range normalized {
+			if r.RouteID == route.ID {
+				oldFrontTargets[r.ID], _ = relayFrontForward(s, route, route.EntryAddress, host)
+				break
+			}
+		}
+	}
 	if err := SaveDoc(s, "relay_agents", next.ID, next); err != nil {
 		return impact, err
 	}
@@ -267,7 +283,7 @@ func (a *App) relayApplyAgentEdit(s *State, old, next RelayAgent, in relayAgentE
 			if rule.RouteID != route.ID {
 				continue
 			}
-			change, err := a.relayPlanRuleChange(s, rule, updated, relayPlanOptions{OldRoute: &oldRoute, Now: now})
+			change, err := a.relayPlanRuleChange(s, rule, updated, relayPlanOptions{OldRoute: &oldRoute, Now: now, oldFrontTargets: oldFrontTargets})
 			if err != nil {
 				return impact, err
 			}

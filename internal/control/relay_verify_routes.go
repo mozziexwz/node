@@ -202,6 +202,14 @@ func relayResumeRule(rule *UserRule) {
 // when it is switched off, and rules from before verification get a first
 // check spread over one interval.
 func relayVerifyMaintain(s *State, rule *UserRule, v RelayVerifySettings, now int64) (changed bool, events []string) {
+	var source *UserRule
+	if rule.MigratedFromRuleID != "" {
+		source = newRelayRuleIndex(s).byID[rule.MigratedFromRuleID]
+	}
+	return relayMaintainPair(s, rule, source, v, now)
+}
+func relayMaintainPair(s *State, rule, source *UserRule, v RelayVerifySettings, now int64) (changed bool, events []string) {
+	live := v.Donation == "enforce" && relayCrossPair(source, rule) && source.State != "revoking" && (rule.State == "pending" || rule.State == "active")
 	if rule.Verify != nil && rule.Verify.State == "paused" && v.Donation != "enforce" {
 		rule.Verify.State, rule.Verify.PausedAt, rule.Verify.NextAt = "failed", 0, now
 		if rule.State == "paused" {
@@ -212,7 +220,11 @@ func relayVerifyMaintain(s *State, rule *UserRule, v RelayVerifySettings, now in
 	}
 	// A pre-upgrade success or a changed path needs a fresh proof before
 	// cutover. Never accelerate the retry schedule after a negative result.
-	if c := rule.Verify; rule.MigratedFromRuleID != "" && c != nil && c.State == "ok" &&
+	if c := rule.Verify; live && c != nil && c.State == "unchecked" && c.CheckedAt == 0 && c.Code == "" && c.Retries == 0 && c.NextAt > now {
+		c.NextAt = now
+		return true, nil
+	}
+	if c := rule.Verify; live && c != nil && c.State == "ok" &&
 		c.Code == executor.VerifyOK && c.Retries == 0 && !c.Manual && c.NextAt > now &&
 		!relayMigrationVerified(rule, v) {
 		c.NextAt = now
@@ -222,7 +234,10 @@ func relayVerifyMaintain(s *State, rule *UserRule, v RelayVerifySettings, now in
 		return false, nil
 	}
 	interval := time.Duration(v.RecheckHours) * time.Hour
-	rule.Verify = &RuleVerify{State: "unchecked", NextAt: now + randomWithin(interval)}
+	rule.Verify = &RuleVerify{State: "unchecked", NextAt: now}
+	if !live {
+		rule.Verify.NextAt += randomWithin(interval)
+	}
 	return true, nil
 }
 
@@ -381,9 +396,10 @@ func (a *App) relayVerifyTick(ctx context.Context) {
 	var due []string
 	_ = a.Store.Update(func(s *State) error {
 		settings := relayVerifySettings(s)
-		for _, rule := range ListDocs[UserRule](s, "user_rules") {
+		idx := newRelayRuleIndex(s)
+		for _, rule := range idx.rules {
 			key := rule.UserID + ":" + rule.RouteID
-			changed, events := relayVerifyMaintain(s, &rule, settings, now)
+			changed, events := relayMaintainPair(s, &rule, idx.byID[rule.MigratedFromRuleID], settings, now)
 			if changed {
 				if err := SaveDoc(s, "user_rules", key, rule); err != nil {
 					return err
