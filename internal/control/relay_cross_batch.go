@@ -82,6 +82,14 @@ func (batch *RelayCrossMigrationBatch) replay(s *State, idx *relayRuleIndex) (bo
 		batch.Items = append(batch.Items, relayCrossMigrationItem{RuleID: r.ID, TargetRuleID: dst.ID})
 	}
 	if len(batch.Items) == 0 {
+		// Before snapshots, a completed pair can survive only in the business
+		// archive. It proves use of the ID, not the original selection.
+		for id := range s.Docs["relay_rule_archive"] {
+			archived, ok := LoadDoc[UserRule](s, "relay_rule_archive", id)
+			if ok && archived.BusinessRuleID == "" && archived.CrossMigrationID == batch.ID {
+				return false, errors.New("旧迁移批次已归档，无法确认原范围，请使用新批次号")
+			}
+		}
 		return false, nil
 	}
 	return true, batch.save(s, idx)

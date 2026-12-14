@@ -269,11 +269,21 @@ func relayAgentCatalogUsage(s *State, agentID string) int {
 // relayCheckAgentCatalogs refuses new identities on any node that would reach
 // the hard stop. planned maps a node to the identities about to be added.
 func relayCheckAgentCatalogs(s *State, planned map[string]int) error {
+	return relayCheckCatalogUsage(s, planned, nil)
+}
+
+func relayCheckCatalogUsage(s *State, planned, usage map[string]int) error {
 	for agentID, added := range planned {
 		if added <= 0 {
 			continue
 		}
-		used := relayAgentCatalogUsage(s, agentID)
+		used, cached := usage[agentID]
+		if !cached {
+			used = relayAgentCatalogUsage(s, agentID)
+			if usage != nil {
+				usage[agentID] = used
+			}
+		}
 		if used+added >= relayAgentCatalogHardStop {
 			name := agentID
 			if agent, ok := LoadDoc[RelayAgent](s, "relay_agents", agentID); ok {

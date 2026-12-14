@@ -91,7 +91,7 @@ func addRelayV2Bytes(old, delta int64) (int64, error) {
 // Errors leave State untouched, allowing a caller to isolate a malformed sample
 // while applying other valid traffic and control messages in the transaction.
 // Returned ACKs must not leave the server before Store.Update commits.
-func applyRelayTrafficV2(s *State, agent RelayAgent, report relayruntime.V2Traffic, now int64) (relayruntime.V2TrafficAck, error) {
+func applyRelayTrafficV2Indexed(s *State, agent RelayAgent, report relayruntime.V2Traffic, now int64, keys map[string]string) (relayruntime.V2TrafficAck, error) {
 	ack := relayruntime.V2TrafficAck{RuleID: report.ID, Epoch: report.Epoch, Sequence: report.Sequence}
 	invalid := func() (relayruntime.V2TrafficAck, error) {
 		return relayruntime.V2TrafficAck{}, errors.New("invalid v2 traffic sample")
@@ -107,11 +107,10 @@ func applyRelayTrafficV2(s *State, agent RelayAgent, report relayruntime.V2Traff
 	business := relayGrantBusinessRuleID(grant)
 	var associated UserRule
 	collection, associatedKey := "", ""
-	for id := range s.Docs["user_rules"] {
-		rule, valid := LoadDoc[UserRule](s, "user_rules", id)
-		if valid && rule.ID == business {
+	// Several samples can bill the same rule. Cache keys, never balances.
+	if id, found := keys[business]; found {
+		if rule, valid := LoadDoc[UserRule](s, "user_rules", id); valid && rule.ID == business {
 			associated, collection, associatedKey = rule, "user_rules", id
-			break
 		}
 	}
 	if collection == "" {

@@ -270,6 +270,23 @@ test(
       await secondRow
         .getByRole("button", { name: "编辑", exact: true })
         .click();
+      const syncBilling = dialog.getByLabel(/同步更新已有规则计费/);
+      const multiplier = dialog.getByLabel("流量倍率");
+      const mode = dialog.getByRole("combobox", { name: "流量计算", exact: true });
+      await expect(syncBilling).toBeDisabled();
+      await expect(dialog.getByText(/仅在本次修改流量计算方式或倍率后可选/)).toBeVisible();
+      await multiplier.fill("2");
+      await syncBilling.check();
+      await multiplier.fill("1.000");
+      await expect(syncBilling).toBeDisabled();
+      await expect(syncBilling).not.toBeChecked();
+      await mode.selectOption("upload");
+      await expect(syncBilling).toBeEnabled();
+      await expect(syncBilling).not.toBeChecked();
+      await syncBilling.check();
+      await mode.selectOption("both");
+      await expect(syncBilling).toBeDisabled();
+      await expect(syncBilling).not.toBeChecked();
       const tunnelHops = dialog.getByLabel(/跳间不限制下游源 IP/);
       await expect(tunnelHops).toBeVisible();
       await expect(tunnelHops).toBeChecked();
@@ -294,6 +311,7 @@ test(
       const tunnelUpdate = writes.filter((item) => item.method === "PUT")[1];
       assert.equal(tunnelUpdate.path, "/api/admin/routes/route-us");
       assert.equal(tunnelUpdate.body.type, "tunnel");
+      assert.equal(tunnelUpdate.body.applyBillingToExisting, false);
       assert.equal(tunnelUpdate.body.allowAnyHopSource, false);
       assert.equal(tunnelUpdate.body.allowAnyFrontSource, false);
       assert.deepEqual(tunnelUpdate.body.lineInfo, { mode: "private" });

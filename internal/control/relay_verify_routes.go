@@ -3,6 +3,7 @@ package control
 import (
 	"context"
 	cryptorand "crypto/rand"
+	"encoding/json"
 	"errors"
 	"math/big"
 	"net"
@@ -45,6 +46,10 @@ type RuleVerify struct {
 	// claimed as interactive work, not as a background recheck. Cleared once
 	// that check has run.
 	Manual bool `json:"manual,omitempty"`
+	// Bind a successful result to what was actually checked. A new manual
+	// request supersedes an in-flight one even within the same millisecond.
+	PassedConfig      string `json:"passedConfig,omitempty"`
+	RequestGeneration uint64 `json:"requestGeneration,omitempty"`
 }
 
 const (
@@ -205,12 +210,43 @@ func relayVerifyMaintain(s *State, rule *UserRule, v RelayVerifySettings, now in
 		}
 		return true, []string{"relay.verify.resumed"}
 	}
+	// A pre-upgrade success or a changed path needs a fresh proof before
+	// cutover. Never accelerate the retry schedule after a negative result.
+	if c := rule.Verify; rule.MigratedFromRuleID != "" && c != nil && c.State == "ok" &&
+		c.Code == executor.VerifyOK && c.Retries == 0 && !c.Manual && c.NextAt > now &&
+		!relayMigrationVerified(rule, v) {
+		c.NextAt = now
+		return true, nil
+	}
 	if v.Donation == "off" || rule.Verify != nil || rule.SealedConfig == "" || (rule.State != "active" && rule.State != "pending") {
 		return false, nil
 	}
 	interval := time.Duration(v.RecheckHours) * time.Hour
 	rule.Verify = &RuleVerify{State: "unchecked", NextAt: now + randomWithin(interval)}
 	return true, nil
+}
+
+// Ignore leases and node observations. Only the active path is probed.
+func relayVerifyConfig(rule *UserRule, settings RelayVerifySettings) string {
+	parts := []any{rule.ID, rule.Version, rule.SealedConfig, rule.EntryAddress, rule.EntryPort,
+		rule.TargetHash, rule.TargetHost, rule.TargetPort, rule.HasFront, rule.FrontHost,
+		settings.GameTarget, settings.FilterBlocked, settings.FilterAllowed}
+	// segments: active-only (the client configuration uses the current path)
+	for _, seg := range rule.Segments {
+		runtime := seg.Runtime
+		runtime.LeaseUntil = 0
+		parts = append(parts, seg.AgentID, seg.DeployID, runtime)
+	}
+	raw, _ := json.Marshal(parts)
+	return commerceHash(string(raw))
+}
+
+func relayMigrationVerified(rule *UserRule, policy RelayVerifySettings) bool {
+	check := rule.Verify
+	return policy.Donation != "enforce" || check != nil && (check.State == "exempt" ||
+		check.State == "ok" && check.Code == executor.VerifyOK && check.PassedAt > 0 &&
+			check.PassedAt == check.CheckedAt && check.Retries == 0 && !check.Manual &&
+			check.PassedConfig == relayVerifyConfig(rule, policy))
 }
 
 // relayVerifyDue says whether the scheduler should check a rule now. Paused
@@ -247,6 +283,7 @@ func applyRuleVerify(s *State, rule *UserRule, report executor.VerifyReport, v R
 	case report.Code == executor.VerifyOK:
 		resumed := check.State == "paused"
 		check.State, check.PassedAt, check.FailedSince, check.Retries, check.PausedAt = "ok", now, 0, 0, 0
+		check.PassedConfig = relayVerifyConfig(rule, v)
 		check.NextAt = now + jitter(recheck)
 		if resumed && rule.State == "paused" {
 			relayResumeRule(rule)
@@ -498,25 +535,28 @@ func (a *App) verifyRule(ctx context.Context, key string, verify routeVerifier) 
 		report.Code = executor.VerifyTargetDown
 	}
 	now := time.Now().UnixMilli()
-	passing := rule.Verify.State == "ok" || rule.Verify.State == "unchecked"
-	tripped, alert := a.relayVerify.breaker(now, key, executor.VerifyBlocks(report.Code), passing, settings.BreakerPercent)
-	if tripped {
-		report = executor.VerifyReport{Code: executor.VerifyUnavailable, ElapsedMS: report.ElapsedMS}
-	}
 	var notices []verifyNotice
 	_ = a.Store.Update(func(s *State) error {
 		current, ok := LoadDoc[UserRule](s, "user_rules", key)
-		if !ok || current.ID != rule.ID {
+		if !ok || current.Verify == nil || current.Verify.State == "exempt" ||
+			current.State != rule.State || *current.Verify != *rule.Verify {
 			return nil
 		}
 		policy := relayVerifySettings(s)
+		if policy != settings || relayVerifyConfig(&current, policy) != relayVerifyConfig(&rule, settings) ||
+			!relayVerifyDue(s, current, policy, now) {
+			return nil
+		}
+		passing := rule.Verify.State == "ok" || rule.Verify.State == "unchecked"
+		tripped, alert := a.relayVerify.breaker(now, key, executor.VerifyBlocks(report.Code), passing, settings.BreakerPercent)
+		if tripped {
+			report = executor.VerifyReport{Code: executor.VerifyUnavailable, ElapsedMS: report.ElapsedMS}
+		}
 		applied := report
-		if current.Verify != nil {
-			current.Verify.Manual = false
-			if direct && !viaFront {
-				// A direct check has no relay UDP to try: keep the last result.
-				applied.UDP = current.Verify.UDP
-			}
+		current.Verify.Manual = false
+		if direct && !viaFront {
+			// A direct check has no relay UDP to try: keep the last result.
+			applied.UDP = current.Verify.UDP
 		}
 		events := applyRuleVerify(s, &current, applied, policy, now)
 		if viaFront {
@@ -676,6 +716,7 @@ func relayVerifyView(s *State, out *RelayRuleView, rule UserRule, admin bool) {
 	}
 	out.VerifyMode = v.Donation
 	check := *rule.Verify
+	check.PassedConfig, check.RequestGeneration = "", 0
 	if !admin {
 		check.ExemptReason = ""
 	}
@@ -716,6 +757,7 @@ func (a *App) relayVerifyNow(w http.ResponseWriter, r *http.Request) {
 		if rule.Verify.CheckedAt > now-verifyManualGap.Milliseconds() {
 			return errors.New("刚刚校验过，请两分钟后再试")
 		}
+		rule.Verify.RequestGeneration++
 		rule.Verify.NextAt, rule.Verify.Manual = now, true
 		if rule.Verify.State == "pending" {
 			rule.Verify.Retries = 0
@@ -767,12 +809,15 @@ func (a *App) relayAdminVerify(w http.ResponseWriter, r *http.Request) {
 			if rule.Verify.State == "exempt" {
 				return errors.New("请先取消豁免")
 			}
+			rule.Verify.RequestGeneration++
 			rule.Verify.NextAt, rule.Verify.Manual, action = now, true, "relay.verify.recheck"
 		case "exempt":
 			if rule.Verify.State == "paused" && rule.State == "paused" {
 				relayResumeRule(&rule)
 				relayRefreshPolicy(s, &rule)
 			}
+			rule.Verify.RequestGeneration++
+			rule.Verify.Manual = false
 			rule.Verify.State, rule.Verify.ExemptReason, rule.Verify.PausedAt, rule.Verify.NextAt = "exempt", in.Reason, 0, 0
 			action = "relay.verify.exempt"
 		case "unexempt":

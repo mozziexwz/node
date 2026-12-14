@@ -527,7 +527,18 @@ func (a *App) relaySyncAgentV2(w http.ResponseWriter, r *http.Request) {
 			agent.AccountingDegraded = agent.AccountingDegraded || in.AccountingDegraded
 			agent.ControlStatus = "online"
 		}
-		for _, rule := range ListDocs[UserRule](s, "user_rules") {
+		var trafficKeys map[string]string
+		if len(in.Traffic) != 0 {
+			trafficKeys = make(map[string]string, len(s.Docs["user_rules"]))
+		}
+		for key := range s.Docs["user_rules"] {
+			rule, valid := LoadDoc[UserRule](s, "user_rules", key)
+			if !valid {
+				continue
+			}
+			if trafficKeys != nil {
+				trafficKeys[rule.ID] = key
+			}
 			changed := false
 			relayRuleEachSegment(&rule, func(seg *RelaySegment) {
 				if seg.AgentID == agent.ID && seg.ProtocolVersion != relayruntime.ProtocolV2 {
@@ -549,7 +560,7 @@ func (a *App) relaySyncAgentV2(w http.ResponseWriter, r *http.Request) {
 			// Each invalid sample is isolated by the accounting function before
 			// mutation. Successful ACKs leave this handler only after COMMIT.
 			for _, sample := range in.Traffic {
-				ack, err := applyRelayTrafficV2(s, agent, sample, now)
+				ack, err := applyRelayTrafficV2Indexed(s, agent, sample, now, trafficKeys)
 				if err != nil {
 					agent.AccountingDegraded = true
 					continue

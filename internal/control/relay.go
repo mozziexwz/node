@@ -605,6 +605,11 @@ func relayAddress(address string) error {
 // is deliberately listed here: no entry address or port, segments, topology
 // change, sealed configuration, target hash or front address.
 func relayPublicRule(rule UserRule) UserRule {
+	if rule.Verify != nil {
+		c := *rule.Verify
+		c.PassedConfig, c.RequestGeneration = "", 0
+		rule.Verify = &c
+	}
 	return UserRule{
 		ID: rule.ID, UserID: rule.UserID, RouteID: rule.RouteID, RouteName: rule.RouteName,
 		TargetHost: rule.TargetHost, TargetPort: rule.TargetPort,
@@ -677,11 +682,14 @@ func relayReservePort(s *State, agent RelayAgent) (int, error) {
 }
 
 func relayReservePortWithReader(s *State, agent RelayAgent, random io.Reader, pending ...map[string]int) (int, error) {
-	used := relayUsedPorts(s, agent, pending...)
+	return relayChoosePort(agent, random, relayUsedPorts(s, agent, pending...), nil)
+}
+
+func relayChoosePort(agent RelayAgent, random io.Reader, used, pending map[int]bool) (int, error) {
 	available := make([]int, 0)
 	for _, pr := range agent.PortRanges {
 		for p := pr.Start; p <= pr.End; p++ {
-			if !used[p] {
+			if !used[p] && !pending[p] {
 				available = append(available, p)
 			}
 		}
@@ -702,23 +710,68 @@ func relayPortFree(s *State, agent RelayAgent, port int, pending ...map[string]i
 	return relayPortAllowed(agent.PortRanges, port) && !relayUsedPorts(s, agent, pending...)[port]
 }
 
+// A build batch lives only inside one Store.Update. Each target node gets
+// one view of all ports held on any of its addresses, including archives.
+type relayBuildBatch struct {
+	agents map[string]RelayAgent
+	used   map[string]map[int]bool
+	usage  map[string]int
+}
+
+func newRelayBuildBatch() *relayBuildBatch {
+	return &relayBuildBatch{agents: map[string]RelayAgent{}, used: map[string]map[int]bool{}, usage: map[string]int{}}
+}
+
+func (b *relayBuildBatch) reserve(s *State, agent RelayAgent, claims map[string]int) (int, error) {
+	if b.used[agent.ID] == nil {
+		b.agents[agent.ID] = agent
+		b.used[agent.ID] = relayUsedPorts(s, agent)
+	}
+	pending := map[int]bool{}
+	for id, port := range claims {
+		if relayShareAddress(agent, b.agents[id]) {
+			pending[port] = true
+		}
+	}
+	return relayChoosePort(agent, cryptorand.Reader, b.used[agent.ID], pending)
+}
+
+// Publish claims only after the entire rule was built. A rejected member
+// must not consume ports or catalogue capacity needed by the next member.
+func (b *relayBuildBatch) accept(claims map[string]int) {
+	for id, port := range claims {
+		b.usage[id]++
+		for peer, agent := range b.agents {
+			if relayShareAddress(b.agents[id], agent) {
+				b.used[peer][port] = true
+			}
+		}
+	}
+}
+
+func relayShareAddress(a, b RelayAgent) bool {
+	if a.ID == b.ID {
+		return true
+	}
+	for _, address := range relayNodeAddresses(a) {
+		if relayNodeHasAddress(b, address) {
+			return true
+		}
+	}
+	return false
+}
+
 // relayUsedPorts lists the ports held on the node's addresses.
 func relayUsedPorts(s *State, agent RelayAgent, pending ...map[string]int) map[int]bool {
 	used := map[int]bool{}
+	peers := map[string]bool{agent.ID: true}
 	shared := func(id string) bool {
-		if id == agent.ID {
-			return true
+		if same, ok := peers[id]; ok {
+			return same
 		}
 		other, ok := LoadDoc[RelayAgent](s, "relay_agents", id)
-		if !ok {
-			return false
-		}
-		for _, address := range relayNodeAddresses(agent) {
-			if relayNodeHasAddress(other, address) {
-				return true
-			}
-		}
-		return false
+		peers[id] = ok && relayShareAddress(agent, other)
+		return peers[id]
 	}
 	// Earlier segments in this same transaction are not persisted yet. Include
 	// their claims when distinct identities share an explicitly configured IP.
@@ -1749,6 +1802,7 @@ func (a *App) relayCreateRule(w http.ResponseWriter, r *http.Request) {
 
 // relayRuleSpec is what a new rule is built from.
 type relayRuleSpec struct {
+	Batch                  *relayBuildBatch
 	TargetHash, TargetHost string
 	TargetPort             int
 	// TargetAddresses are the resolved, validated addresses the exit dials.
@@ -1787,14 +1841,18 @@ func (a *App) relayBuildRule(s *State, user *User, route Route, spec relayRuleSp
 			planned[id] = 1
 		}
 	}
-	if err := relayCheckAgentCatalogs(s, planned); err != nil {
+	resources := spec.Batch
+	if resources == nil {
+		resources = newRelayBuildBatch()
+	}
+	if err := relayCheckCatalogUsage(s, planned, resources.usage); err != nil {
 		return UserRule{}, err
 	}
 	portMap := map[string]int{}
 	for _, stage := range stages {
 		for _, id := range stage.AgentIDs {
 			agent, _ := LoadDoc[RelayAgent](s, "relay_agents", id)
-			port, err := relayReservePortWithReader(s, agent, cryptorand.Reader, portMap)
+			port, err := resources.reserve(s, agent, portMap)
 			if err != nil {
 				return UserRule{}, err
 			}
@@ -1847,6 +1905,7 @@ func (a *App) relayBuildRule(s *State, user *User, route Route, spec relayRuleSp
 	if spec.FrontHost != "" {
 		out.SealedConfig = ""
 	}
+	resources.accept(portMap)
 	return out, nil
 }
 func (a *App) relayEditRule(w http.ResponseWriter, r *http.Request) {

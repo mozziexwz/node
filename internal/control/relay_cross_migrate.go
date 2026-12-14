@@ -75,7 +75,7 @@ func relayCrossMigrationTargetUsable(s *State, source, target *UserRule, now int
 	if !relayCrossPair(source, target) || source.State == "revoking" || (target.State != "active" && target.State != "pending") || target.SealedConfig == "" || len(target.Segments) == 0 || relayRecoveryRequired(s, *source) || relayRecoveryRequired(s, *target) || target.ReconcileState == "config_error" || target.FrontReprovisionNeeded || target.FrontOp != nil {
 		return false
 	}
-	if check := target.Verify; relayVerifySettings(s).Donation == "enforce" && (check == nil || check.State != "exempt" && (check.State != "ok" || check.PassedAt == 0)) {
+	if !relayMigrationVerified(target, relayVerifySettings(s)) {
 		return false
 	}
 	route, ok := LoadDoc[Route](s, "routes", target.RouteID)
@@ -192,11 +192,15 @@ func (a *App) relayMigrateRules(w http.ResponseWriter, r *http.Request) {
 		}
 		sort.Slice(sources, func(i, j int) bool { return sources[i].ID < sources[j].ID })
 		accepted := 0
+		resources := newRelayBuildBatch()
 		for _, source := range sources {
 			skip := func(reason string) {
 				report.Skipped = append(report.Skipped, relayCrossMigrationItem{RuleID: source.ID, Reason: reason})
 			}
 			switch {
+			case source.State == "paused":
+				skip("paused")
+				continue
 			case source.MigratedFromRuleID != "" && idx.byID[source.MigratedFromRuleID] != nil:
 				skip("upstream_migrating")
 				continue
@@ -229,7 +233,7 @@ func (a *App) relayMigrateRules(w http.ResponseWriter, r *http.Request) {
 				skip("target_exists")
 				continue
 			}
-			built, err := a.relayBuildCrossMigrationRule(s, user, target, source, in.MigrationID, now)
+			built, err := a.relayBuildCrossMigrationRule(s, user, target, source, in.MigrationID, now, resources)
 			if err != nil {
 				report.Failed = append(report.Failed, relayCrossMigrationItem{RuleID: source.ID, Reason: err.Error()})
 				continue
@@ -267,7 +271,7 @@ func (a *App) relayMigrateRules(w http.ResponseWriter, r *http.Request) {
 // relayBuildCrossMigrationRule builds the target rule for source: the same
 // approved target, taken from the source's exit (never from its sealed
 // configuration, which names the old entry), and the same credentials.
-func (a *App) relayBuildCrossMigrationRule(s *State, user *User, target Route, source UserRule, migrationID string, now int64) (UserRule, error) {
+func (a *App) relayBuildCrossMigrationRule(s *State, user *User, target Route, source UserRule, migrationID string, now int64, resources *relayBuildBatch) (UserRule, error) {
 	if source.SealedConfig == "" {
 		return UserRule{}, errors.New("源规则没有可迁移的配置")
 	}
@@ -289,7 +293,7 @@ func (a *App) relayBuildCrossMigrationRule(s *State, user *User, target Route, s
 	}
 	defer clear(raw)
 	udp := source.UDP != "" && relayVerifySettings(s).Donation != "off" && relayAgentsCapable(s, relayRouteAgents(target), relayruntime.UDPForwardCapability)
-	built, err := a.relayBuildRule(s, user, target, relayRuleSpec{TargetHash: source.TargetHash, TargetHost: source.TargetHost, TargetPort: source.TargetPort, TargetAddresses: addresses, RequestID: "migration:" + migrationID, Config: raw, UDPEligible: udp}, now)
+	built, err := a.relayBuildRule(s, user, target, relayRuleSpec{Batch: resources, TargetHash: source.TargetHash, TargetHost: source.TargetHost, TargetPort: source.TargetPort, TargetAddresses: addresses, RequestID: "migration:" + migrationID, Config: raw, UDPEligible: udp}, now)
 	if err != nil {
 		return UserRule{}, err
 	}

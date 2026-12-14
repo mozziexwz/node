@@ -48,6 +48,18 @@ func cloneState(s *State) (*State, error) {
 	return &result, err
 }
 
+// A heartbeat can arrive between preview and restore on any path. Keep
+// topology, generation and stop proof on retiring and prepared segments.
+func stripRestoreHeartbeats(raw any) {
+	segments, _ := raw.([]any)
+	for _, item := range segments {
+		segment, _ := item.(map[string]any)
+		for _, key := range []string{"ackAt", "lastLease", "runtimeObservedAt"} {
+			delete(segment, key)
+		}
+	}
+}
+
 func restoreScopeFingerprint(s *State) (string, error) {
 	// Money/traffic may continue to arrive during maintenance. We merge the latest
 	// complete current state inside the write transaction rather than rejecting it.
@@ -79,12 +91,16 @@ func restoreScopeFingerprint(s *State) (string, error) {
 				delete(document, "inputBytes")
 				delete(document, "outputBytes")
 				delete(document, "trafficEntitlementVersion")
+				stripRestoreHeartbeats(document["segments"])
+				stripRestoreHeartbeats(document["retiringSegments"])
+				migration, _ := document["migration"].(map[string]any)
+				stripRestoreHeartbeats(migration["pendingSegments"])
 				rule, _ := LoadDoc[UserRule](s, "user_rules", id)
 				if restoreRuleNeedsRecovery(s, rule) {
 					if segments, ok := document["segments"].([]any); ok {
 						for _, rawSegment := range segments {
 							if segment, ok := rawSegment.(map[string]any); ok {
-								for _, key := range []string{"ackState", "ackAt", "lastLease", "appliedGeneration", "stopConfirmed", "everReady", "runtimeObservedAt", "runtimeState"} {
+								for _, key := range []string{"ackState", "appliedGeneration", "stopConfirmed", "everReady", "runtimeState"} {
 									delete(segment, key)
 								}
 							}

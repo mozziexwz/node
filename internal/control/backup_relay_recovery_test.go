@@ -257,6 +257,60 @@ func TestRestoreRecoveryEvidenceDoesNotRequireFreshCapabilities(t *testing.T) {
 	}
 }
 
+func TestRestoreMigrationHeartbeats(t *testing.T) {
+	h, key := migrationFixture(t, 3)
+	h.confirmRoute(t, "route", h.moveEntry(2))
+	fingerprint := func() string {
+		t.Helper()
+		var hash string
+		if err := h.app.Store.View(func(s *State) error {
+			var err error
+			hash, err = restoreScopeFingerprint(s)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return hash
+	}
+	for _, path := range []string{"pending", "retiring"} {
+		get := func(r *UserRule) *RelaySegment {
+			if path == "pending" {
+				return &r.Migration.PendingSegments[0]
+			}
+			return &r.RetiringSegments[0].RelaySegment
+		}
+		if path == "retiring" {
+			h.settle(t)
+		}
+		before := fingerprint()
+		h.editRule(t, key, func(r *UserRule) {
+			seg := get(r)
+			seg.AckAt++
+			seg.LastLease++
+			seg.RuntimeObservedAt++
+		})
+		if fingerprint() != before {
+			t.Fatalf("%s heartbeat changed restore scope", path)
+		}
+		h.editRule(t, key, func(r *UserRule) { get(r).Runtime.ListenPort++ })
+		if fingerprint() == before {
+			t.Fatalf("%s port change ignored", path)
+		}
+		h.editRule(t, key, func(r *UserRule) { seg := get(r); seg.Runtime.ListenPort--; seg.StopConfirmed = !seg.StopConfirmed })
+		if fingerprint() == before {
+			t.Fatalf("%s stop confirmation ignored", path)
+		}
+		h.editRule(t, key, func(r *UserRule) { seg := get(r); seg.StopConfirmed = !seg.StopConfirmed })
+		if path == "retiring" {
+			time.Sleep(5 * time.Millisecond)
+			h.step(t, 0)
+			if fingerprint() != before {
+				t.Fatal("retiring agent ACK invalidated preflight")
+			}
+		}
+	}
+}
+
 func TestRestorePreflightBindsV2ResourceIdentityButNotObservations(t *testing.T) {
 	s := newState()
 	rule := restoreRelayFixture(t, s, "user", 2)

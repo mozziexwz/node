@@ -9,6 +9,16 @@ import (
 	"github.com/mozziexwz/node/internal/relayruntime"
 )
 
+func applyRelayTrafficV2(s *State, agent RelayAgent, report relayruntime.V2Traffic, now int64) (relayruntime.V2TrafficAck, error) {
+	keys := map[string]string{}
+	for key := range s.Docs["user_rules"] {
+		if r, ok := LoadDoc[UserRule](s, "user_rules", key); ok {
+			keys[r.ID] = key
+		}
+	}
+	return applyRelayTrafficV2Indexed(s, agent, report, now, keys)
+}
+
 func billingV2Fixture(t *testing.T) (*State, RelayAgent, UserRule, relayruntime.V2Traffic, int64) {
 	t.Helper()
 	s := newState()
@@ -29,6 +39,35 @@ func billingV2Fixture(t *testing.T) (*State, RelayAgent, UserRule, relayruntime.
 	now := time.Now().UnixMilli()
 	sample := relayruntime.V2Traffic{Traffic: relayruntime.Traffic{ID: rule.ID, Version: 1, Epoch: "billing-stream-unique-epoch", Sequence: 1, InputBytes: 100, OutputBytes: 200, EntitlementVersion: 1}, BillingPeriodID: grant, CollectedFrom: now, CollectedUntil: now + 1000}
 	return s, agent, rule, sample, now + 2000
+}
+
+func TestRelayV2IndexedTrafficUsesLatestBalances(t *testing.T) {
+	s, agent, rule, sample, now := billingV2Fixture(t)
+	// Keep both samples inside one billing month, including at midnight.
+	sample.CollectedFrom, sample.CollectedUntil = now, now
+	keys := map[string]string{rule.ID: "member:route"}
+	for i := 1; i <= 3; i++ {
+		sample.Sequence = int64(i)
+		sample.InputBytes = int64(i * 100)
+		if i == 3 {
+			archived, _ := LoadDoc[UserRule](s, "user_rules", "member:route")
+			DeleteDoc(s, "user_rules", "member:route")
+			if err := SaveDoc(s, "relay_rule_archive", rule.ID, archived); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for range 2 {
+			ack, err := applyRelayTrafficV2Indexed(s, agent, sample, now, keys)
+			if err != nil || ack.Sequence != sample.Sequence {
+				t.Fatalf("sequence %d: %v", i, err)
+			}
+		}
+	}
+	r, _ := LoadDoc[UserRule](s, "relay_rule_archive", rule.ID)
+	period, _ := LoadDoc[RelayBillingPeriodV2](s, "relay_v2_billing_periods", "member:1")
+	if r.TrafficBytes != 500 || r.InputBytes != 300 || r.OutputBytes != 200 || period.ConfirmedBytes != 500 || s.Users["member"].TrafficUsed != 500 {
+		t.Fatalf("unexpected billing totals: %d, %d, %d", r.TrafficBytes, period.ConfirmedBytes, s.Users["member"].TrafficUsed)
+	}
 }
 
 func TestRelayV2TrafficHistoricalPeriodDedupAndExplicitAck(t *testing.T) {

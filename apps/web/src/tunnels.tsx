@@ -314,6 +314,7 @@ export function RouteBuilder() {
       route
         ? {
             ...structuredClone(route),
+            originalTrafficMode: route.trafficMode,
             exit: {
               ...newStage(),
               ...route.exit,
@@ -356,8 +357,23 @@ export function RouteBuilder() {
           },
     );
   }
+  function billingChanged(draft: RecordData) {
+    const multiplier = Math.round(Number(draft.multiplierText) * 1000);
+    return (
+      /^\d+(\.\d{1,3})?$/.test(draft.multiplierText) &&
+      multiplier >= 1 &&
+      multiplier <= 100000 &&
+      (draft.trafficMode !== draft.originalTrafficMode ||
+        multiplier !== (draft.trafficMultiplierPermille || 1000))
+    );
+  }
   const change = (patch: RecordData) =>
-    setEditing((current) => (current ? { ...current, ...patch } : current));
+    setEditing((current) => {
+      if (!current) return current;
+      const next = { ...current, ...patch };
+      if (!billingChanged(next)) next.applyBillingToExisting = false;
+      return next;
+    });
   function applyPreset(preset: "direct" | "ix_port" | "ix_tunnel") {
     if (preset === "direct") {
       change({
@@ -717,7 +733,8 @@ export function RouteBuilder() {
                   {
                     ...payload,
                     graceHours: grace,
-                    applyBillingToExisting: !!editing.applyBillingToExisting,
+                    applyBillingToExisting:
+                      billingChanged(editing) && !!editing.applyBillingToExisting,
                     parallelProtocol: !!editing.parallelProtocol,
                     cancelPendingMigration: !!editing.cancelPendingMigration,
                   },
@@ -986,11 +1003,16 @@ export function RouteBuilder() {
                   />
                   <Check
                     className="mt16"
-                    checked={!!editing.applyBillingToExisting}
+                    disabled={!billingChanged(editing)}
+                    checked={billingChanged(editing) && !!editing.applyBillingToExisting}
                     onChange={(e) =>
                       change({ applyBillingToExisting: e.target.checked })
                     }
-                    label="同步更新已有规则计费（流量计算方式与倍率变更对存量规则生效，不断流）"
+                    label={
+                      billingChanged(editing)
+                        ? "同步更新已有规则计费（流量计算方式与倍率变更对存量规则生效，不断流）"
+                        : "同步更新已有规则计费（仅在本次修改流量计算方式或倍率后可选）"
+                    }
                   />
                   {editing.type === "tunnel" && (
                     <Check
@@ -1041,6 +1063,7 @@ const migrateReasons: Record<string, string> = {
   already_migrating: "已在迁移中",
   front_not_supported_in_batch: "带自备前置机，需用户在新线路自行重建",
   not_running: "未在运行",
+  paused: "规则已暂停",
   migration_in_progress: "正在切换节点，稍后再试",
   recovery_required: "正在恢复核对",
   not_entitled: "用户套餐已失效",
