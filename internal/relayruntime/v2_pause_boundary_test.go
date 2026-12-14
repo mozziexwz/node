@@ -2,6 +2,7 @@ package relayruntime
 
 import (
 	"context"
+	"encoding/json"
 	"net"
 	"net/http/httptest"
 	"path/filepath"
@@ -376,4 +377,258 @@ func TestV2ContinuousKeepLastAndGen3ReadyAndLegacyDiskState(t *testing.T) {
 		}
 		s2.mu.Unlock()
 	})
+}
+
+func TestV2LegacyPostPauseGen3IsolatedOnFrozenRestart(t *testing.T) {
+	waitListening := func(t *testing.T, port int, wantUp bool) {
+		t.Helper()
+		deadline := time.Now().Add(4 * time.Second)
+		addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
+		if !wantUp {
+			time.Sleep(150 * time.Millisecond)
+			if c, err := net.DialTimeout("tcp4", addr, 150*time.Millisecond); err == nil {
+				c.Close()
+				t.Fatalf("port %d accepted TCP connection when it should stay isolated", port)
+			}
+			return
+		}
+		for time.Now().Before(deadline) {
+			if c, err := net.DialTimeout("tcp4", addr, 150*time.Millisecond); err == nil {
+				c.Close()
+				return
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		t.Fatalf("port %d never started listening", port)
+	}
+
+	makeGen := func(ruleID, target string, gen int64, bp string) V2Command {
+		cmd := v2TestCommand(t, ruleID, target)
+		cmd.CommandID = ruleID + "-cmd-" + strconv.FormatInt(gen, 10)
+		cmd.Generation = gen
+		cmd.BillingPeriodID = bp
+		cmd.Rule.Billing = true
+		cmd.Rule.EntitlementVersion = 1
+		h, err := RuntimeHash(*cmd.Rule)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cmd.RuntimeHash = h
+		return cmd
+	}
+
+	for _, recoveryRequired := range []bool{false, true} {
+		mode := "cache_only"
+		if recoveryRequired {
+			mode = "recovery_required"
+		}
+		t.Run(mode, func(t *testing.T) {
+			s, _, target := v2TestFixture(t)
+
+			// 1. Legacy Gen1 -> (Gen2 pause not visible directly) -> Gen3 failed with LastApplied=Gen1.
+			lfGen1 := makeGen("legacy-failed-rule-01", target, 1, "bp-lf-gen1")
+			lfGen3 := makeGen("legacy-failed-rule-01", target, 3, "bp-lf-gen3")
+
+			// 2. Legacy Gen1 -> (Gen2 pause) -> Gen3 persisted with LastApplied=Gen1.
+			lpGen1 := makeGen("legacy-persisted-001", target, 1, "bp-lp-gen1")
+			lpGen3 := makeGen("legacy-persisted-001", target, 3, "bp-lp-gen3")
+
+			// 3. Healthy sibling Gen1 ready.
+			okGen1 := makeGen("healthy-keep-rule-01", target, 1, "bp-ok-gen1")
+
+			// 4. Continuous Gen1 -> Gen2 failed (no generation gap): must preserve keep_last on Gen1.
+			contGen1 := makeGen("continuous-gen2-0001", target, 1, "bp-cont-gen1")
+			contGen2 := makeGen("continuous-gen2-0001", target, 2, "bp-cont-gen2")
+
+			disk := v2DiskState{
+				Schema:           ProtocolV2,
+				OfflinePolicy:    KeepLast,
+				ServerURL:        s.cfg.ServerURL,
+				AgentID:          "agent-test-v2",
+				ControlEpoch:     "control-epoch-v2",
+				Revision:         10,
+				RecoveryRequired: recoveryRequired,
+				Records: map[string]v2Record{
+					lfGen1.RuleID:   {Command: lfGen3, State: "failed", LastApplied: &lfGen1},
+					lpGen1.RuleID:   {Command: lpGen3, State: "persisted", LastApplied: &lpGen1},
+					okGen1.RuleID:   {Command: okGen1, State: "ready", LastApplied: &okGen1},
+					contGen1.RuleID: {Command: contGen2, State: "failed", LastApplied: &contGen1},
+				},
+			}
+			if recoveryRequired {
+				disk.ManagementToken = "recovery-mgmt-token-0123456789abcdef"
+				disk.Recovery = &v2RecoveryCheckpoint{RecoveryID: "rec_legacy_0123456789"}
+			}
+			rawDisk, err := json.Marshal(disk)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var roundTrip v2DiskState
+			if err := strictV2JSON(rawDisk, &roundTrip); err != nil {
+				t.Fatalf("legacy/rollback strictV2JSON schema check failed: %v", err)
+			}
+			if err := writeV2PrivateJSON(s.v2.path, disk); err != nil {
+				t.Fatal(err)
+			}
+
+			// Seed retained traffic journal sample to verify no global billing/traffic wipe.
+			pendingEpoch := "epoch-legacy-traffic-001"
+			sample := V2Traffic{
+				ID:                 lfGen1.RuleID,
+				Version:            1,
+				Epoch:              pendingEpoch,
+				BillingPeriodID:    "bp-lf-gen1",
+				Sequence:           1,
+				InputBytes:         4096,
+				OutputBytes:        8192,
+				CollectedFrom:      1000,
+				CollectedUntil:     2000,
+				EntitlementVersion: 1,
+			}
+			if err := writeV2PrivateJSON(filepath.Join(s.cfg.StateDir, "traffic-v2-journal.json"), v2TrafficState{
+				SchemaVersion: 2,
+				Pending:       map[string]V2Traffic{pendingEpoch: sample},
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			cold, coldCtx := v2ColdRestart(t, s.cfg, recoveryRequired)
+			// Verify healthy sibling and continuous Gen1->Gen2 keep_last still run.
+			waitListening(t, okGen1.Rule.ListenPort, true)
+			waitListening(t, contGen1.Rule.ListenPort, true)
+			// Verify generation-gap legacy records do NOT listen on old Gen1 ports.
+			waitListening(t, lfGen1.Rule.ListenPort, false)
+			waitListening(t, lpGen1.Rule.ListenPort, false)
+
+			cold.mu.Lock()
+			if cold.processes[lfGen1.RuleID] != nil || cold.processes[lpGen1.RuleID] != nil {
+				cold.mu.Unlock()
+				t.Fatal("legacy generation-gap rule started old process during frozen restart")
+			}
+			if p := cold.processes[contGen1.RuleID]; p == nil || p.v2BillingPeriod != "bp-cont-gen1" {
+				cold.mu.Unlock()
+				t.Fatalf("continuous keep_last lost process or billing period: %+v", p)
+			}
+			if got := cold.v2Traffic.Pending[pendingEpoch]; got != sample {
+				cold.mu.Unlock()
+				t.Fatalf("pending traffic sample altered/wiped: got=%+v want=%+v", got, sample)
+			}
+			if cold.v2.disk.Records[lfGen1.RuleID].LastApplied == nil || cold.v2.disk.Records[lpGen1.RuleID].LastApplied == nil {
+				cold.mu.Unlock()
+				t.Fatal("LastApplied recovery evidence unexpectedly wiped from disk record")
+			}
+			cold.mu.Unlock()
+
+			if recoveryRequired {
+				// Recovery snapshot preserves ExpectedLastApplied & pending traffic.
+				snap, err := cold.recoverySnapshot()
+				if err != nil {
+					t.Fatalf("recoverySnapshot failed: %v", err)
+				}
+				var foundLF bool
+				for _, rec := range snap.Records {
+					if rec.RuleID == lfGen1.RuleID {
+						foundLF = true
+						if rec.LastApplied == nil || rec.LastApplied.Generation != 1 {
+							t.Fatalf("snapshot lost ExpectedLastApplied for legacy record: %+v", rec)
+						}
+					}
+				}
+				if !foundLF || len(snap.Traffic) == 0 {
+					t.Fatalf("snapshot missing expected record or pending traffic: foundLF=%v traffic=%+v", foundLF, snap.Traffic)
+				}
+
+				// Recovery stop on non-ready records produces terminal stopped proof in v2Request ACKs,
+				// while unchanged healthy rule okGen1 adopts cleanly.
+				plan := recoveryTestPlan(cold, snap)
+				for i := range plan.Decisions {
+					d := &plan.Decisions[i]
+					if d.RuleID != okGen1.RuleID {
+						d.Action = "stop"
+						stopCmd := V2Command{
+							CommandID:  d.RuleID + "-stop-4",
+							RuleID:     d.RuleID,
+							Generation: d.ExpectedCommand.Generation + 1,
+							Action:     "revoke",
+						}
+						d.Command = &stopCmd
+					}
+				}
+				if _, err := cold.applyRecoveryPlan(coldCtx, plan); err != nil {
+					t.Fatalf("applyRecoveryPlan failed: %v", err)
+				}
+				reqAfter := cold.v2Request("recovery-stop-check")
+				var stoppedAck, keepTraffic bool
+				for _, ack := range reqAfter.Acks {
+					if ack.RuleID == lfGen1.RuleID && ack.State == "stopped" {
+						stoppedAck = true
+					}
+				}
+				for _, tr := range reqAfter.Traffic {
+					if tr.Epoch == pendingEpoch && tr.BillingPeriodID == "bp-lf-gen1" && tr.Sequence == 1 {
+						keepTraffic = true
+					}
+				}
+				if !stoppedAck || !keepTraffic {
+					t.Fatalf("expected stopped proof ACK and preserved billing traffic, stoppedAck=%v keepTraffic=%v req=%+v", stoppedAck, keepTraffic, reqAfter)
+				}
+				return
+			}
+
+			// In cache_only mode, pending traffic appears once until acknowledged and clears cleanly after ACK.
+			syncBefore := cold.v2Request("test-instance-pre")
+			var sawPending bool
+			for _, tr := range syncBefore.Traffic {
+				if tr.Epoch == pendingEpoch && tr.BillingPeriodID == "bp-lf-gen1" {
+					sawPending = true
+				}
+			}
+			if !sawPending {
+				t.Fatalf("expected retained traffic sample before ACK, got %+v", syncBefore.Traffic)
+			}
+
+			// Once live sync reconnects with empty commands (clearing cacheOnly and reconciling persisted lfGen3 to ready),
+			// subsequent cold restart listens ONLY on lfGen3's port with lfGen3's billing period (never Gen1).
+			req := cold.v2Request("test-instance-live")
+			resp := V2SyncResponse{
+				ProtocolVersion:  ProtocolV2,
+				AgentID:          req.AgentID,
+				RequestID:        req.RequestID,
+				ControlEpoch:     "control-epoch-v2",
+				PreviousRevision: req.AppliedRevision,
+				Revision:         req.AppliedRevision,
+				Status:           "ready",
+				OfflinePolicy:    KeepLast,
+				TrafficAcks:      []V2TrafficAck{{RuleID: lfGen1.RuleID, Epoch: pendingEpoch, Sequence: 1}},
+				Commands:         []V2Command{},
+			}
+			if err := cold.applyV2Response(coldCtx, req, resp); err != nil {
+				t.Fatalf("applyV2Response reconcile failed: %v", err)
+			}
+			v2WaitState(t, cold, coldCtx, lfGen3.RuleID, "ready")
+			syncAfterAck := cold.v2Request("test-instance-dedup")
+			for _, tr := range syncAfterAck.Traffic {
+				if tr.Epoch == pendingEpoch {
+					t.Fatalf("acked traffic epoch re-sent (dedup failed): %+v", tr)
+				}
+			}
+			cold.mu.Lock()
+			_, stillPending := cold.v2Traffic.Pending[pendingEpoch]
+			cold.mu.Unlock()
+			if stillPending {
+				t.Fatal("traffic ack did not clear acked pending epoch cleanly")
+			}
+			stopAllProcesses(t, cold)
+
+			cold2, _ := v2ColdRestart(t, s.cfg, false)
+			waitListening(t, lfGen3.Rule.ListenPort, true)
+			waitListening(t, lfGen1.Rule.ListenPort, false)
+			cold2.mu.Lock()
+			p3 := cold2.processes[lfGen3.RuleID]
+			cold2.mu.Unlock()
+			if p3 == nil || p3.rule.ListenPort != lfGen3.Rule.ListenPort || p3.v2BillingPeriod != "bp-lf-gen3" {
+				t.Fatalf("post-ready restart did not run Gen3 config/billing: %+v", p3)
+			}
+		})
+	}
 }

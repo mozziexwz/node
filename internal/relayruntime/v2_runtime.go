@@ -432,7 +432,7 @@ func (s *runtimeState) reconcileFrozenV2Locked(ctx context.Context) error {
 			continue
 		} // Never replace an active listener while frozen.
 		delete(s.processes, id)
-		if record.LastApplied == nil || time.Now().Before(s.v2.retryAt[id]) {
+		if !v2FrozenLastAppliedTrustworthy(record) || time.Now().Before(s.v2.retryAt[id]) {
 			continue
 		}
 		last := record.LastApplied
@@ -446,6 +446,20 @@ func (s *runtimeState) reconcileFrozenV2Locked(ctx context.Context) error {
 		s.processes[id].v2BillingPeriod = last.BillingPeriodID
 	}
 	return firstErr
+}
+
+// v2FrozenLastAppliedTrustworthy rejects frozen keep_last auto-restart when an
+// unready record spans a generation gap (such as legacy pre-pause states where
+// an intermediate pause/stop cannot be ruled out), while retaining recovery
+// snapshots and preserving normal continuous keep_last restarts.
+func v2FrozenLastAppliedTrustworthy(record v2Record) bool {
+	if record.LastApplied == nil || !v2RunningAction(record.Command.Action) {
+		return false
+	}
+	if record.Command.Generation == record.LastApplied.Generation {
+		return sameV2Command(record.Command, *record.LastApplied)
+	}
+	return record.Command.Generation == record.LastApplied.Generation+1
 }
 
 func (s *runtimeState) v2Request(instanceID string) V2SyncRequest {
