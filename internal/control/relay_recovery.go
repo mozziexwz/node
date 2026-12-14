@@ -429,6 +429,7 @@ func relayRecoveryFindOwner(s *State, agentID, v2RuleID string) (recoverySegment
 			found = true
 			return true
 		}
+		// segments: active-only (pending and retiring segments follow with their role)
 		for _, seg := range rule.Segments {
 			if !check(seg, "active", nil) {
 				return recoverySegmentOwner{}, false, true
