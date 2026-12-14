@@ -34,6 +34,15 @@ const newStage = (): Stage => ({
   strategy: "round",
   connectIp: "",
 });
+const normalizeStage = (stage?: Partial<Stage> | null): Stage => {
+  const fallback = newStage();
+  return {
+    agentIds: Array.isArray(stage?.agentIds) ? [...stage.agentIds] : [],
+    protocol: stage?.protocol || fallback.protocol,
+    strategy: stage?.strategy || fallback.strategy,
+    connectIp: stage?.connectIp || "",
+  };
+};
 const addresses = (node?: RecordData): string[] =>
   node
     ? [
@@ -315,11 +324,11 @@ export function RouteBuilder() {
         ? {
             ...structuredClone(route),
             originalTrafficMode: route.trafficMode,
-            exit: {
-              ...newStage(),
-              ...route.exit,
-              agentIds: route.exit?.agentIds || [],
-            },
+            addressPreference: route.addressPreference || "auto",
+            hops: Array.isArray(route.hops)
+              ? route.hops.map((hop: Stage) => normalizeStage(hop))
+              : [],
+            exit: normalizeStage(route.exit),
             entryAddressesText: route.entryAuto
               ? ""
               : (
@@ -357,21 +366,37 @@ export function RouteBuilder() {
           },
     );
   }
-  function billingChanged(draft: RecordData) {
-    const multiplier = Math.round(Number(draft.multiplierText) * 1000);
-    return (
-      /^\d+(\.\d{1,3})?$/.test(draft.multiplierText) &&
-      multiplier >= 1 &&
-      multiplier <= 100000 &&
-      (draft.trafficMode !== draft.originalTrafficMode ||
-        multiplier !== (draft.trafficMultiplierPermille || 1000))
-    );
+  function parseBillingMultiplier(text: string): number | null {
+    if (!/^\d+(\.\d{1,3})?$/.test(text)) return null;
+    const multiplier = Math.round(Number(text) * 1000);
+    if (multiplier < 1 || multiplier > 100000) return null;
+    return multiplier;
+  }
+  function billingState(draft: RecordData) {
+    const multiplier = parseBillingMultiplier(draft.multiplierText);
+    const originalMultiplier = draft.trafficMultiplierPermille || 1000;
+    if (multiplier === null) {
+      return { valid: false, changed: false, restoredToOriginal: false };
+    }
+    const changed =
+      draft.trafficMode !== draft.originalTrafficMode ||
+      multiplier !== originalMultiplier;
+    return { valid: true, changed, restoredToOriginal: !changed };
   }
   const change = (patch: RecordData) =>
     setEditing((current) => {
       if (!current) return current;
       const next = { ...current, ...patch };
-      if (!billingChanged(next)) next.applyBillingToExisting = false;
+      if (patch.type === "tunnel") {
+        next.hops = Array.isArray(next.hops)
+          ? next.hops.map((hop: Stage) => normalizeStage(hop))
+          : [];
+        next.exit = normalizeStage(next.exit);
+        next.addressPreference = next.addressPreference || "auto";
+      }
+      if (billingState(next).restoredToOriginal) {
+        next.applyBillingToExisting = false;
+      }
       return next;
     });
   function applyPreset(preset: "direct" | "ix_port" | "ix_tunnel") {
@@ -694,10 +719,8 @@ export function RouteBuilder() {
             onSubmit={async () => {
               if (!/^\d+(\.\d{1,3})?$/.test(editing.multiplierText))
                 throw new Error("流量倍率最多三位小数");
-              const multiplier = Math.round(
-                Number(editing.multiplierText) * 1000,
-              );
-              if (multiplier < 1 || multiplier > 100000)
+              const multiplier = parseBillingMultiplier(editing.multiplierText);
+              if (multiplier === null)
                 throw new Error("流量倍率须为 0.001–100");
               const payload = {
                 name: editing.name,
@@ -711,9 +734,16 @@ export function RouteBuilder() {
                   .map((v: string) => v.trim())
                   .filter(Boolean),
                 addressPreference: editing.addressPreference,
-                hops: editing.type === "tunnel" ? editing.hops : [],
+                hops:
+                  editing.type === "tunnel"
+                    ? (editing.hops || []).map((hop: Stage) =>
+                        normalizeStage(hop),
+                      )
+                    : [],
                 exit:
-                  editing.type === "tunnel" ? editing.exit : { agentIds: [] },
+                  editing.type === "tunnel"
+                    ? normalizeStage(editing.exit)
+                    : { agentIds: [] },
                 requireFront: editing.requireFront,
                 allowAnyFrontSource: !!editing.allowAnyFrontSource,
                 allowAnyHopSource:
@@ -734,7 +764,8 @@ export function RouteBuilder() {
                     ...payload,
                     graceHours: grace,
                     applyBillingToExisting:
-                      billingChanged(editing) && !!editing.applyBillingToExisting,
+                      billingState(editing).changed &&
+                      !!editing.applyBillingToExisting,
                     parallelProtocol: !!editing.parallelProtocol,
                     cancelPendingMigration: !!editing.cancelPendingMigration,
                   },
@@ -1003,13 +1034,16 @@ export function RouteBuilder() {
                   />
                   <Check
                     className="mt16"
-                    disabled={!billingChanged(editing)}
-                    checked={billingChanged(editing) && !!editing.applyBillingToExisting}
+                    disabled={!billingState(editing).changed}
+                    checked={
+                      billingState(editing).changed &&
+                      !!editing.applyBillingToExisting
+                    }
                     onChange={(e) =>
                       change({ applyBillingToExisting: e.target.checked })
                     }
                     label={
-                      billingChanged(editing)
+                      billingState(editing).changed
                         ? "同步更新已有规则计费（流量计算方式与倍率变更对存量规则生效，不断流）"
                         : "同步更新已有规则计费（仅在本次修改流量计算方式或倍率后可选）"
                     }

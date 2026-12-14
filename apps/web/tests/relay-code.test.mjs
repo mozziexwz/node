@@ -154,7 +154,9 @@ test(
       });
       page.setDefaultTimeout(7000);
       const errors = [],
-        writes = [];
+        writes = [],
+        taskResults = new Map();
+      let taskSeq = 0;
       page.on("pageerror", (error) => errors.push(error.message));
       await page.route("**/*", async (route) => {
         const request = route.request(),
@@ -169,7 +171,20 @@ test(
             body: '<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1"><div id="root"></div>',
           });
         if (request.method() !== "GET") {
-          writes.push({ path: url.pathname, body: request.postDataJSON() });
+          const body = request.postDataJSON();
+          writes.push({ path: url.pathname, body });
+          if (url.pathname === "/api/relay-servers/inventory") {
+            const id = `inv-${++taskSeq}`;
+            taskResults.set(id, { os: "Debian 12", relays });
+            return route.fulfill({ json: { id } });
+          }
+          if (url.pathname === "/api/relay-servers/actions") {
+            const id = `act-${++taskSeq}`;
+            taskResults.set(id, {
+              managed: (body.items || []).map((itemId) => ({ id: itemId, ok: true })),
+            });
+            return route.fulfill({ json: { id } });
+          }
           if (url.pathname === "/api/relay-codes/preview")
             return route.fulfill({
               json: {
@@ -344,6 +359,14 @@ test(
           "/api/public/launcher": { launcher: {}, localApp: {} },
         }[url.pathname];
         if (json) return route.fulfill({ json });
+        if (url.pathname.startsWith("/api/tasks/")) {
+          const id = url.pathname.slice("/api/tasks/".length);
+          return route.fulfill({ json: { id, state: "succeeded" } });
+        }
+        if (url.pathname.startsWith("/api/relay-servers/results/")) {
+          const id = url.pathname.slice("/api/relay-servers/results/".length);
+          return route.fulfill({ json: taskResults.get(id) || {} });
+        }
         errors.push("Unexpected read " + url.pathname);
         return route.abort();
       });
@@ -741,6 +764,78 @@ test(
           await page.close();
         }
       });
+
+      await t.test(
+        "server manager bulk actions exclude filtered-out rows and prune hidden selection",
+        async () => {
+          const { page, errors, writes } = await fixture({ path: "/#codes" });
+          try {
+            await page.getByRole("tab", { name: "中转服务器管理" }).click();
+            await page.getByRole("button", { name: /读取中转列表/ }).click();
+            const rowA = page.getByLabel("选择 55661234@qq.com 的中转");
+            const rowB = page.getByLabel("选择 10086123@qq.com 的中转");
+            const search = page.getByPlaceholder("搜索邮箱、IP 或备注");
+            await expect(rowA).toBeVisible();
+            await expect(rowB).toBeVisible();
+
+            const selectTwoAndHideSecond = async () => {
+              await search.fill("");
+              await rowA.check();
+              await rowB.check();
+              await expect(page.locator(".batch-bar")).toContainText("已选 2 条中转");
+              await search.fill("5566");
+              await expect(rowB).toHaveCount(0);
+              await expect(page.locator(".batch-bar")).toContainText("已选 1 条中转");
+            };
+
+            // 1. Pause
+            await selectTwoAndHideSecond();
+            await page.locator(".batch-bar").getByRole("button", { name: "暂停" }).click();
+            await expect.poll(() => writes.filter((w) => w.path === "/api/relay-servers/actions").length).toBe(1);
+            await expect(page.getByText("暂停：成功 1 条")).toBeVisible();
+            assert.deepEqual(writes.filter((w) => w.path === "/api/relay-servers/actions")[0].body.items, ["aaar"]);
+
+            // 2. Resume
+            await selectTwoAndHideSecond();
+            await page.locator(".batch-bar").getByRole("button", { name: "恢复" }).click();
+            await expect.poll(() => writes.filter((w) => w.path === "/api/relay-servers/actions").length).toBe(2);
+            await expect(page.getByText("恢复：成功 1 条")).toBeVisible();
+            assert.deepEqual(writes.filter((w) => w.path === "/api/relay-servers/actions")[1].body.items, ["aaar"]);
+
+            // 3. Rate dialog
+            await selectTwoAndHideSecond();
+            await page.locator(".batch-bar").getByRole("button", { name: "修改带宽" }).click();
+            const rateDialog = page.getByRole("dialog");
+            await expect(rateDialog).toContainText("将修改以下 1 条中转的带宽");
+            await rateDialog.getByRole("button", { name: "修改带宽" }).click();
+            await expect.poll(() => writes.filter((w) => w.path === "/api/relay-servers/actions").length).toBe(3);
+            await expect(page.getByText("修改带宽：成功 1 条")).toBeVisible();
+            assert.deepEqual(writes.filter((w) => w.path === "/api/relay-servers/actions")[2].body.items, ["aaar"]);
+
+            // 4. Delete dialog
+            await selectTwoAndHideSecond();
+            await page.locator(".batch-bar").getByRole("button", { name: "删除" }).click();
+            const deleteDialog = page.getByRole("dialog");
+            await expect(deleteDialog).toContainText("将删除以下 1 条中转");
+            await deleteDialog.getByLabel("我已了解删除的影响").check();
+            await deleteDialog.getByRole("button", { name: "删除中转" }).click();
+            await expect.poll(() => writes.filter((w) => w.path === "/api/relay-servers/actions").length).toBe(4);
+            await expect(page.getByText("删除：成功 1 条")).toBeVisible();
+            assert.deepEqual(writes.filter((w) => w.path === "/api/relay-servers/actions")[3].body.items, ["aaar"]);
+
+            // Clearing the filter must not re-check the previously hidden row.
+            await selectTwoAndHideSecond();
+            await search.fill("");
+            await expect(rowB).toBeVisible();
+            await expect(rowB).not.toBeChecked();
+            await expect(rowA).toBeChecked();
+            await expect(page.locator(".batch-bar")).toContainText("已选 1 条中转");
+            assert.deepEqual(errors, []);
+          } finally {
+            await page.close();
+          }
+        },
+      );
     } finally {
       await browser.close();
     }

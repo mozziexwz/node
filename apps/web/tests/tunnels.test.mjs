@@ -347,3 +347,226 @@ test(
     }
   },
 );
+
+test(
+  "port_forward -> tunnel populates stage defaults and billing sync retains intent until restored",
+  { timeout: 30000 },
+  async () => {
+    const compiled = await build({
+      stdin: {
+        contents: `
+          import React from 'react';
+          import {createRoot} from 'react-dom/client';
+          import './app.css';
+          import {RouteBuilder} from './tunnels';
+          createRoot(document.getElementById('fixture')).render(React.createElement(RouteBuilder));
+        `,
+        resolveDir: fileURLToPath(new URL("../src/", import.meta.url)),
+        loader: "jsx",
+      },
+      bundle: true,
+      write: false,
+      outdir: "in-memory",
+      format: "iife",
+      platform: "browser",
+    });
+    const script = compiled.outputFiles.find((file) =>
+      file.path.endsWith(".js"),
+    ).text;
+    const style = compiled.outputFiles.find((file) =>
+      file.path.endsWith(".css"),
+    ).text;
+    const browser = await chromium.launch({
+      headless: true,
+      ...(process.platform === "win32" ? { channel: "chrome" } : {}),
+    });
+    const page = await browser.newPage({
+      viewport: { width: 1440, height: 1000 },
+    });
+    const writes = [],
+      errors = [];
+    page.on("pageerror", (error) => errors.push(error.message));
+    const pfRoute = {
+      id: "route-pf",
+      name: "直连转隧道",
+      order: 1,
+      level: 1,
+      type: "port_forward",
+      trafficMode: "both",
+      trafficMultiplierPermille: 1000,
+      entryAgentId: "agent-entry",
+      entryAddresses: [],
+      entryAuto: true,
+      addressPreference: "",
+      hops: null,
+      exit: { agentIds: null, protocol: "", strategy: "", connectIp: "" },
+      requireFront: false,
+      allowAnyFrontSource: false,
+      allowAnyHopSource: false,
+      enabled: true,
+      online: true,
+      rateMbps: 10,
+    };
+    const tcpTunnelRoute = {
+      ...pfRoute,
+      id: "route-tcp",
+      name: "已有TCP隧道",
+      order: 2,
+      type: "tunnel",
+      addressPreference: "auto",
+      hops: [],
+      exit: {
+        agentIds: ["agent-exit"],
+        protocol: "tcp",
+        strategy: "fifo",
+        connectIp: "",
+      },
+    };
+    await page.route("**/*", async (requestRoute) => {
+      const request = requestRoute.request(),
+        url = new URL(request.url());
+      if (url.origin !== base) return requestRoute.abort();
+      if (url.pathname === "/")
+        return requestRoute.fulfill({
+          contentType: "text/html",
+          body: '<div id="fixture"></div>',
+        });
+      if (url.pathname === "/api/admin/routes" && request.method() === "GET")
+        return requestRoute.fulfill({
+          json: { routes: [pfRoute, tcpTunnelRoute] },
+        });
+      if (
+        url.pathname === "/api/admin/relay-agents" &&
+        request.method() === "GET"
+      )
+        return requestRoute.fulfill({
+          json: {
+            agents: [
+              {
+                id: "agent-entry",
+                name: "入口节点",
+                address: "198.51.100.10",
+                online: true,
+              },
+              {
+                id: "agent-exit",
+                name: "出口节点",
+                address: "198.51.100.20",
+                online: true,
+              },
+            ],
+          },
+        });
+      if (request.method() !== "GET") {
+        writes.push({
+          path: url.pathname,
+          method: request.method(),
+          body: request.postDataJSON(),
+        });
+        return requestRoute.fulfill({ json: { ok: true } });
+      }
+      return requestRoute.fulfill({
+        status: 404,
+        json: { error: "unexpected" },
+      });
+    });
+    try {
+      await page.goto(base);
+      await page.addStyleTag({ content: style });
+      await page.addScriptTag({ content: script });
+
+      // 1. Switch port_forward (with null agentIds/hops and empty protocol/strategy)
+      // to tunnel: defaults populate cleanly and only picking exit node submits valid data.
+      await page
+        .getByRole("row")
+        .filter({ hasText: "直连转隧道" })
+        .getByRole("button", { name: "编辑", exact: true })
+        .click();
+      const dialog = page.getByRole("dialog");
+      await dialog.getByLabel("隧道类型").selectOption("tunnel");
+      const exitSection = dialog.locator("section", { hasText: "出口配置" });
+      await expect(exitSection.getByRole("combobox", { name: "协议" })).toHaveValue("tls");
+      await expect(exitSection.getByRole("combobox", { name: "负载策略" })).toHaveValue("round");
+      await exitSection.getByRole("combobox", { name: "节点" }).selectOption("agent-exit");
+      await dialog.getByRole("button", { name: "保存隧道", exact: true }).click();
+      await expect
+        .poll(() =>
+          writes.filter((w) => w.path === "/api/admin/routes/route-pf" && w.method === "PUT").length,
+        )
+        .toBe(1);
+      const pfPreview = writes.find(
+        (w) => w.path === "/api/admin/routes/route-pf/preview-save",
+      );
+      const pfSave = writes.find(
+        (w) => w.path === "/api/admin/routes/route-pf" && w.method === "PUT",
+      );
+      assert.equal(pfPreview.body.exit.protocol, "tls");
+      assert.equal(pfPreview.body.exit.strategy, "round");
+      assert.deepEqual(pfPreview.body.hops, []);
+      assert.equal(pfSave.body.exit.protocol, "tls");
+      assert.equal(pfSave.body.exit.strategy, "round");
+      assert.deepEqual(pfSave.body.exit.agentIds, ["agent-exit"]);
+      assert.deepEqual(pfSave.body.hops, []);
+      await expect(dialog).toHaveCount(0);
+
+      // 2. Existing tunnel preserves explicit "tcp"/"fifo" and retains billing sync
+      // intent across temporarily cleared multiplier "", clearing only on restoration.
+      await page
+        .getByRole("row")
+        .filter({ hasText: "已有TCP隧道" })
+        .getByRole("button", { name: "编辑", exact: true })
+        .click();
+      await expect(exitSection.getByRole("combobox", { name: "协议" })).toHaveValue("tcp");
+      await expect(exitSection.getByRole("combobox", { name: "负载策略" })).toHaveValue("fifo");
+
+      const syncBilling = dialog.getByLabel(/同步更新已有规则计费/);
+      const multiplier = dialog.getByLabel("流量倍率");
+      await expect(syncBilling).toBeDisabled();
+      await multiplier.fill("2");
+      await expect(syncBilling).toBeEnabled();
+      await syncBilling.check();
+      await expect(syncBilling).toBeChecked();
+
+      // Clear input before typing 0.5: intent must survive the temporarily empty value.
+      await multiplier.fill("");
+      await expect(syncBilling).toBeDisabled();
+      await expect(syncBilling).not.toBeChecked();
+      await multiplier.fill("0.5");
+      await expect(syncBilling).toBeEnabled();
+      await expect(syncBilling).toBeChecked();
+
+      await dialog.getByRole("button", { name: "保存隧道", exact: true }).click();
+      await expect
+        .poll(() =>
+          writes.filter((w) => w.path === "/api/admin/routes/route-tcp" && w.method === "PUT").length,
+        )
+        .toBe(1);
+      const tcpSave1 = writes.find(
+        (w) => w.path === "/api/admin/routes/route-tcp" && w.method === "PUT",
+      );
+      assert.equal(tcpSave1.body.trafficMultiplierPermille, 500);
+      assert.equal(tcpSave1.body.applyBillingToExisting, true);
+      assert.equal(tcpSave1.body.exit.protocol, "tcp");
+      assert.equal(tcpSave1.body.exit.strategy, "fifo");
+      await expect(dialog).toHaveCount(0);
+
+      // 3. Restoring to original (1 / 1.000) clears sync intent so re-editing does not auto-check it.
+      await page
+        .getByRole("row")
+        .filter({ hasText: "已有TCP隧道" })
+        .getByRole("button", { name: "编辑", exact: true })
+        .click();
+      await multiplier.fill("2");
+      await syncBilling.check();
+      await multiplier.fill("1.000");
+      await expect(syncBilling).toBeDisabled();
+      await expect(syncBilling).not.toBeChecked();
+      await multiplier.fill("0.5");
+      await expect(syncBilling).toBeEnabled();
+      await expect(syncBilling).not.toBeChecked();
+      assert.deepEqual(errors, []);
+    } finally {
+      await browser.close();
+    }
+  },
+);

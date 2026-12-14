@@ -1902,9 +1902,13 @@ function ServerManager({
     [dialog, setDialog] = useState<{
       kind: "rate" | "delete";
       items: RecordData[];
+      version: number;
     } | null>(null),
     [message, setMessage] = useState(""),
     [error, setError] = useState("");
+  const rowsVersion = useRef(0);
+  const dialogRef = useRef(dialog);
+  dialogRef.current = dialog;
   // Typed SSH stays only in this page's memory. A fingerprint check is valid
   // for 30 minutes, so it is reused instead of repeated for every action. A
   // ref, not state: connect() clears it and reads it in the same call, and a
@@ -1952,7 +1956,7 @@ function ServerManager({
     setPrepared({ ssh: value, at: Date.now() });
     return { ssh: value };
   }
-  async function read(next?: RecordData) {
+  async function read(next?: RecordData, opts?: { fromAction?: boolean }) {
     const plan =
       next ||
       (source === "stored"
@@ -1972,9 +1976,14 @@ function ServerManager({
     const done = await waitForTask(task.id, unmounted());
     if (done.state !== "succeeded") throw new Error(taskFailure(done));
     const result = await api(`/api/relay-servers/results/${task.id}`);
+    rowsVersion.current += 1;
     setRows(array(result, "relays"));
     setConnection({ ...plan, os: result.os, at: Date.now() });
     setSelected([]);
+    if (!opts?.fromAction && dialogRef.current) {
+      setMessage("中转列表已更新，请重新确认要操作的中转");
+    }
+    setDialog(null);
     setShowConnect(false);
   }
   async function connect() {
@@ -1992,8 +2001,28 @@ function ServerManager({
       onUsed();
     }
   }
-  async function act(action: string, items: RecordData[], rate?: number) {
+  async function act(
+    action: string,
+    items: RecordData[],
+    rate?: number,
+    expectedVersion?: number,
+  ) {
     if (working || !connection) return;
+    if (
+      expectedVersion !== undefined &&
+      expectedVersion !== rowsVersion.current
+    ) {
+      setDialog(null);
+      setError("中转列表已更新，请重新确认要操作的中转");
+      return;
+    }
+    const visibleIds = new Set(visible.map((row) => row.id));
+    const scoped = items.filter((item) => visibleIds.has(item.id));
+    if (!scoped.length || scoped.length !== items.length) {
+      setDialog(null);
+      setError("当前筛选或列表数据已变化，请重新确认要操作的中转");
+      return;
+    }
     setWorking(true);
     setError("");
     setMessage("");
@@ -2001,7 +2030,7 @@ function ServerManager({
       const task = await post("/api/relay-servers/actions", {
         ...(await target()),
         action,
-        items: items.map((item) => item.id),
+        items: scoped.map((item) => item.id),
         ...(action === "rate" ? { rateMbps: rate } : {}),
       });
       const done = await waitForTask(task.id, unmounted());
@@ -2018,7 +2047,7 @@ function ServerManager({
             : ""),
       );
       setDialog(null);
-      await read(connection);
+      await read(connection, { fromAction: true });
     } catch (e) {
       setError((e as Error).message);
     } finally {
@@ -2035,7 +2064,15 @@ function ServerManager({
           .toLowerCase()
           .includes(search.trim().toLowerCase())),
   );
-  const chosen = rows.filter((row) => selected.includes(row.id));
+  const visibleKey = visible.map((row) => row.id).join("\n");
+  useEffect(() => {
+    const keep = new Set(visibleKey ? visibleKey.split("\n") : []);
+    setSelected((prev) => {
+      const next = prev.filter((id) => keep.has(id));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [visibleKey]);
+  const chosen = visible.filter((row) => selected.includes(row.id));
   const count = (state: string) =>
     rows.filter((row) => row.state === state).length;
   return (
@@ -2259,7 +2296,13 @@ function ServerManager({
                 <Button
                   className="small"
                   disabled={working}
-                  onClick={() => setDialog({ kind: "rate", items: chosen })}
+                  onClick={() =>
+                    setDialog({
+                      kind: "rate",
+                      items: chosen,
+                      version: rowsVersion.current,
+                    })
+                  }
                 >
                   <Gauge size={14} />
                   修改带宽
@@ -2283,7 +2326,13 @@ function ServerManager({
                 <Button
                   className="small danger"
                   disabled={working}
-                  onClick={() => setDialog({ kind: "delete", items: chosen })}
+                  onClick={() =>
+                    setDialog({
+                      kind: "delete",
+                      items: chosen,
+                      version: rowsVersion.current,
+                    })
+                  }
                 >
                   <Trash2 size={14} />
                   删除
@@ -2324,10 +2373,12 @@ function ServerManager({
                     aria-label={`选择 ${row.user || "未记录使用者"} 的中转`}
                     checked={selected.includes(row.id)}
                     onChange={(e) =>
-                      setSelected(
+                      setSelected((prev) =>
                         e.target.checked
-                          ? [...selected, row.id]
-                          : selected.filter((id) => id !== row.id),
+                          ? prev.includes(row.id)
+                            ? prev
+                            : [...prev, row.id]
+                          : prev.filter((id) => id !== row.id),
                       )
                     }
                   />,
@@ -2380,7 +2431,11 @@ function ServerManager({
                         className="small"
                         disabled={working}
                         onClick={() =>
-                          setDialog({ kind: "rate", items: [row] })
+                          setDialog({
+                            kind: "rate",
+                            items: [row],
+                            version: rowsVersion.current,
+                          })
                         }
                       >
                         修改带宽
@@ -2418,7 +2473,11 @@ function ServerManager({
                       className="small danger"
                       disabled={working}
                       onClick={() =>
-                        setDialog({ kind: "delete", items: [row] })
+                        setDialog({
+                          kind: "delete",
+                          items: [row],
+                          version: rowsVersion.current,
+                        })
                       }
                     >
                       删除
@@ -2442,7 +2501,9 @@ function ServerManager({
           settings={settings}
           busy={working}
           onClose={() => setDialog(null)}
-          onSubmit={(rate) => void act("rate", dialog.items, rate)}
+          onSubmit={(rate) =>
+            void act("rate", dialog.items, rate, dialog.version)
+          }
         />
       )}
       {dialog?.kind === "delete" && (
@@ -2450,7 +2511,9 @@ function ServerManager({
           items={dialog.items}
           busy={working}
           onClose={() => setDialog(null)}
-          onSubmit={() => void act("delete", dialog.items)}
+          onSubmit={() =>
+            void act("delete", dialog.items, undefined, dialog.version)
+          }
         />
       )}
     </>
