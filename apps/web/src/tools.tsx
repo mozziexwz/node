@@ -1530,8 +1530,8 @@ export function ToolPage({
               <ToolForm kind={mode} user={user} settings={settings} />
             </div>
             <aside className="stack" style={{ alignContent: "start" }}>
-              {kind === "deploy" && (
-                <LocalHint kind="deploy" onNavigate={onNavigate} />
+              {(kind === "deploy" || kind === "dd") && (
+                <LocalHint kind={kind} onNavigate={onNavigate} />
               )}
               {kind === "dd" && (
                 <div className="card">

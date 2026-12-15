@@ -357,8 +357,7 @@ export function Guide({ navigate }: { navigate: (view: string) => void }) {
                     <li>
                       <CircleCheck size={15} aria-hidden="true" />
                       <span>
-                        系统为 Debian 11–13；不是的话，先在 VPS 控制面板重装为
-                        Debian 12
+                        需要 Debian 11–13。其他系统请先备份数据，再通过 VPS 控制面板或「DD 系统」重装为 Debian 12
                       </span>
                     </li>
                     <li>

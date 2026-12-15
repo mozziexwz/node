@@ -686,7 +686,7 @@ function LocalSection({
         number={place.number}
       />
       <p className="explain-lead">
-        在你自己的电脑上部署和管理 MSBOOST 节点与中转服务器。SSH 密码
+        在你自己的电脑上部署和管理 MSBOOST 节点、中转服务器，也能用 DD 重装系统。SSH 密码
         <b>只在你的电脑里使用</b>
         ，不经过本站，也不保存到硬盘。部署出的节点和网站部署的完全一样，配置文件直接给启动器用。
       </p>
@@ -702,7 +702,7 @@ function LocalSection({
           },
           {
             title: "不需要账户",
-            desc: "部署节点、配置中转服务器、帮朋友中转都在本机完成。中转码、捐赠权益和工单仍需在网站使用。",
+            desc: "部署节点、配置中转服务器、帮朋友中转和 DD 重装都由本机发起。中转码、捐赠权益和工单仍需在网站使用。",
           },
         ]}
         icons={[LockKeyhole, Server, UserRoundX]}

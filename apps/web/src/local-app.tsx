@@ -112,7 +112,7 @@ const compare: [string, React.ReactNode, React.ReactNode][] = [
     <small>双方交换两段文字，不交出 SSH 或配置</small>,
   ],
   ["卸载清理", yes, yes],
-  ["DD 系统", yes, <span className="no">暂不支持</span>],
+  ["DD 系统", yes, yes],
   ["捐赠权益、枫叶、工单", yes, <span className="no">请在网站使用</span>],
 ];
 
@@ -138,15 +138,31 @@ function LocalAppCompare() {
   );
 }
 
+const localHints = {
+  deploy: {
+    description: "用 MSBOOST 本地版在自己的电脑上部署，SSH 密码只在你的电脑里使用，不经过本站。",
+    benefits: ["部署出的节点和这里完全一样", "配置直接存进启动器，不用下载再导入"],
+  },
+  relay: {
+    description: "本地版也能配置中转服务器（可加前置机），SSH 密码只在你的电脑里使用，不经过本站。",
+    benefits: ["建好的中转和这里完全一样", "帮朋友中转时，双方都不用交出 SSH"],
+  },
+  dd: {
+    description: "用 MSBOOST 本地版在自己的电脑上重装 Debian 12，SSH 密码和新 root 密码不经过本站。重装会清空服务器数据，请先备份。",
+    benefits: ["支持保持或更换 SSH 端口和登录方式", "使用与网站相同的重装脚本，本地版不保存密码"],
+  },
+};
+
 // Shown at the top of the side column of the pages that ask for SSH.
 export function LocalHint({
   kind,
   onNavigate,
 }: {
-  kind: "deploy" | "relay";
+  kind: "deploy" | "relay" | "dd";
   onNavigate: (view: string) => void;
 }) {
   if (!useLocalApp()) return null;
+  const { description, benefits } = localHints[kind];
   return (
     <div className="card lc-hint">
       <div className="lc-hint-head">
@@ -155,24 +171,14 @@ export function LocalHint({
         </span>
         <h3>不想在网站填写 SSH？</h3>
       </div>
-      <p>
-        {kind === "deploy"
-          ? "用 MSBOOST 本地版在自己的电脑上部署，SSH 密码只在你的电脑里使用，不经过本站。"
-          : "本地版也能配置中转服务器（可加前置机），SSH 密码只在你的电脑里使用，不经过本站。"}
-      </p>
+      <p>{description}</p>
       <ul>
-        <li>
-          <Check size={14} aria-hidden="true" />
-          {kind === "deploy"
-            ? "部署出的节点和这里完全一样"
-            : "建好的中转和这里完全一样"}
-        </li>
-        <li>
-          <Check size={14} aria-hidden="true" />
-          {kind === "deploy"
-            ? "配置直接存进启动器，不用下载再导入"
-            : "帮朋友中转时，双方都不用交出 SSH"}
-        </li>
+        {benefits.map((benefit) => (
+          <li key={benefit}>
+            <Check size={14} aria-hidden="true" />
+            {benefit}
+          </li>
+        ))}
       </ul>
       <div>
         <Button className="soft" onClick={() => onNavigate("local")}>
@@ -198,7 +204,7 @@ export function LocalAppPage({
     <>
       <Header
         title="MSBOOST 本地版"
-        sub="在自己的电脑上部署和管理 MSBOOST 节点与中转服务器。SSH 密码只在你的电脑里使用，不经过本站。"
+        sub="在自己的电脑上部署和管理 MSBOOST 节点、中转服务器，也能用 DD 重装系统。SSH 密码只在你的电脑里使用，不经过本站。"
       />
       <ErrorNotice error={error} />
       {loading && !data ? (

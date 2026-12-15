@@ -47,6 +47,7 @@ async function localBrowser(run, { user = member, localApp = published } = {}) {
   const script = compiled.outputFiles.find((file) =>
     file.path.endsWith(".js"),
   ).text;
+  const css = compiled.outputFiles.find((file) => file.path.endsWith(".css")).text;
   const browser = await chromium.launch({
     headless: true,
     ...(process.platform === "win32" ? { channel: "chrome" } : {}),
@@ -68,7 +69,7 @@ async function localBrowser(run, { user = member, localApp = published } = {}) {
     if (url.pathname === "/" || url.pathname === "/home")
       return route.fulfill({
         contentType: "text/html",
-        body: `<div id="root"></div><script>${script}</script>`,
+        body: `<style>${css}</style><div id="root"></div><script>${script}</script>`,
       });
     if (url.pathname === "/api/admin/settings" && request.method() === "PUT") {
       saves.push(request.postDataJSON());
@@ -121,6 +122,21 @@ test(
       await expect(download).toHaveAttribute("rel", "noopener noreferrer");
       await expect(page.getByText("本地版和网站怎么选")).toBeVisible();
       await expect(page.getByText("只从本站下载")).toBeVisible();
+      const ddLocal = page.locator('.lc-rowname:text-is("DD 系统") + div + .lc-local');
+      await expect(ddLocal.locator('.yes [aria-label="支持"]')).toBeVisible();
+      await expect(ddLocal).not.toContainText("暂不支持");
+      await page.goto(base + "/#dd");
+      await expect(page.locator("aside > .lc-hint:first-child")).toBeVisible();
+      await expect(hint).toContainText("重装 Debian 12");
+      await expect(hint).toContainText("新 root 密码不经过本站");
+      for (const width of [1440, 375, 320]) {
+        await page.setViewportSize({ width, height: 900 });
+        await expect(hint).toBeVisible();
+        assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `DD overflow at ${width}px`);
+      }
+      await hint.getByRole("button", { name: "了解 MSBOOST 本地版" }).click();
+      await expect(page).toHaveURL(/#local$/);
+      await page.setViewportSize({ width: 1440, height: 1000 });
       await page.getByRole("button", { name: "使用指南" }).click();
       await page.getByRole("button", { name: "用 MSBOOST 本地版" }).click();
       await expect(page).toHaveURL(/#local$/);
@@ -141,6 +157,9 @@ test(
         await expect(
           page.getByRole("button", { name: "MSBOOST 本地版" }),
         ).toHaveCount(0);
+        await expect(page.locator(".lc-hint")).toHaveCount(0);
+        await page.goto(base + "/#dd");
+        await expect(page.getByRole("heading", { level: 1 })).toHaveText("DD 系统");
         await expect(page.locator(".lc-hint")).toHaveCount(0);
         await page.getByRole("button", { name: "使用指南" }).click();
         await expect(page.getByText("按步骤完成")).toBeVisible();

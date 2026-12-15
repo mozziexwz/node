@@ -451,7 +451,7 @@ export function LauncherSettings({
       <Notice>
         {product === "launcher"
           ? "这些信息显示在主页的「下载 MSBOOST 启动器」和控制台「MSBOOST 启动器」页面，访客无需登录也能看到。下载地址留空表示未发布；启动器发新版时只需改这里。"
-          : "这些信息显示在主页的「MSBOOST 本地版」区块、控制台「MSBOOST 本地版」页面，以及部署、中转页面的提示卡，访客无需登录也能看到。下载地址留空表示未发布，以上位置都不显示；本地版发新版时只需改这里。"}
+          : "这些信息显示在主页的「MSBOOST 本地版」区块、控制台「MSBOOST 本地版」页面，以及部署、中转、DD 页面的提示卡，访客无需登录也能看到。下载地址留空表示未发布，以上位置都不显示；本地版发新版时只需改这里。"}
       </Notice>
       <div className="form-grid mt24">
         <Field
