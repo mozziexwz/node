@@ -4,4 +4,4 @@ services:
     build:
       context: ..
       args:
-        VERSION: ${MSBOOST_VERSION:-v2.22.2}
+        VERSION: ${MSBOOST_VERSION:-v2.22.3}
