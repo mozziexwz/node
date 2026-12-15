@@ -59,6 +59,7 @@ export type AgentUpgradeMeta = {
   targetVersion?: string;
   panelEligible?: boolean;
   activeBatch?: AgentUpgradeBatch | null;
+  activeBatches?: AgentUpgradeBatch[];
 };
 
 export function isActiveUpgradeState(state?: string): boolean {
@@ -300,14 +301,17 @@ export function AgentBatchBanner({
   rows,
   busy,
   onResume,
+  multiple,
   onCancel,
 }: {
   batch?: AgentUpgradeBatch | null;
   rows: RecordData[];
   busy: boolean;
-  onResume: (batchId: string) => void;
+  multiple?: boolean;
+  onResume: (batchId: string, completed?: string) => void;
   onCancel: (batchId: string) => void;
 }) {
+  const [confirmed, setConfirmed] = useState("");
   if (!batch || (batch.status !== "running" && batch.status !== "paused"))
     return null;
   const nameOf = (id?: string) => {
@@ -315,6 +319,8 @@ export function AgentBatchBanner({
     const found = rows.find((r) => r.id === id);
     return found?.name || id;
   };
+  const failed = rows.find((r) => r.id === batch.failedAgentId);
+  const atTarget = failed && failed.version === batch.targetVersion;
   const completedCount = (batch.completed || []).length;
   const queuedCount = (batch.queue || []).length;
   const totalCount =
@@ -345,14 +351,21 @@ export function AgentBatchBanner({
             )}
           </div>
           <div className="actions">
+            {batch.status === "paused" && atTarget && (
+              <Check
+                label={`已人工核实 ${nameOf(batch.failedAgentId)} 完成升级并正常运行`}
+                checked={confirmed === batch.failedAgentId}
+                onChange={(e) => setConfirmed(e.target.checked ? failed.id : "")}
+              />
+            )}
             {batch.status === "paused" && (
               <Button
                 primary
                 className="small"
-                disabled={busy}
-                onClick={() => onResume(batch.id)}
+                disabled={busy || multiple || (atTarget && confirmed !== batch.failedAgentId)}
+                onClick={() => onResume(batch.id, atTarget ? batch.failedAgentId : undefined)}
               >
-                {batch.failedAgentId ? "重试失败节点并继续" : "继续剩余"}
+                {atTarget ? "确认已完成并继续" : batch.failedAgentId ? "重试失败节点并继续" : "继续剩余"}
               </Button>
             )}
             <Button

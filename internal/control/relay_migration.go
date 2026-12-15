@@ -643,9 +643,13 @@ func (a *App) relayResealConfig(sealed, host string, port int, udp bool) (string
 // address its front forwards to changes.
 func (a *App) relayPlanEntryAddress(s *State, rule *UserRule, route Route, opts relayPlanOptions, change *relayRuleChange) error {
 	if rule.HasFront {
+		old := opts.OldRoute
+		entryChanged := opts.oldFrontTargets != nil || old != nil && (old.EntryAgentID != route.EntryAgentID ||
+			old.EntryAddress != route.EntryAddress || !slices.Equal(old.EntryAddresses, route.EntryAddresses) ||
+			relayFrontUsesNodeAddresses(*old) != relayFrontUsesNodeAddresses(route))
 		host, err := relayRuleFrontHost(*rule, rule.Segments[0])
 		if err != nil {
-			if opts.oldFrontTargets != nil || opts.OldRoute != nil && opts.OldRoute.EntryAddress != route.EntryAddress {
+			if entryChanged {
 				rule.FrontReprovisionNeeded = true
 				rule.EntryAddressUpdatedAt = opts.Now
 				change.FrontRedeploy = true
@@ -670,7 +674,7 @@ func (a *App) relayPlanEntryAddress(s *State, rule *UserRule, route Route, opts 
 		if previous == "" && opts.OldRoute != nil {
 			// Where the front forwards is unknown: any change of the entry
 			// addresses may have moved it, so the member is asked to check.
-			changed = opts.oldFrontTargets != nil || opts.OldRoute.EntryAddress != route.EntryAddress || !slices.Equal(opts.OldRoute.EntryAddresses, route.EntryAddresses)
+			changed = entryChanged
 		}
 		if changed {
 			rule.FrontReprovisionNeeded = true

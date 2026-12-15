@@ -1,5 +1,12 @@
 package relayruntime
 
+import (
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+)
+
 // Recovery envelopes are exchanged only through the protected local root
 // channel. They are never accepted from the ordinary control-plane sync API.
 // Snapshots deliberately omit TLS private keys and management credentials.
@@ -60,7 +67,19 @@ type V2RecoveryPlan struct {
 	Decisions            []V2RecoveryDecision `json:"decisions"`
 }
 
+// OriginReceipt binds the root tool's post-write acknowledgement to one
+// exact plan. Neither a normal agent sync nor a pre-update result contains it.
+func (p V2RecoveryPlan) OriginReceipt() string {
+	mac := hmac.New(sha256.New, []byte(p.Token))
+	mac.Write([]byte("msboost/recovery-origin/v1\x00"))
+	raw, _ := json.Marshal(p)
+	mac.Write(raw)
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
 type V2RecoveryResult struct {
+	AgentID          string `json:"agentId,omitempty"`
+	OriginReceipt    string `json:"originReceipt,omitempty"`
 	RecoveryID       string `json:"recoveryId"`
 	PlanID           string `json:"planId"`
 	PlanSequence     int64  `json:"planSequence"`

@@ -157,6 +157,7 @@ func TestRelayRecoveryMapsDeployIDSegmentsAndPreventsHalfChains(t *testing.T) {
 				}
 			}
 		}
+		confirmTestOrigin(t, h.app, plan)
 		h.tokens[idx] = plan.Token
 		h.requests[idx] = in
 		if out := h.send(t, idx, in, 200); out.Status != "ready" {
@@ -781,12 +782,12 @@ func TestRelayRecoveryOwnerIndexAndScale(t *testing.T) {
 						}
 						last := wire
 						snap.Records = append(snap.Records, relayruntime.V2RecoveryRecord{
-							RuleID:      cmd.RuleID,
-							Command:     wire,
-							LastApplied: &last,
-							State:       "ready",
-							Running:     true,
-							RuntimeHash: cmd.RuntimeHash,
+							RuleID:       cmd.RuleID,
+							Command:      wire,
+							LastApplied:  &last,
+							State:        "ready",
+							Running:      true,
+							RuntimeHash:  cmd.RuntimeHash,
 							ProcessEpoch: commerceID(),
 						})
 						if idx == 0 && len(probeRuleIDs) < pairs {

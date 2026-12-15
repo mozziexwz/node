@@ -11,6 +11,8 @@ printf '%s\n' '{"agentId":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","token":"te
 printf '%s\n' '{"schema":2,"offlinePolicy":"keep_last","agentId":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","serverUrl":"https://panel.example.test","records":{}}' > "$state/relay-v2-state.json"
 chmod 0600 "$state"/*.json
 printf '%s\n' '{}' > "$state/relay-health.json"
+printf '%s\n' '{}' > "$state/relay-v2-continuity.json"
+chmod 0600 "$state/relay-v2-continuity.json"
 printf '%s\n' '{}' > "$state/relay-enrollment.json"
 printf '%s\n' '{}' > "$state/.msboost-1234567"
 printf '%s\n' '{}' > "$state/.relay-v2-1234567"
@@ -30,6 +32,9 @@ relay_uninstall_unit_preflight "$unit" /var/lib/private/msboost-relay "$(id -u)"
 relay_uninstall_identity_preflight "$state" aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa https://panel.example.test 1
 if relay_uninstall_identity_preflight "$state" bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb https://panel.example.test; then echo 'accepted wrong node ID' >&2; exit 1; fi
 if relay_uninstall_identity_preflight "$state" aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa https://other.example.test; then echo 'accepted wrong panel' >&2; exit 1; fi
+printf '%s\n' '{"schema":2,"offlinePolicy":"keep_last","agentId":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","serverUrl":"https://other.example.test","records":{}}' > "$state/relay-v2-state.json"
+relay_uninstall_identity_preflight "$state" aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa https://other.example.test 1
+if relay_uninstall_identity_preflight "$state" aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa https://panel.example.test 1; then echo 'accepted stale panel after recovery' >&2; exit 1; fi
 printf '%s\n' '{"schema":2,"offlinePolicy":"keep_last","agentId":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","serverUrl":"https://panel.example.test","records":{"active":{"state":"ready","command":{"action":"upsert"}}}}' > "$state/relay-v2-state.json"
 relay_uninstall_identity_preflight "$state" aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa https://panel.example.test 1
 printf '%s\n' '{"schema":2,"offlinePolicy":"keep_last","agentId":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","serverUrl":"https://panel.example.test","recoveryRequired":true,"records":{"unknown":{"state":"unknown"}}}' > "$state/relay-v2-state.json"

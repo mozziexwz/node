@@ -106,7 +106,12 @@ func recoveryOriginChange(env, dir string, p V2RecoveryPlan) (func(V2RecoveryRes
 				return e
 			}
 			defer d.Close()
-			return d.Sync()
+			if e = d.Sync(); e != nil {
+				return e
+			}
+		}
+		if check, e := read(); e != nil || !bytes.Equal(check, updated) {
+			return errManagedOrigin
 		}
 		return nil
 	}, nil

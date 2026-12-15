@@ -1745,8 +1745,10 @@ function RevokeCode({
         return;
       }
       if (!r.task?.id) {
-        if (remove && relays > 0)
-          setError("未收到删除任务，清理结果未知，请在中转服务器管理中核对。");
+        if (remove && relays > 0) {
+          if (r.items === 0) setCleanup("作废时没有需要删除的中转。");
+          else setError("未收到删除任务，清理结果未知，请在中转服务器管理中核对。");
+        }
         return;
       }
       let task: RecordData;
@@ -1773,7 +1775,7 @@ function RevokeCode({
         setError(`有 ${failed.length} 条中转没有删除成功（${failed
           .map((item) => manageErrors[item.error] || "操作失败")
           .join("、")}），请在中转服务器管理中核对。`);
-      } else if (!managed.length || managed.length !== relays || managed.some((item) => item?.ok !== true)) {
+      } else if (!Number.isSafeInteger(r.items) || r.items <= 0 || managed.length !== r.items || managed.some((item) => item?.ok !== true)) {
         setError("删除报告不完整，清理结果未知，请在中转服务器管理中核对。");
       } else {
         setCleanup(`${managed.length} 条中转已删除。`);

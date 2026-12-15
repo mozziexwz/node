@@ -1,6 +1,7 @@
 package control
 
 import (
+	"fmt"
 	"testing"
 	"time"
 )
@@ -112,4 +113,69 @@ func TestUpgradeRestoreIsolation(t *testing.T) {
 	if b.Status != "cancelled" {
 		t.Fatal("batch resumed")
 	}
+}
+
+func TestPausedBatchOwnsRoleAndManualRepair(t *testing.T) {
+	a, _, mux, admin, id, _, _, _ := setupAgentUpgradeTest(t, "v2.20.1")
+	b := AgentUpgradeBatch{ID: "previous", Role: "executor", TargetVersion: "v2.20.1", Status: "paused", FailedAgentID: id, CurrentAgentID: id}
+	set := func(state, version string) {
+		if e := a.Store.Update(func(s *State) error {
+			s.Settings["agentUpgrade"] = AgentUpgradeSettings{Enabled: true, BatchEnabled: true}
+			rec, _ := LoadDoc[ExecutorRecord](s, "executors", id)
+			rec.Version = version
+			if e := SaveDoc(s, "executors", id, rec); e != nil {
+				return e
+			}
+			if e := SaveDoc(s, agentUpgradeCollection, agentUpgradeKey(b.Role, id), AgentUpgradeRecord{AgentID: id, Role: b.Role, State: state, BatchID: b.ID}); e != nil {
+				return e
+			}
+			return SaveDoc(s, agentUpgradeBatchCollection, b.ID, b)
+		}); e != nil {
+			t.Fatal(e)
+		}
+	}
+	set("failed", "v2.20.0")
+	if w := authedJSON(t, mux, a, admin, "POST", "/api/admin/agent-upgrades/batch", fmt.Sprintf(`{"role":"executor","agentIds":[%q]}`, id)); w.Code != 409 {
+		t.Fatalf("started competing batch: %d", w.Code)
+	}
+	resume := func(confirm string, want int) {
+		t.Helper()
+		w := authedJSON(t, mux, a, admin, "POST", "/api/admin/agent-upgrades/batches/previous/resume", fmt.Sprintf(`{"confirmCompletedAgentId":%q}`, confirm))
+		if w.Code != want {
+			t.Fatalf("resume %d %s", w.Code, w.Body)
+		}
+	}
+	resume(id, 409)
+	set("timeout_unknown", "v2.20.1")
+	resume(id, 409)
+	set("failed", "v2.20.1")
+	resume("", 409)
+	resume("unrelated", 409)
+	if err := a.Store.Update(func(s *State) error {
+		other := b
+		other.ID = "other"
+		return SaveDoc(s, agentUpgradeBatchCollection, other.ID, other)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	resume(id, 409)
+	_ = a.Store.View(func(s *State) error {
+		if len(a.agentUpgradeListMetaLocked(s, b.Role)["activeBatches"].([]AgentUpgradeBatch)) != 2 {
+			t.Fatal("hidden batch")
+		}
+		return nil
+	})
+	if w := authedJSON(t, mux, a, admin, "POST", "/api/admin/agent-upgrades/batches/other/cancel", "{}"); w.Code != 200 {
+		t.Fatal(w.Body.String())
+	}
+	resume(id, 200)
+	resume(id, 409)
+	_ = a.Store.View(func(s *State) error {
+		out, _ := LoadDoc[AgentUpgradeBatch](s, agentUpgradeBatchCollection, b.ID)
+		rec, _ := LoadDoc[AgentUpgradeRecord](s, agentUpgradeCollection, agentUpgradeKey(b.Role, id))
+		if out.Status != "completed" || len(out.Completed) != 1 || out.Completed[0] != id || out.FailedAgentID != "" || rec.State != "failed" || upgradePreventsRemoval(s, b.Role, id, time.Now().UnixMilli()) {
+			t.Fatal(out, rec.State)
+		}
+		return nil
+	})
 }

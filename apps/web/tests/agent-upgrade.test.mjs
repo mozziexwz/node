@@ -380,10 +380,18 @@ test(
           return route.fulfill({ json: { batch: relayBatch } });
         }
         if (key === "POST /api/admin/agent-upgrades/batches/bat-1/resume") {
-          calls.push({ key, body: req.postDataJSON() });
+          const body = req.postDataJSON();
+          calls.push({ key, body });
+          if (!body.confirmCompletedAgentId) {
+            agents[0] = { ...agents[0], version: "v2.20.1", upgradeAvailable: false };
+            relayBatch = { ...relayBatch, pauseReason: "已上报目标版本，待人工核实" };
+            return route.fulfill({ json: { batch: relayBatch } });
+          }
           relayBatch = {
             ...relayBatch,
             status: "running",
+            failedAgentId: "",
+            completed: ["relay-1"],
             currentAgentId: "relay-2",
             queue: [],
             pauseReason: "",
@@ -492,9 +500,18 @@ test(
       await expect(batchStartBtn).toBeEnabled();
       await batchStartBtn.click();
       await expect(page.locator("main")).toContainText("批量顺序升级已暂停");
+      await page.getByLabel("选择升级 日本入口 A").check();
+      await expect(page.getByRole("button", { name: "批量顺序升级（1）" })).toBeDisabled();
       await expect(page.locator("main")).toContainText("签名校验失败，已自动回滚至 v2.20.0");
       await page.getByRole("button", { name: "重试失败节点并继续" }).click();
+      const acknowledge = page.getByRole("button", { name: "确认已完成并继续" });
+      await expect(acknowledge).toBeDisabled();
+      await page.getByLabel(/已人工核实 日本入口 A 完成升级并正常运行/).check();
+      await acknowledge.click();
       await expect(page.locator("main")).toContainText("批量顺序升级进行中");
+      assert.deepEqual(calls.filter((c) => c.key.endsWith("/bat-1/resume")).map((c) => c.body),
+        [{}, { confirmCompletedAgentId: "relay-1" }]);
+      agents[0] = { ...agents[0], version: "v2.20.0", upgradeAvailable: true };
       await page.getByRole("button", { name: "取消剩余" }).click();
       const cancelBatchDialog = page.getByRole("dialog");
       await cancelBatchDialog.getByRole("button", { name: "确认取消剩余" }).click();

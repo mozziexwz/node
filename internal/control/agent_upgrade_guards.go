@@ -17,6 +17,22 @@ func upgradePreventsRemoval(s *State, role, id string, now int64) bool {
 	}
 	return false
 }
+
+// Only an explicit administrator confirmation may account for a member
+// repaired outside its batch. Unknown results still need reconciliation.
+func batchMemberAtTarget(s *State, b AgentUpgradeBatch, now int64) bool {
+	id := b.FailedAgentID
+	if id == "" || agentHasBlockingUpgrade(s, b.Role, id, now) {
+		return false
+	}
+	if b.Role == "executor" {
+		v, ok := LoadDoc[ExecutorRecord](s, "executors", id)
+		return ok && v.ID == id && (v.Status == "active" || v.Status == "draining") && v.Version == b.TargetVersion && v.LastSeenAt <= now && now-v.LastSeenAt < 90000
+	}
+	v, ok := LoadDoc[RelayAgent](s, "relay_agents", id)
+	return b.Role == "relay" && ok && v.ID == id && v.Enabled && !v.Archived && !v.AccountingDegraded && !relayAgentRecoveryRequired(s, v) && v.Version == b.TargetVersion && v.LastSeen <= now && now-v.LastSeen < relayLeaseMS
+}
+
 func (a *App) checkBatchAdvance(s *State, role, id, target string) error {
 	if !loadAgentUpgradeSettings(s).BatchEnabled {
 		return errors.New("批量升级已关闭，请检查升级设置")
@@ -29,8 +45,8 @@ func (a *App) checkBatchAdvance(s *State, role, id, target string) error {
 		return errors.New("维护或备份期间不能推进批量升级")
 	}
 	for _, b := range ListDocs[AgentUpgradeBatch](s, agentUpgradeBatchCollection) {
-		if b.ID != id && b.Role == role && b.Status == "running" {
-			return errors.New("同角色已有批量升级在执行")
+		if b.ID != id && b.Role == role && liveUpgradeBatch(b) {
+			return errors.New("同角色存在其他未结束批次，请先核对并取消多余批次")
 		}
 	}
 	return nil

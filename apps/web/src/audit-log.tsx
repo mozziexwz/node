@@ -26,6 +26,7 @@ const actionLabels: Record<string, string> = {
   "agent_upgrade.cancel": "取消 Agent 一键升级",
   "agent_upgrade.resolve": "人工核实解除升级阻塞",
   "agent_upgrade.batch": "发起 Agent 批量顺序升级",
+  "agent_upgrade.batch_confirm": "人工确认批次节点已升级",
   "agent_upgrade.batch_resume": "继续 Agent 批量顺序升级",
   "agent_upgrade.batch_cancel": "取消 Agent 批量顺序升级",
   "agent_upgrade.result": "Agent 升级终态回报",

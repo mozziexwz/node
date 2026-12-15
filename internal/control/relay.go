@@ -944,7 +944,9 @@ func (a *App) relayRoutes(w http.ResponseWriter, r *http.Request) {
 	}
 	out := []Route{}
 	var userRate int64
+	var verifyMode string
 	err := a.Store.View(func(s *State) error {
+		verifyMode = relayVerifySettings(s).Donation
 		if user != nil && s.Users[user.ID] != nil {
 			user = s.Users[user.ID]
 			userRate = user.RateMbps
@@ -997,7 +999,7 @@ func (a *App) relayRoutes(w http.ResponseWriter, r *http.Request) {
 		commerceError(w, 500, err)
 		return
 	}
-	WriteJSON(w, 200, map[string]any{"routes": out, "userRateMbps": userRate, "rateScope": "per_rule_per_direction", "protocols": []string{"tcp", "tls"}, "strategies": []string{"round", "rand", "fifo"}})
+	WriteJSON(w, 200, map[string]any{"routes": out, "verifyMode": verifyMode, "userRateMbps": userRate, "rateScope": "per_rule_per_direction", "protocols": []string{"tcp", "tls"}, "strategies": []string{"round", "rand", "fifo"}})
 }
 func (a *App) relayAgents(w http.ResponseWriter, r *http.Request) {
 	if _, err := a.Admin(r); err != nil {
@@ -2211,6 +2213,20 @@ func relayDiagnosticTarget(rule UserRule) (string, error) {
 	return "", errors.New("missing validated public target")
 }
 
+// Explicit entry IPs exclude unrelated addresses on the same machine.
+// An automatic entry or a domain can use the node's registered addresses.
+func relayFrontUsesNodeAddresses(route Route) bool {
+	if route.EntryAuto || len(route.EntryAddresses) == 0 {
+		return true
+	}
+	for _, address := range route.EntryAddresses {
+		if net.ParseIP(address) == nil {
+			return true
+		}
+	}
+	return false
+}
+
 // relayFrontForward is the address a customer front forwards to: an address
 // of the route's entry in the front's own address family. The entry admits
 // only the front's registered address, and its guard accepts a connection
@@ -2225,15 +2241,7 @@ func relayFrontForward(s *State, route Route, entryAddress, frontHost string) (s
 		return "", errors.New("前置机地址无效")
 	}
 	candidates := append([]string{entryAddress}, route.EntryAddresses...)
-	// Explicit entry IPs are the only addresses customers may be sent to.
-	// The entry Agent's other registered addresses are used only when the
-	// entries were filled in automatically or include a domain name, which
-	// stands for the node's addresses.
-	fallback := route.EntryAuto || len(route.EntryAddresses) == 0
-	for _, address := range route.EntryAddresses {
-		fallback = fallback || net.ParseIP(address) == nil
-	}
-	if agent, ok := LoadDoc[RelayAgent](s, "relay_agents", route.EntryAgentID); ok && fallback {
+	if agent, ok := LoadDoc[RelayAgent](s, "relay_agents", route.EntryAgentID); ok && relayFrontUsesNodeAddresses(route) {
 		candidates = append(candidates, relayNodeAddresses(agent)...)
 	}
 	for _, address := range candidates {

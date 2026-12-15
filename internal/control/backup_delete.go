@@ -2,6 +2,7 @@ package control
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -68,6 +69,19 @@ func sameBackupFile(file string, old os.FileInfo) bool {
 	return e == nil && info.Mode() == old.Mode() && info.Size() == old.Size() && info.ModTime().Equal(old.ModTime()) && os.SameFile(info, old)
 }
 func (b *BackupService) reviewCopies(verify func(BackupRecord) bool) (*backupReview, error) {
+	return b.reviewLocalCopies("", verify)
+}
+
+func (r *backupReview) minimum() int {
+	if r.plan.MinCopies < 1 {
+		return 3
+	}
+	return r.plan.MinCopies
+}
+
+// For single deletion, verify the target first. A missing or damaged copy
+// cannot reduce the valid count. For retention, inspect every copy.
+func (b *BackupService) reviewLocalCopies(target string, verify func(BackupRecord) bool) (*backupReview, error) {
 	r := &backupReview{files: map[string]os.FileInfo{}, valid: map[string]bool{}}
 	err := b.app.Store.View(func(s *State) error {
 		if backupOperationPending(s) {
@@ -91,6 +105,23 @@ func (b *BackupService) reviewCopies(verify func(BackupRecord) bool) (*backupRev
 	if err != nil {
 		return nil, err
 	}
+	if target != "" {
+		found := false
+		for i, rec := range r.records {
+			if rec.ID != target {
+				continue
+			}
+			if rec.Protected {
+				return nil, errors.New("该副本为受保护的恢复前回滚备份，不能从网页删除")
+			}
+			r.records[0], r.records[i] = r.records[i], r.records[0]
+			found = true
+			break
+		}
+		if !found {
+			return nil, errors.New("备份记录不存在或本机副本已删除")
+		}
+	}
 	for _, rec := range r.records {
 		file := b.localPath(rec.ID)
 		info, e := os.Lstat(file)
@@ -104,6 +135,9 @@ func (b *BackupService) reviewCopies(verify func(BackupRecord) bool) (*backupRev
 		if !sameBackupFile(file, info) {
 			return nil, errBackupChanged
 		}
+		if target != "" && (!r.valid[target] || len(r.valid) > r.minimum()) {
+			break
+		}
 	}
 	return r, nil
 }
@@ -111,7 +145,7 @@ func (b *BackupService) removeLocalBackup(id string) error {
 	if !validBackupID(id) {
 		return errors.New("备份标识无效")
 	}
-	review, e := b.reviewCopies(b.verifiedLocalBackup)
+	review, e := b.reviewLocalCopies(id, b.verifiedLocalBackup)
 	if e != nil {
 		return e
 	}
@@ -135,10 +169,7 @@ func (b *BackupService) removeReviewed(r *backupReview, ids []string) error {
 				return errBackupChanged
 			}
 		}
-		minimum := r.plan.MinCopies
-		if minimum < 1 {
-			minimum = 3
-		}
+		minimum := r.minimum()
 		remaining := len(r.valid)
 		for _, id := range ids {
 			info, known := r.files[id]
@@ -190,10 +221,18 @@ func (b *BackupService) removeReviewed(r *backupReview, ids []string) error {
 	if err != nil {
 		return err
 	}
-	for _, m := range moves {
-		if os.Remove(m.to) != nil {
-			return errors.New("本机副本已移除，但私有隔离文件无法删除，请检查 backups/.deleting-* 和存储权限")
+	return cleanupQuarantined(len(moves), func(i int) error { return os.Remove(moves[i].to) })
+}
+
+func cleanupQuarantined(count int, remove func(int) error) error {
+	failed := 0
+	for i := 0; i < count; i++ {
+		if remove(i) != nil {
+			failed++
 		}
+	}
+	if failed > 0 {
+		return fmt.Errorf("本机副本已移除，仍有 %d 个私有隔离文件无法删除，请检查 backups/.deleting-* 和存储权限", failed)
 	}
 	return nil
 }

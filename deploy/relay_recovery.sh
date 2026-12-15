@@ -136,10 +136,10 @@ relay_recovery_site() (
   trap 'exit 143' TERM
   relay_recovery_site_identity || return
   relay_recovery_open_tty || return
-  note '操作：inspect / prepare / status / finalize / tls-inspect / tls-rotate。此入口不停止或重启服务，不拉取镜像。'
+  note '操作：inspect / prepare / status / confirm-origin / finalize / tls-inspect / tls-rotate。此入口不停止或重启服务，不拉取镜像。'
   note 'prepare 的结果包含受信接管凭据；所有结果和错误只写私有文件，不能粘贴到公共日志。TLS 轮换可能需要中断连接。'
   relay_recovery_read recovery_action '输入本次操作名: ' || return
-  case "$recovery_action" in inspect|prepare|status|finalize|tls-inspect|tls-rotate) ;; *) die '不支持的操作；未执行请求'; return 1 ;; esac
+  case "$recovery_action" in inspect|prepare|status|confirm-origin|finalize|tls-inspect|tls-rotate) ;; *) die '不支持的操作；未执行请求'; return 1 ;; esac
   if [[ $recovery_action != status ]]; then
     relay_recovery_read recovery_input '已核对请求 JSON 的绝对路径（root 0600）: ' || return
     relay_recovery_assert_input "$recovery_input" || return

@@ -30,8 +30,8 @@ func RunLocalRelayRecovery(databaseURL, masterKey, publicURL string, args []stri
 	if len(args) == 1 && args[0] == "verify-environment" {
 		return VerifyLocalRelayEnvironment(masterKey, publicURL, input, output)
 	}
-	if len(args) != 1 || args[0] != "inspect" && args[0] != "prepare" && args[0] != "status" && args[0] != "finalize" && args[0] != "tls-inspect" && args[0] != "tls-rotate" {
-		return errors.New("relay-recovery 仅接受 inspect/prepare/status/finalize/tls-inspect/tls-rotate")
+	if len(args) != 1 || args[0] != "inspect" && args[0] != "prepare" && args[0] != "status" && args[0] != "confirm-origin" && args[0] != "finalize" && args[0] != "tls-inspect" && args[0] != "tls-rotate" {
+		return errors.New("relay-recovery 仅接受 inspect/prepare/status/confirm-origin/finalize/tls-inspect/tls-rotate")
 	}
 	if !strings.HasPrefix(databaseURL, "postgres://") && !strings.HasPrefix(databaseURL, "postgresql://") {
 		return errors.New("必须使用已存在的 PostgreSQL 站点，不初始化数据库")
@@ -53,7 +53,7 @@ func RunLocalRelayRecovery(databaseURL, masterKey, publicURL string, args []stri
 			control, _ := LoadDoc[RelayV2Control](s, "relay_v2_control", "default")
 			rows := []map[string]any{}
 			for _, p := range ListDocs[relayRecoveryPrepared](s, "relay_v2_recovery_prepared") {
-				rows = append(rows, map[string]any{"agentId": p.AgentID, "planId": p.PlanID, "allDecided": p.AllDecided, "verifiedAt": p.VerifiedAt, "finalizedAt": p.FinalizedAt})
+				rows = append(rows, map[string]any{"agentId": p.AgentID, "planId": p.PlanID, "allDecided": p.AllDecided, "originConfirmed": app.recoveryOriginReady(p), "verifiedAt": p.VerifiedAt, "finalizedAt": p.FinalizedAt})
 			}
 			result = map[string]any{"controlEpoch": control.Epoch, "recoveryRequired": control.RecoveryRequired, "maintenance": boolSetting(s, "maintenance"), "agents": rows}
 			return nil
@@ -83,6 +83,13 @@ func RunLocalRelayRecovery(databaseURL, masterKey, publicURL string, args []stri
 			} else {
 				result, err = app.prepareRelayRecovery(in, time.Now().UnixMilli())
 			}
+		case "confirm-origin":
+			var receipt relayruntime.V2RecoveryResult
+			if !backupPauseDecode(raw, &receipt) {
+				return errRelayRecovery
+			}
+			err = app.confirmRecoveryOrigin(receipt)
+			result = map[string]bool{"originConfirmed": err == nil}
 		case "finalize":
 			var in struct {
 				Confirmation string `json:"confirmation"`

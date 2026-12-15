@@ -279,11 +279,15 @@ func (a *App) relayApplyAgentEdit(s *State, old, next RelayAgent, in relayAgentE
 				return impact, err
 			}
 		}
+		var priorTargets map[string]string
+		if updated.EntryAgentID == next.ID && (relayFrontUsesNodeAddresses(oldRoute) || relayFrontUsesNodeAddresses(updated)) {
+			priorTargets = oldFrontTargets
+		}
 		for _, rule := range rules {
 			if rule.RouteID != route.ID {
 				continue
 			}
-			change, err := a.relayPlanRuleChange(s, rule, updated, relayPlanOptions{OldRoute: &oldRoute, Now: now, oldFrontTargets: oldFrontTargets})
+			change, err := a.relayPlanRuleChange(s, rule, updated, relayPlanOptions{OldRoute: &oldRoute, Now: now, oldFrontTargets: priorTargets})
 			if err != nil {
 				return impact, err
 			}

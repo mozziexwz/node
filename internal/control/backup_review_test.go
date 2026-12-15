@@ -73,3 +73,56 @@ func TestBackupReviewConcurrentAccessAndRollback(t *testing.T) {
 		t.Fatal("policy change ignored")
 	}
 }
+
+func TestSingleDeleteVerifiesOnlyRequiredBackups(t *testing.T) {
+	a, _, _ := commerceTestApp(t)
+	b := NewBackupService(a)
+	raw := backupSnapshot(t, a, b)
+	var ids []string
+	for i := 0; i < 6; i++ {
+		rec, e := b.write(raw)
+		if e != nil {
+			t.Fatal(e)
+		}
+		ids = append(ids, rec.ID)
+		rec.Protected = i == 0
+		if e = a.Store.Update(func(s *State) error {
+			if e := SaveDoc(s, "backups", rec.ID, rec); e != nil {
+				return e
+			}
+			return SaveDoc(s, "backup_plans", "default", BackupPlan{MinCopies: 2})
+		}); e != nil {
+			t.Fatal(e)
+		}
+	}
+	for _, tc := range []struct {
+		id      string
+		calls   int
+		damaged bool
+	}{{"absent", 0, false}, {ids[0], 0, false}, {ids[1], 3, false}, {ids[2], 1, true}} {
+		calls := 0
+		review, e := b.reviewLocalCopies(tc.id, func(rec BackupRecord) bool {
+			calls++
+			if calls == 1 && rec.ID != tc.id {
+				t.Fatal("did not start with target")
+			}
+			return !tc.damaged && b.verifiedLocalBackup(rec)
+		})
+		if (e != nil) != (tc.calls == 0) || calls != tc.calls {
+			t.Fatalf("calls=%d want %d, %v", calls, tc.calls, e)
+		}
+		if tc.calls == 3 && len(review.valid) != 3 {
+			t.Fatal("insufficient evidence")
+		}
+	}
+	calls := 0
+	if e := cleanupQuarantined(4, func(i int) error {
+		calls++
+		if i == 0 || i == 2 {
+			return os.ErrPermission
+		}
+		return nil
+	}); e == nil || calls != 4 {
+		t.Fatal("cleanup stopped on first error or hid failure")
+	}
+}

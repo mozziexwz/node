@@ -59,6 +59,11 @@ func recoveryInput(snapshot relayruntime.V2RecoverySnapshot, action string) Rela
 }
 func recoveryObserve(t *testing.T, f *relayV2Fixture, index int, plan relayruntime.V2RecoveryPlan) relayruntime.V2SyncResponse {
 	t.Helper()
+	confirmTestOrigin(t, f.app, plan)
+	return observeRuntimeOnly(t, f, index, plan)
+}
+func observeRuntimeOnly(t *testing.T, f *relayV2Fixture, index int, plan relayruntime.V2RecoveryPlan) relayruntime.V2SyncResponse {
+	t.Helper()
 	in := f.requests[index]
 	in.Sequence += 100
 	in.ControlEpoch, in.AppliedRevision = plan.ControlEpoch, plan.Revision
@@ -139,7 +144,7 @@ func TestRelayRecoveryReportPrepareAndExplicitFinalize(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i, plan := range plans {
-		if out := recoveryObserve(t, f, i, plan); out.Status != "ready" || len(out.Commands) != 0 {
+		if out := observeRuntimeOnly(t, f, i, plan); out.Status != "ready" || len(out.Commands) != 0 {
 			t.Fatal("same configuration redeployed after takeover")
 		}
 	}
@@ -240,6 +245,7 @@ func TestRelayRecoveryAcceptsHostFirewallEvidence(t *testing.T) {
 					}
 					in.Acks = append(in.Acks, ack)
 				}
+				confirmTestOrigin(t, f.app, plan)
 				f.tokens[i] = plan.Token
 				f.requests[i] = in
 				out := f.send(t, i, in, 200)

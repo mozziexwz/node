@@ -80,6 +80,57 @@ func TestV2RecoveryLinuxSocketRootPeerAndPrivateFiles(t *testing.T) {
 	}
 }
 
+func TestV2RecoveryLinuxRetryAfterSocketCommitAndLostOriginReceipt(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("protected recovery client requires isolated Linux root")
+	}
+	s, ctx := socketRecoveryTestFixture(t)
+	closeSocket, err := serveV2Recovery(ctx, s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeSocket()
+	dir := s.cfg.StateDir
+	var snapshot V2RecoverySnapshot
+	if err := callRecoverySocket(ctx, dir, "snapshot", struct{}{}, &snapshot); err != nil {
+		t.Fatal(err)
+	}
+	plan := recoveryTestPlan(s, snapshot)
+	marker, env := filepath.Join(dir, "managed-v1"), filepath.Join(dir, "relay.env")
+	old := "MSBOOST_SERVER_URL=" + plan.ExpectedServerURL + "\n"
+	if err := os.WriteFile(env, []byte(old), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := adoptLocalRecovery(ctx, dir, dir, marker, env, plan); !errors.Is(err, errManagedOrigin) {
+		t.Fatal("unmanaged cross-origin recovery must stop before adoption")
+	}
+	if err := os.WriteFile(marker, []byte("MSBOOST_AGENT_MANAGED_V1\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	// The first client disappears after the service commits, before touching /etc.
+	var first V2RecoveryResult
+	if err := callRecoverySocket(ctx, dir, "adopt", plan, &first); err != nil {
+		t.Fatal(err)
+	}
+	if raw, err := os.ReadFile(env); err != nil || string(raw) != old || s.v2.disk.ServerURL != plan.ServerURL {
+		t.Fatal("missing split between committed runtime and old managed file")
+	}
+	// Also lose the first completed receipt and ask again with the original plan.
+	for i := 0; i < 2; i++ {
+		got, err := adoptLocalRecovery(ctx, dir, dir, marker, env, plan)
+		if err != nil || got.AgentID != plan.AgentID || got.OriginReceipt == "" || got.OriginReceipt != plan.OriginReceipt() {
+			t.Fatalf("attempt %d did not return the bound receipt: %v", i, err)
+		}
+		raw, err := os.ReadFile(env)
+		if err != nil || string(raw) != "MSBOOST_SERVER_URL="+plan.ServerURL+"\n" {
+			t.Fatal("managed file not reconciled")
+		}
+	}
+	if backups, err := filepath.Glob(filepath.Join(dir, "origin-*.json")); err != nil || len(backups) != 1 {
+		t.Fatal("expected exactly one origin backup")
+	}
+}
+
 func TestV2RecoveryLinuxPeerChild(t *testing.T) {
 	path := os.Getenv("MSBOOST_RECOVERY_UNPRIVILEGED_SOCKET")
 	if path == "" {

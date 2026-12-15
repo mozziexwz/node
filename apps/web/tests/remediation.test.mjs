@@ -159,13 +159,15 @@ test("legacy relay code leaves the original quota untouched", async (t) => {
   await expect.poll(() => body).toEqual({ extendHours: 1, note: "keep" });
 });
 
-for (const phase of ["poll", "report", "partial", "missing", "ok"])
+for (const phase of ["poll", "report", "partial", "missing", "no-count", "zero", "changed", "ok"])
   test("revoke and cleanup: " + phase, async (t) => {
     const page = await mount(t, "RevokeCode", (path, req) => {
       const failed = { status: 503, json: { error: "服务暂不可用" } };
       if (path.endsWith("/revoke")) {
         assert.equal(req.postDataJSON().deleteRelays, true);
-        return { json: { task: { id: "r" } } };
+        if (phase === "zero") return { json: { items: 0 } };
+        const items = phase === "no-count" ? undefined : phase === "changed" ? 3 : 2;
+        return { json: { items, task: { id: "r" } } };
       }
       if (path === "/api/tasks/r")
         return phase === "poll" ? failed : { json: { state: "succeeded" } };
@@ -176,6 +178,8 @@ for (const phase of ["poll", "report", "partial", "missing", "ok"])
               managed:
                 phase === "missing"
                   ? []
+                  : phase === "changed"
+                  ? [{ ok: true }, { ok: true }, { ok: true }]
                   : [{ ok: true }, { ok: phase !== "partial" }],
             },
           };
@@ -189,6 +193,9 @@ for (const phase of ["poll", "report", "partial", "missing", "ok"])
       report: "无法读取",
       partial: "1 条中转没有删除成功",
       missing: "报告不完整",
+      changed: "3 条中转已删除",
+      "no-count": "报告不完整",
+      zero: "作废时没有需要删除的中转",
       ok: "2 条中转已删除",
     }[phase];
     await expect(page.locator("body")).toContainText(msg, { timeout: 1200 });
@@ -376,4 +383,14 @@ test("downloads handle HTML, empty, internal and offline errors safely", async (
     assert.match(error, /^下载失败/);
     assert.doesNotMatch(error, /private|SyntaxError|fetch/);
   }
+});
+
+test("pending UDP stays TCP-only when verification is off", async (t) => {
+  const page = await mount(t, "Routes", (path) => ({
+    json: path === "/api/routes"
+      ? {verifyMode:"off",routes:[{id:"dest",name:"route",online:true}]}
+      : {rules:[{id:"rule",routeId:"dest",state:"active",udp:"pending"}]},
+  }));
+  await expect(page.locator("body")).toContainText("目标校验已关闭，无法开启 UDP");
+  await expect(page.locator("body")).not.toContainText("校验通过后开启");
 });

@@ -43,6 +43,59 @@ func TestRelayRouteGuardReorderAndFamily(t *testing.T) {
 		t.Error("v6 front incompatible with v4 entry")
 	}
 }
+
+func TestHistoricalFrontNoticeOnlyOnEntryChanges(t *testing.T) {
+	h, key := autoEntryTunnel(t)
+	if e := h.app.Store.Update(func(s *State) error {
+		r, _ := LoadDoc[UserRule](s, "user_rules", key)
+		r.HasFront = true
+		r.EntryAddress = ""
+		r.FrontTargetHost = ""
+		r.FrontHost = ""
+		r.Segments[0].Runtime.AllowedSources = nil
+		route, _ := LoadDoc[Route](s, "routes", "route")
+		route.AllowAnyFrontSource = true
+		if e := SaveDoc(s, "routes", "route", route); e != nil {
+			return e
+		}
+		if e := SaveDoc(s, "user_rules", key, r); e != nil {
+			return e
+		}
+		updated := route
+		updated.EntryAddresses = append(append([]string{}, route.EntryAddresses...), replacementIP)
+		c, e := h.app.relayPlanRuleChange(s, r, updated, relayPlanOptions{OldRoute: &route, Now: time.Now().UnixMilli()})
+		if e != nil || !c.FrontRedeploy || !c.Rule.FrontReprovisionNeeded {
+			t.Fatalf("missed secondary entry: %v", e)
+		}
+		updated.AllowAnyFrontSource = false
+		if _, e = h.app.relayPlanRuleChange(s, r, updated, relayPlanOptions{OldRoute: &route, Now: time.Now().UnixMilli()}); e == nil {
+			t.Fatal("unavailable front must not bypass source restriction")
+		}
+		return nil
+	}); e != nil {
+		t.Fatal(e)
+	}
+	h.confirmAgent(t, h.agents[1].ID, func(p map[string]any) { p["address"], p["addresses"] = replacementIP, []string{replacementIP} })
+	if h.rule(t, key).FrontReprovisionNeeded {
+		t.Fatal("exit-only edit requested front reinstall")
+	}
+	h.settle(t)
+	if err := h.app.Store.Update(func(s *State) error {
+		route, _ := LoadDoc[Route](s, "routes", "route")
+		route.EntryAuto = false
+		route.EntryAddress = h.agents[0].Address
+		route.EntryAddresses = []string{route.EntryAddress}
+		return SaveDoc(s, "routes", "route", route)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	h.confirmAgent(t, h.agents[0].ID, func(p map[string]any) {
+		p["addresses"] = []string{h.agents[0].Address, "9.9.9.9"}
+	})
+	if h.rule(t, key).FrontReprovisionNeeded {
+		t.Fatal("an unused node address changed an explicitly pinned front")
+	}
+}
 func TestRelayVerifyOnlyAcceleratesLivePair(t *testing.T) {
 	h, _ := migrationFixture(t, 4)
 	setDonation(t, h.relayV2Fixture, "off")

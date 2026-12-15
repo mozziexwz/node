@@ -1080,6 +1080,8 @@ export function RouteBuilder() {
       {impactDialog}
       {migrateFrom && (
         <MigrateRulesModal
+          supportsUDP={routeUDP}
+          checksOff={data?.verifyMode === "off"}
           source={migrateFrom}
           routes={routes}
           onClose={() => {
@@ -1125,10 +1127,14 @@ function newMigrationID() {
 // the target rule is built first, and the old one keeps serving until the
 // member switches to the new configuration or the grace period ends.
 function MigrateRulesModal({
+  supportsUDP,
+  checksOff,
   source,
   routes,
   onClose,
 }: {
+  supportsUDP: (route: RecordData) => boolean;
+  checksOff: boolean;
   source: RecordData;
   routes: RecordData[];
   onClose: () => void;
@@ -1144,6 +1150,16 @@ function MigrateRulesModal({
     setReport(null);
   }
   const targets = routes.filter((route) => route.id !== source.id);
+  const destination = targets.find((route) => route.id === target);
+  const tcpOnly = destination && (checksOff || !supportsUDP(destination));
+  const { data: preview, loading, error } = useData(
+    tcpOnly && !report ? "/api/admin/user-rules" : null,
+  );
+  const udpRules = array(preview, "rules").filter(
+    (r) => r.routeId === source.id && r.udp === "on" &&
+      !r.hasFront && !r.migratedToRuleId &&
+      !["paused", "revoking", "failed", "awaiting_front"].includes(r.state),
+  );
   const list = (items: MigrateItem[] | undefined, label: string) =>
     items && items.length > 0 ? (
       <div className="mt8">
@@ -1207,6 +1223,17 @@ function MigrateRulesModal({
             </option>
           ))}
         </Select>
+        {tcpOnly && !report && (
+          <Notice tone="orange">
+            {checksOff ? "目标校验已关闭" : "目标节点未全部支持 UDP"}，迁移后仅提供 TCP。
+            {error ? "无法读取受影响规则，请先核对。" : loading ? "正在核对受影响规则…" :
+              udpRules.length > 0 && (
+                <div>已开启 UDP 的候选规则共 {udpRules.length} 条（以实际迁移结果为准）
+                  <ul>{udpRules.map((r) => <li key={r.id}>{r.id}</li>)}</ul>
+                </div>
+              )}
+          </Notice>
+        )}
         <Field
           label="旧规则过渡时长（小时）"
           type="number"

@@ -130,7 +130,7 @@ assert_private_console() {
 }
 assert_no_request() { if grep '^run ' "$TRACE" | grep -qv ' relay-recovery verify-environment$'; then fail 'rejected request reached recovery helper'; fi; }
 export DOCKER_HOST=tcp://untrusted.invalid DOCKER_CONTEXT=untrusted
-for action in inspect prepare status finalize tls-inspect tls-rotate; do
+for action in inspect prepare status confirm-origin finalize tls-inspect tls-rotate; do
   fixture "success-$action"; MOCK_ACTION=$action
   (set -x; relay_recovery_site) > "$OUTPUT" 2>&1 || fail "valid $action failed"
   [[ -f $MOCK_OUTPUT && $(<"$MOCK_OUTPUT") == "{\"token\":\"$TEST_RESULT_SECRET\"}" ]] || fail 'result not privately published'

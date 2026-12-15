@@ -267,11 +267,14 @@ func (a *App) agentUpgradeListMetaLocked(s *State, role string) map[string]any {
 		return batches[i].ID < batches[j].ID
 	})
 	var activeBatch *AgentUpgradeBatch
+	var activeBatches []AgentUpgradeBatch
 	for i := range batches {
 		if batches[i].Role == role && (batches[i].Status == "running" || batches[i].Status == "paused") {
 			b := batches[i]
-			activeBatch = &b
-			break
+			activeBatches = append(activeBatches, b)
+			if activeBatch == nil {
+				activeBatch = &b
+			}
 		}
 	}
 	return map[string]any{
@@ -280,6 +283,7 @@ func (a *App) agentUpgradeListMetaLocked(s *State, role string) map[string]any {
 		"targetVersion": target,
 		"panelEligible": eligible,
 		"activeBatch":   activeBatch,
+		"activeBatches": activeBatches,
 	}
 }
 
@@ -524,9 +528,9 @@ func (a *App) adminStartBatchUpgrade(w http.ResponseWriter, r *http.Request) {
 			return errors.New("批量顺序升级未开启，请先完成单台灰度验证并在系统设置中开启批量升级")
 		}
 		for _, existing := range ListDocs[AgentUpgradeBatch](s, agentUpgradeBatchCollection) {
-			if existing.Role == in.Role && existing.Status == "running" {
+			if existing.Role == in.Role && liveUpgradeBatch(existing) {
 				status = 409
-				return errors.New("同角色已有正在执行的批量升级任务，请先等待完成或取消")
+				return errors.New("同角色还有执行中或暂停的批量升级，请先继续或取消")
 			}
 		}
 		batch = AgentUpgradeBatch{
@@ -722,6 +726,13 @@ func (a *App) adminResumeBatchUpgrade(w http.ResponseWriter, r *http.Request) {
 		Fail(w, 403, err.Error())
 		return
 	}
+	var in struct {
+		ConfirmCompletedAgentID string `json:"confirmCompletedAgentId"`
+	}
+	if r.ContentLength != 0 && Decode(r, &in) != nil {
+		Fail(w, 400, "确认信息无效")
+		return
+	}
 	batchID := r.PathValue("id")
 	now := time.Now().UnixMilli()
 	var batch AgentUpgradeBatch
@@ -739,6 +750,20 @@ func (a *App) adminResumeBatchUpgrade(w http.ResponseWriter, r *http.Request) {
 		if e := a.checkBatchAdvance(s, b.Role, b.ID, b.TargetVersion); e != nil {
 			status = 409
 			return e
+		}
+		if in.ConfirmCompletedAgentID != "" {
+			if in.ConfirmCompletedAgentID != b.FailedAgentID || !batchMemberAtTarget(s, b, now) {
+				status = 409
+				return errors.New("节点未在线确认目标版本或仍有未完成升级，请刷新后核实")
+			}
+			if !slices.Contains(b.Completed, b.FailedAgentID) {
+				b.Completed = append(b.Completed, b.FailedAgentID)
+			}
+			b.Queue = slices.DeleteFunc(b.Queue, func(id string) bool { return id == b.FailedAgentID })
+			if e := commerceAudit(s, actor.Email, "agent_upgrade.batch_confirm", b.ID+" "+b.Role+":"+b.FailedAgentID+" "+b.TargetVersion); e != nil {
+				return e
+			}
+			b.FailedAgentID, b.PauseReason = "", ""
 		}
 		if b.FailedAgentID != "" && !slices.Contains(b.Queue, b.FailedAgentID) {
 			b.Queue = append([]string{b.FailedAgentID}, b.Queue...)
@@ -758,8 +783,13 @@ func (a *App) adminResumeBatchUpgrade(w http.ResponseWriter, r *http.Request) {
 		b.Status = "running"
 		b.UpdatedAt = now
 		if _, st, e := a.startSingleUpgradeLocked(s, b.Role, nextID, b.TargetVersion, actor.Email, b.ID, b.AcknowledgeRestart, now); e != nil {
-			status = st
-			return e
+			if in.ConfirmCompletedAgentID == "" {
+				status = st
+				return e
+			}
+			// Keep the verified member complete even if the next one needs attention.
+			b.Status, b.CurrentAgentID, b.FailedAgentID, b.PauseReason = "paused", "", nextID, e.Error()
+			b.Queue = append([]string{nextID}, b.Queue...)
 		}
 		batch = b
 		_ = commerceAudit(s, actor.Email, "agent_upgrade.batch_resume", b.ID)

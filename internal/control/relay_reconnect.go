@@ -83,7 +83,7 @@ func runRelayReconnect(databaseURL, masterKey, publicURL, directory string, ui r
 				if v.ReconcileState == "recovery_required" {
 					agents = append(agents, v)
 					p, _ := LoadDoc[relayRecoveryPrepared](s, "relay_v2_recovery_prepared", v.ID)
-					verified[v.ID] = p.AllDecided && p.VerifiedAt > time.Now().Add(-90*time.Second).UnixMilli()
+					verified[v.ID] = p.AllDecided && a.recoveryOriginReady(p) && p.VerifiedAt > time.Now().Add(-90*time.Second).UnixMilli()
 				}
 			}
 			return nil
@@ -423,7 +423,7 @@ func (a *App) reconnectOne(agent RelayAgent, directory string, ui reconnectPromp
 		}
 	}
 	plan, err := a.prepareRecoveryChecked(*cp.Request, time.Now().UnixMilli(), true, review)
-	if errors.Is(err, errReconnectReview) {
+	if errors.Is(err, errReconnectReview) || errors.Is(err, errOriginPending) {
 		return err
 	}
 	if err != nil {
@@ -438,15 +438,28 @@ func (a *App) reconnectOne(agent RelayAgent, directory string, ui reconnectPromp
 	if err = writeReconnectRemote(sf, planPath, raw); err != nil {
 		return err
 	}
-	if _, err = reconnectCommand(client, "/usr/local/bin/msboost-agent --capability relay-recovery --state-dir /var/lib/msboost-relay --recovery-action adopt --recovery-file "+planPath); err != nil {
+	reply, err := reconnectCommand(client, "/usr/local/bin/msboost-agent --capability relay-recovery --state-dir /var/lib/msboost-relay --recovery-action adopt --recovery-file "+planPath)
+	if err != nil {
+		if plan.ExpectedServerURL != plan.ServerURL {
+			return errOriginPending
+		}
 		return errors.New("节点尚未确认恢复操作，原请求已保存，请重新运行向导继续同一节点")
+	}
+	if plan.ExpectedServerURL != plan.ServerURL {
+		var result relayruntime.V2RecoveryResult
+		if !backupPauseDecode(reply, &result) || result.AgentID != agent.ID || result.PlanID != plan.PlanID {
+			return errOriginPending
+		}
+		if err = a.confirmRecoveryOrigin(result); err != nil {
+			return err
+		}
 	}
 	ui.Print("材料已自动传送，等待节点确认管理连接…\n")
 	for i := 0; i < 30; i++ {
 		confirmed := false
 		err = a.Store.View(func(s *State) error {
 			p, _ := LoadDoc[relayRecoveryPrepared](s, "relay_v2_recovery_prepared", agent.ID)
-			confirmed = p.PlanID == plan.PlanID && p.AllDecided && p.VerifiedAt > time.Now().Add(-90*time.Second).UnixMilli()
+			confirmed = p.PlanID == plan.PlanID && p.AllDecided && a.recoveryOriginReady(p) && p.VerifiedAt > time.Now().Add(-90*time.Second).UnixMilli()
 			return nil
 		})
 		if err != nil {

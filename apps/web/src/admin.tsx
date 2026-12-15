@@ -562,10 +562,13 @@ export function ResourcePage({
       return kept.length === cur.length ? cur : kept;
     });
   }, [showBatchSelect, eligibleUpgradeIdsKey]);
+  const liveBatches = (upgradeMeta?.activeBatches ??
+    (upgradeMeta?.activeBatch ? [upgradeMeta.activeBatch] : [])
+  ).filter((batch) => ["running", "paused"].includes(batch.status));
   const hasActiveUpgrade =
     isAgentKind &&
     (rawRows.some((r) => isActiveUpgradeState(r.latestUpgrade?.state)) ||
-      upgradeMeta?.activeBatch?.status === "running");
+      liveBatches.some((batch) => batch.status === "running"));
   useVisibleInterval(
     reload,
     isAgentKind && !reordering ? (hasActiveUpgrade ? 4000 : 10000) : null,
@@ -592,17 +595,21 @@ export function ResourcePage({
       setUpgradeActionBusy(false);
     }
   }
-  async function resumeUpgradeBatch(batchId: string) {
+  async function resumeUpgradeBatch(batchId: string, confirmCompletedAgentId?: string) {
     if (upgradeActionBusy) return;
     setUpgradeActionBusy(true);
     setMessage("");
     setSuccess("");
     try {
-      await post(
+      const result = await post(
         `/api/admin/agent-upgrades/batches/${encodeURIComponent(batchId)}/resume`,
-        {},
+        { confirmCompletedAgentId },
       );
-      setSuccess("已继续批量顺序升级剩余队列。");
+      if (result.batch?.status === "paused") {
+        setMessage("已记录人工核实，下一节点仍需处理，批次已暂停。");
+      } else {
+        setSuccess(result.batch?.status === "completed" ? "批量顺序升级已完成。" : "已继续批量顺序升级剩余队列。");
+      }
       reload();
     } catch (e) {
       setMessage((e as Error).message);
@@ -647,7 +654,7 @@ export function ResourcePage({
             className="soft"
             disabled={
               selectedUpgradeIds.length === 0 ||
-              upgradeMeta?.activeBatch?.status === "running"
+              liveBatches.length > 0
             }
             onClick={() => setBatchUpgradeOpen(true)}
           >
@@ -663,15 +670,20 @@ export function ResourcePage({
         </Button>
       </Header>
       <ErrorNotice error={error || message} />
-      {isAgentKind && (
+      {isAgentKind && liveBatches.length > 1 && (
+        <Notice tone="orange">同角色存在多个未结束批次，请先核对并取消多余批次。</Notice>
+      )}
+      {isAgentKind && liveBatches.map((batch) => (
         <AgentBatchBanner
-          batch={upgradeMeta?.activeBatch}
+          key={batch.id + ":" + batch.updatedAt}
+          batch={batch}
+          multiple={liveBatches.length > 1}
           rows={rawRows}
           busy={upgradeActionBusy}
-          onResume={(id) => void resumeUpgradeBatch(id)}
+          onResume={(id, completed) => void resumeUpgradeBatch(id, completed)}
           onCancel={(id) => setConfirmCancelBatchId(id)}
         />
-      )}
+      ))}
       {kind === "agents" && (
         <div className="filterbar mt16">
           <input

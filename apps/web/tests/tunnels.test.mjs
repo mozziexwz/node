@@ -90,6 +90,11 @@ test(
           contentType: "text/html",
           body: '<div id="fixture"></div>',
         });
+      if (url.pathname === "/api/admin/user-rules")
+        return requestRoute.fulfill({json:{rules:[
+          {id:"udp-active",routeId:"route-jp",udp:"on",state:"active"},
+          {id:"udp-paused",routeId:"route-jp",udp:"on",state:"paused"},
+        ]}});
       if (url.pathname === "/api/admin/routes" && request.method() === "GET")
         return requestRoute.fulfill({
           json: { routes: [routeRecord, secondRoute] },
@@ -319,6 +324,9 @@ test(
       await row.getByRole("button", { name: "迁移规则" }).click();
       const target = dialog.getByLabel("目标线路");
       await target.selectOption("route-us");
+      await expect(dialog).toContainText("迁移后仅提供 TCP");
+      await expect(dialog).toContainText("udp-active");
+      await expect(dialog).not.toContainText("udp-paused");
       const batches = () => writes.filter((r) => r.path.endsWith("/migrate-rules"));
       const submit = async (name, n) => {
         await dialog.getByRole("button", { name }).click();

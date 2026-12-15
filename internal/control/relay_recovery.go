@@ -43,19 +43,20 @@ type RelayRecoveryRequest struct {
 	Review       *RelayRecoveryReport            `json:"review,omitempty"`
 }
 type relayRecoveryPrepared struct {
-	AgentID      string               `json:"agentId"`
-	RecoveryID   string               `json:"recoveryId"`
-	PlanID       string               `json:"planId"`
-	PlanSequence int64                `json:"planSequence"`
-	RequestHash  string               `json:"requestHash"`
-	SealedPlan   string               `json:"sealedPlan"`
-	Expected     []relayruntime.V2Ack `json:"expected"`
-	AllDecided   bool                 `json:"allDecided"`
-	VerifiedAt   int64                `json:"verifiedAt"`
-	InstanceID   string               `json:"instanceId,omitempty"`
-	Sequence     int64                `json:"sequence,omitempty"`
-	PreparedAt   int64                `json:"preparedAt"`
-	FinalizedAt  int64                `json:"finalizedAt,omitempty"`
+	OriginReceipt string               `json:"originReceipt,omitempty"`
+	AgentID       string               `json:"agentId"`
+	RecoveryID    string               `json:"recoveryId"`
+	PlanID        string               `json:"planId"`
+	PlanSequence  int64                `json:"planSequence"`
+	RequestHash   string               `json:"requestHash"`
+	SealedPlan    string               `json:"sealedPlan"`
+	Expected      []relayruntime.V2Ack `json:"expected"`
+	AllDecided    bool                 `json:"allDecided"`
+	VerifiedAt    int64                `json:"verifiedAt"`
+	InstanceID    string               `json:"instanceId,omitempty"`
+	Sequence      int64                `json:"sequence,omitempty"`
+	PreparedAt    int64                `json:"preparedAt"`
+	FinalizedAt   int64                `json:"finalizedAt,omitempty"`
 }
 
 var errRelayRecovery = errors.New("恢复证据不完整、已变化或未被明确确认；保持冻结，不覆盖节点或财务数据")
@@ -238,6 +239,11 @@ func (a *App) prepareRecoveryChecked(input RelayRecoveryRequest, now int64, wiza
 					return errRelayRecovery
 				}
 				return nil
+			}
+			// A hold already moved the runtime to the new URL. Do not let a
+			// later same-origin plan erase the outstanding root acknowledgement.
+			if prior.FinalizedAt == 0 && !a.recoveryOriginReady(prior) {
+				return errOriginPending
 			}
 			if input.Snapshot.RecoveryID == prior.RecoveryID && input.Snapshot.PlanSequence != prior.PlanSequence {
 				return errRelayRecovery
@@ -915,6 +921,9 @@ func (a *App) validateRelayRecoveryFinalization(s *State) error {
 		var plan relayruntime.V2RecoveryPlan
 		if e != nil || !backupPauseDecode(raw, &plan) || plan.AgentID != id || plan.RecoveryID != p.RecoveryID || plan.PlanID != p.PlanID || plan.PlanSequence != p.PlanSequence || plan.ControlEpoch != control.Epoch || commerceHash(plan.Token) != agent.TokenHash || plan.ServerURL != a.Config.PublicURL {
 			return errRelayRecovery
+		}
+		if !originMatchesPlan(p, plan) {
+			return errOriginPending
 		}
 		catalog, ok := catalogs[id]
 		if !ok || catalog.ControlEpoch != plan.ControlEpoch || catalog.Revision != plan.Revision {

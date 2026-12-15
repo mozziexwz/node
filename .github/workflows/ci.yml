@@ -148,11 +148,19 @@ jobs:
           go-version: '1.27.1'
       # internal/control alone takes about eight minutes under the race
       # detector, too close to go test's default ten-minute limit.
-      - run: go test -race -count=1 -timeout 20m ./...
-      - name: Repeat updater subprocess and concurrent output tests
-        run: go test -race -count=10 ./internal/agentupdater
+      - name: Run race tests and require PostgreSQL backup coverage
         env:
           MSBOOST_TEST_POSTGRES_URL: postgres://msboost_ci:isolated-ci-only@127.0.0.1:5432/postgres?sslmode=disable
+        run: |
+          set -euo pipefail
+          : "${MSBOOST_TEST_POSTGRES_URL:?missing isolated PostgreSQL URL}"
+          go test -race -count=1 -timeout 20m ./...
+          go test -race -count=1 -v ./internal/control -run '^TestBackup(ExportPostgresReadOnly|PausePostgres)Integration$' | tee "$RUNNER_TEMP/backup-postgres.log"
+          for test in TestBackupExportPostgresReadOnlyIntegration TestBackupPausePostgresIntegration; do
+            grep -Fq -- "--- PASS: $test (" "$RUNNER_TEMP/backup-postgres.log"
+          done
+      - name: Repeat updater subprocess and concurrent output tests
+        run: go test -race -count=10 ./internal/agentupdater
   gost-recovery:
     name: Real GOST forwarding and recovery
     runs-on: ubuntu-latest
@@ -201,6 +209,7 @@ jobs:
             env MSBOOST_TEST_LOOPBACK_NETNS=1 MSBOOST_REAL_CONTROL_OUTAGE=1 GOST_TEST_BINARY="$1" "$3" -test.run "^TestRealControlBackupPauseAndOfflineConnection$" -test.count=1 -test.v -test.timeout=8m
             env MSBOOST_TEST_LOOPBACK_NETNS=1 MSBOOST_REAL_CONTROL_REVOKE=1 GOST_TEST_BINARY="$1" "$3" -test.run "^TestRealControlMemberRevokeWithLostStopACK$" -test.count=1 -test.v -test.timeout=4m
             env MSBOOST_TEST_LOOPBACK_NETNS=1 MSBOOST_REAL_CONTROL_UDP=1 GOST_TEST_BINARY="$1" "$3" -test.run "^TestRealControlRelayUDPOpensAfterCheck$" -test.count=1 -test.v -test.timeout=3m
+            env MSBOOST_TEST_LOOPBACK_NETNS=1 MSBOOST_REAL_ENTRY_GRACE=1 GOST_TEST_BINARY="$1" "$3" -test.run "^TestRealControlEntryGracePauseRestart$" -test.count=1 -test.v -test.timeout=4m
           ' msboost-isolated-test "$PWD/.runtime/gost/gost" "$PWD/.runtime/relay-lease.test" "$PWD/.runtime/control-outage.test"
           # The disk fault is a separate private mount namespace and a bounded
           # 1MiB tmpfs; never fill or remount the runner's own filesystem.

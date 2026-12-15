@@ -165,6 +165,15 @@ chmod 600 "$fresh_fixture/environment"
   relay_unit_state_path() { printf '%s\n' "$fresh_fixture/private"; }
   relay_in_place_upgrade_preflight_at "$fresh_fixture/public" "$fresh_fixture/private" "$fresh_fixture/unit" "$fresh_fixture/managed/managed-v1" "$fresh_fixture/environment" https://panel.example.test
   [[ $relay_upgrade_state == "$fresh_fixture/private" && $relay_upgrade_identity == '"agentId":"old-id"' ]] || test_fail 'in-place upgrade lost the original identity'
+  printf '{}' > "$fresh_fixture/private/relay-v2-continuity.json"
+  chmod 600 "$fresh_fixture/private/relay-v2-continuity.json"
+  printf '{"agentId":"old-id","serverUrl":"https://other.example.test","controlEpoch":"new-epoch","recoveryRequired":false}' > "$fresh_fixture/private/relay-v2-state.json"
+  reject relay_in_place_upgrade_preflight_at "$fresh_fixture/public" "$fresh_fixture/private" "$fresh_fixture/unit" "$fresh_fixture/managed/managed-v1" "$fresh_fixture/environment" https://other.example.test
+  printf 'MSBOOST_SERVER_URL=https://other.example.test\n' > "$fresh_fixture/environment"
+  relay_in_place_upgrade_preflight_at "$fresh_fixture/public" "$fresh_fixture/private" "$fresh_fixture/unit" "$fresh_fixture/managed/managed-v1" "$fresh_fixture/environment" https://other.example.test
+  [[ $relay_upgrade_identity == '"agentId":"old-id"' ]] || test_fail 'recovered origin changed identity'
+  printf 'MSBOOST_SERVER_URL=https://panel.example.test\n' > "$fresh_fixture/environment"
+  printf '{"agentId":"old-id","serverUrl":"https://panel.example.test","controlEpoch":"old-epoch","recoveryRequired":false}' > "$fresh_fixture/private/relay-v2-state.json"
   reject relay_in_place_upgrade_preflight_at "$fresh_fixture/public" "$fresh_fixture/private" "$fresh_fixture/unit" "$fresh_fixture/managed/managed-v1" "$fresh_fixture/environment" https://other.example.test
   printf 'MSBOOST_SERVER_URL=https://panel.example.test\nMSBOOST_SERVER_URL=https://panel.example.test\n' > "$fresh_fixture/environment"
   reject relay_in_place_upgrade_preflight_at "$fresh_fixture/public" "$fresh_fixture/private" "$fresh_fixture/unit" "$fresh_fixture/managed/managed-v1" "$fresh_fixture/environment" https://panel.example.test
