@@ -106,12 +106,14 @@ func TestRelayRecoveryPostgresConcurrentPrepare(t *testing.T) {
 		if json.Unmarshal(raw, &inspected) != nil || inspected.Review == nil || len(inspected.Decisions) != 1 || inspected.Decisions[0].Action != "hold" || inspected.Confirmation != "" {
 			t.Fatal("CLI inspection did not produce conservative private request template")
 		}
+		var receipts []relayruntime.V2RecoveryResult
 		for i, snapshot := range snapshots {
 			raw := call("prepare", recoveryInput(snapshot, "adopt"))
 			var plan relayruntime.V2RecoveryPlan
-			if json.Unmarshal(raw, &plan) != nil {
+			if json.Unmarshal(raw, &plan) != nil || plan.ExpectedServerURL == plan.ServerURL {
 				t.Fatal("invalid private plan result")
 			}
+			receipts = append(receipts, testReceipt(plan))
 			in := f.requests[i]
 			in.Sequence += 100
 			in.ControlEpoch, in.AppliedRevision = plan.ControlEpoch, plan.Revision
@@ -128,8 +130,41 @@ func TestRelayRecoveryPostgresConcurrentPrepare(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		call("status", nil)
-		call("finalize", map[string]string{"confirmation": "OLD_CONTROL_ISOLATED_AND_FINANCES_REVIEWED " + plans[0].ControlEpoch})
+		checkOrigins := func(want bool) {
+			t.Helper()
+			var status struct {
+				RecoveryRequired bool `json:"recoveryRequired"`
+				Agents           []struct {
+					OriginConfirmed *bool `json:"originConfirmed"`
+					VerifiedAt      int64 `json:"verifiedAt"`
+				} `json:"agents"`
+			}
+			if json.Unmarshal(call("status", nil), &status) != nil || !status.RecoveryRequired || len(status.Agents) != len(receipts) {
+				t.Fatal("CLI lost pending recovery state")
+			}
+			for _, agent := range status.Agents {
+				if agent.VerifiedAt == 0 || agent.OriginConfirmed == nil || *agent.OriginConfirmed != want {
+					t.Fatal("CLI conflated runtime verification with managed origin confirmation")
+				}
+			}
+		}
+		checkOrigins(false)
+		finalize := map[string]string{"confirmation": "OLD_CONTROL_ISOLATED_AND_FINANCES_REVIEWED " + plans[0].ControlEpoch}
+		request, _ := json.Marshal(finalize)
+		var rejected bytes.Buffer
+		if err := RunLocalRelayRecovery(target, keyText, f.app.Config.PublicURL, []string{"finalize"}, bytes.NewReader(request), &rejected); err == nil || rejected.Len() != 0 {
+			t.Fatal("CLI allowed cross-origin finalization from runtime acknowledgements alone")
+		}
+		for _, receipt := range receipts {
+			var ack struct {
+				Confirmed bool `json:"originConfirmed"`
+			}
+			if json.Unmarshal(call("confirm-origin", receipt), &ack) != nil || !ack.Confirmed {
+				t.Fatal("CLI did not confirm the original plan receipt")
+			}
+		}
+		checkOrigins(true)
+		call("finalize", finalize)
 		if err := first.View(func(s *State) error {
 			if restoredRelayRecoveryRequired(s) || !boolSetting(s, "maintenance") {
 				t.Fatal("CLI incorrectly released maintenance or retained reviewed recovery")
