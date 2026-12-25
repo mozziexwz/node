@@ -20,7 +20,7 @@ import (
 	"github.com/mozziexwz/node/internal/control"
 )
 
-var version = "2.22.4-dev"
+var version = "2.23.0-dev"
 
 func env(key, fallback string) string {
 	if v := os.Getenv(key); v != "" {

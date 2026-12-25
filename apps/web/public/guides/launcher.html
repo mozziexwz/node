@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>MSBOOST 启动器 使用指南</title>
-<meta name="description" content="MSBOOST 启动器 v1.3.3 图文使用指南：导入节点配置、开始加速、网络检测与常见问题。">
+<meta name="description" content="MSBOOST 启动器 v1.3.4 图文使用指南：导入节点配置、开始加速、网络检测与常见问题。">
 <!--
   MSBOOST 启动器 使用指南（离线单文件，图片与图标均已内嵌）。
   界面截图中的 IP 地址均为文档示例地址，不对应真实服务器。
@@ -888,7 +888,7 @@ main { min-width: 0; }
   <svg class="falling" style="left:92%;top:78%;width:30px;height:30px;transform:rotate(30deg)"><use href="#tray-run"/></svg>
   <div class="hero-inner">
     <div>
-      <span class="pill"><svg width="16" height="16" aria-hidden="true"><use href="#app-icon"/></svg> 适用于 v1.3.3 · Windows 10 / 11（64 位）</span>
+      <span class="pill"><svg width="16" height="16" aria-hidden="true"><use href="#app-icon"/></svg> 适用于 v1.3.4 · Windows 10 / 11（64 位）</span>
       <h1>MSBOOST 启动器 <span>使用指南</span></h1>
       <p class="lead">导入节点配置 → 开始加速 → 打开 MapleStory。<br>启动器默认只加速 MapleStory 相关程序，浏览器、聊天、下载等其他软件照常直连。</p>
     </div>
@@ -1276,7 +1276,7 @@ main { min-width: 0; }
 
 <section class="sec" id="remove">
   <h2><span class="num">10</span>更新、换电脑与卸载</h2>
-  <p><b>更新记录。</b>本次指南补充了 ZIP 校验、新旧节点兼容和 DNS 处理说明。后续启动器计划升级至 Mieru v3.41.0 和 ProxyBridge v4.4.0（Windows）。更新启动器不会更改服务器上的核心。选择 UDP 时，双协议节点在开始加速时试连失败会自动回退 TCP，游戏过程中断线需重新开始加速。</p>
+  <p><b>更新记录。</b>启动器 v1.3.4 升级至 Mieru v3.41.0 和 ProxyBridge v4.4.0（Windows），修复首次建立 UDP 连接时可能误判启动失败的问题。更新启动器不会更改服务器上的核心。选择 UDP 时，双协议节点在开始加速时试连失败会自动回退 TCP，游戏过程中断线需重新开始加速。</p>
   <div class="cards">
     <div class="card"><b><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/></svg>更新到新版本</b><p>启动器不会自动更新。在 MSBOOST 网站下载新版本，先从托盘菜单“退出”旧版，再把新 zip 里的文件解压到原来的文件夹、覆盖同名文件。configs 里的节点配置和设置都会保留。</p></div>
     <div class="card"><b><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 16V7a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v9m16 0H4m16 0 1.28 2.55a1 1 0 0 1-.9 1.45H3.62a1 1 0 0 1-.9-1.45L4 16"/></svg>换电脑</b><p>退出程序后，把整个文件夹复制到新电脑就行：节点配置、日志和设置都在里面。</p></div>
@@ -1296,7 +1296,7 @@ main { min-width: 0; }
 <path d="M52 92l9 19 20 3-15 13 4 20-18-10-18 10 4-20-15-13 20-3z"/><path d="M362 74l6 13 14 2-10 9 3 14-13-7-12 7 2-14-10-9 14-2z"/></g>
 <circle cx="88" cy="40" r="7" fill="#ffd166"/><circle cx="330" cy="30" r="5" fill="#ffd166"/><use href="#mf-body"/><path d="M162 230q14-18 28 0M218 230q14-18 28 0" stroke="#2b1609" stroke-width="8" stroke-linecap="round" fill="none"/><ellipse cx="148" cy="256" rx="17" ry="10" fill="#ff5f6d" opacity=".42"/><ellipse cx="260" cy="256" rx="17" ry="10" fill="#ff5f6d" opacity=".42"/><path d="M187 250q17 26 34 0z" fill="#8a2a12" stroke="#2b1609" stroke-width="6" stroke-linejoin="round"/><path d="M196 262q8-6 16 0q-8 6-16 0z" fill="#ff8a7a"/><path d="M118 262q-34-30-38-74" stroke="#4a2511" stroke-width="13" stroke-linecap="round" fill="none"/><circle cx="79" cy="182" r="15" fill="#ffb347" stroke="#4a2511" stroke-width="8"/><path d="M290 262q34-30 38-74" stroke="#4a2511" stroke-width="13" stroke-linecap="round" fill="none"/><circle cx="329" cy="182" r="15" fill="#ffb347" stroke="#4a2511" stroke-width="8"/></svg>
     <div>
-      <p><b>祝游戏愉快！</b> 本指南适用于 MSBOOST 启动器 v1.3.3（截图取自 v1.1.0），界面截图中的 IP 地址都是示例。</p>
+      <p><b>祝游戏愉快！</b> 本指南适用于 MSBOOST 启动器 v1.3.4（截图取自 v1.1.0），界面截图中的 IP 地址都是示例。</p>
       <p>官网：<a href="https://msboost.de/">msboost.de</a></p>
       <p>Copyright © 2026 MSBOOST</p>
     </div>
