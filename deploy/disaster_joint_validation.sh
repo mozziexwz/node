@@ -187,9 +187,9 @@ for executable in bin/joint-control.test bin/msboost-restore bin/msboost-server;
 for program in docker python3 systemd-run systemctl unshare ip openssl; do command -v "$program" >/dev/null; done
 [[ $(local_docker image inspect --format '{{.Id}}' "$IMAGE_ID") == "$IMAGE_ID" ]]
 [[ $(df -Pk /root | awk 'NR==2 {print $4}') -ge 4194304 ]] || { die_joint 'at least 4GiB free required'; exit 1; }
-GOST=/usr/local/libexec/msboost-free/gost-676fb7f78d267b6ae73df719c0c7f2b565dde7147da935cfafbc1e1da558b6d5
+GOST=/usr/local/libexec/msboost-free/gost-f4c1255dc892a7014c0ad6e5f1c3573108f7bea4403f04f21873406ab58aa666
 [[ ! -L $GOST && $(stat -c '%u:%g:%a' "$GOST") == 0:0:755 ]]
-printf '%s  %s\n' 1d8f971e9447cf4114fb1376b85c8c14e840db50ae8dbe895398a34e97c13e08 "$GOST" | sha256sum --check --strict >/dev/null
+printf '%s  %s\n' a60f87707d679d154fad93d05313284baf3dea71fdb9ec18afecaac35db946dd "$GOST" | sha256sum --check --strict >/dev/null
 WORK=$(mktemp -d /root/msboost-disaster-joint.XXXXXXXX)
 JOINT_PROJECT="msboost-joint-$(printf '%s' "${WORK##*.}" | tr '[:upper:]' '[:lower:]')"
 mkdir -m 700 "$WORK/channel" "$WORK/site" "$WORK/backups"

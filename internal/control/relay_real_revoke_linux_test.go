@@ -54,8 +54,8 @@ func TestRealControlMemberRevokeWithLostStopACK(t *testing.T) {
 	hash := sha256.New()
 	_, err = io.Copy(hash, file)
 	file.Close()
-	if err != nil || hex.EncodeToString(hash.Sum(nil)) != "1d8f971e9447cf4114fb1376b85c8c14e840db50ae8dbe895398a34e97c13e08" {
-		t.Fatal("requires the pinned Linux amd64 GOST 3.3.0 validation binary")
+	if err != nil || hex.EncodeToString(hash.Sum(nil)) != "a60f87707d679d154fad93d05313284baf3dea71fdb9ec18afecaac35db946dd" {
+		t.Fatal("requires the pinned Linux amd64 GOST 3.3.3 validation binary")
 	}
 	dir, err := os.MkdirTemp("", "rr-")
 	if err != nil {

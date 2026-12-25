@@ -10,7 +10,7 @@ case "$duration" in 5m) deadline=8m;; 30m) deadline=33m;; 24h) deadline=24h3m;; 
 for binary in "$test_binary" "$gost_binary"; do
   [[ $binary == /* && -f $binary && ! -L $binary && -x $binary ]] || { printf 'Absolute nonsymlink executable files required.\n' >&2; exit 2; }
 done
-printf '%s  %s\n' '1d8f971e9447cf4114fb1376b85c8c14e840db50ae8dbe895398a34e97c13e08' "$gost_binary" | sha256sum --check --strict
+printf '%s  %s\n' 'a60f87707d679d154fad93d05313284baf3dea71fdb9ec18afecaac35db946dd' "$gost_binary" | sha256sum --check --strict
 command -v unshare >/dev/null
 command -v ip >/dev/null
 printf 'REAL_GOST_ISOLATED_RUN duration=%s topology=single_tcp,two_hop_tcp,three_hop_tls reconnects=forbidden\n' "$duration"

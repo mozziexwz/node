@@ -154,9 +154,9 @@ trap 'exit 143' HUP INT TERM
 
 if [[ ${MSBOOST_SKIP_NATIVE:-0} != 1 ]]; then
 printf '%s\n' 'ISOLATED_VALIDATION_STAGE=short-linux-socket-and-original-lock'
-GOST_CACHE=/usr/local/libexec/msboost-free/gost-676fb7f78d267b6ae73df719c0c7f2b565dde7147da935cfafbc1e1da558b6d5
+GOST_CACHE=/usr/local/libexec/msboost-free/gost-f4c1255dc892a7014c0ad6e5f1c3573108f7bea4403f04f21873406ab58aa666
 [[ -f $GOST_CACHE && ! -L $GOST_CACHE && $(stat -c '%u:%g:%a' "$GOST_CACHE") == 0:0:755 ]]
-printf '%s  %s\n' 1d8f971e9447cf4114fb1376b85c8c14e840db50ae8dbe895398a34e97c13e08 "$GOST_CACHE" | sha256sum --check --strict >/dev/null
+printf '%s  %s\n' a60f87707d679d154fad93d05313284baf3dea71fdb9ec18afecaac35db946dd "$GOST_CACHE" | sha256sum --check --strict >/dev/null
 # A private mount namespace shortens /tmp without modifying the host mount or
 # leaking a long Unix socket pathname; all generated files remain under WORK.
 # This private mount must retain normal /tmp traversal for the intentionally

@@ -14,7 +14,7 @@ relay_uninstall_managed_manifest() (
   for entry in "$dir"/*; do
     name=${entry##*/}
     case $name in
-      managed-v1|gost-v3.3.0|relay-firewall|agent-updater) relay_uninstall_regular "$entry" && [[ $(stat -c %u -- "$entry") == "$owner" ]] || return 1 ;;
+      managed-v1|gost-v3.3.0|gost-v3.3.3|relay-firewall|agent-updater) relay_uninstall_regular "$entry" && [[ $(stat -c %u -- "$entry") == "$owner" ]] || return 1 ;;
       *) return 1 ;;
     esac
   done
@@ -71,9 +71,9 @@ relay_uninstall_unit_preflight() {
   grep -Fxq 'DynamicUser=true' "$file" || return 1
   grep -Fxq 'StateDirectory=msboost-relay' "$file" || return 1
   if [[ $state == /var/lib/private/msboost-relay ]]; then
-    grep -Fxq 'ExecStart=/usr/local/bin/msboost-agent --capability relay --state-dir /var/lib/private/msboost-relay --gost-binary /usr/local/libexec/msboost-agent/gost-v3.3.0 --offline-policy keep_last' "$file"
+    grep -Exq 'ExecStart=/usr/local/bin/msboost-agent --capability relay --state-dir /var/lib/private/msboost-relay --gost-binary /usr/local/libexec/msboost-agent/gost-v3\.3\.[03] --offline-policy keep_last' "$file"
   else
-    grep -Fxq 'ExecStart=/usr/local/bin/msboost-agent --capability relay --state-dir /var/lib/msboost-relay --gost-binary /usr/local/libexec/msboost-agent/gost-v3.3.0 --offline-policy lease' "$file"
+    grep -Exq 'ExecStart=/usr/local/bin/msboost-agent --capability relay --state-dir /var/lib/msboost-relay --gost-binary /usr/local/libexec/msboost-agent/gost-v3\.3\.[03] --offline-policy lease' "$file"
   fi
 }
 relay_uninstall_identity_preflight() {
@@ -192,7 +192,7 @@ fi
 marker=$managed/managed-v1
 relay_uninstall_managed_manifest "$managed" || relay_uninstall_fail '受管程序目录包含外来文件或不安全链接。'
 relay_uninstall_regular "$marker" && [[ $(stat -c %u -- "$marker") == 0 && $(< "$marker") == MSBOOST_AGENT_MANAGED_V1 ]] || relay_uninstall_fail '受管所有权标记缺失或无效，不清理。'
-for path in "$binary" "$envfile" "$managed/gost-v3.3.0"; do
+for path in "$binary" "$envfile"; do
   relay_uninstall_regular "$path" && [[ $(stat -c %u -- "$path") == 0 ]] || relay_uninstall_fail "受管文件不存在或不可信：$path"
 done
 env_mode=$(stat -c %a -- "$envfile")
@@ -201,6 +201,9 @@ env_mode=$(stat -c %a -- "$envfile")
 [[ -d /var/lib/private && ! -L /var/lib/private ]] || relay_uninstall_fail 'systemd 私有状态父目录不可信。'
 state=$(relay_uninstall_state_path /var/lib/msboost-relay /var/lib/private/msboost-relay) || relay_uninstall_fail '本机中转状态布局不可信。'
 relay_uninstall_unit_preflight "$unitfile" "$state" || relay_uninstall_fail '本机服务单元不是受管 Relay 形态。'
+# The manifest already validated both versions if present. Only the active pin is required.
+gost_path=$(awk '/^ExecStart=/ {print $7}' "$unitfile")
+[[ -f $gost_path ]] || relay_uninstall_fail '受管 GOST 程序缺失。'
 [[ $(systemctl show "$unit" -p FragmentPath --value) == "$unitfile" && -z $(systemctl show "$unit" -p DropInPaths --value) ]] || relay_uninstall_fail 'systemd 实际单元路径或覆盖配置不匹配。'
 [[ $(systemctl show "$unit" -p KillMode --value) == control-group ]] || relay_uninstall_fail '服务不是整组停止模式，无法保证转发子进程停止。'
 require_v2=0
@@ -265,7 +268,7 @@ if [[ $shared == 0 ]]; then
     rm -f -- /var/lib/msboost-agent-updater/status-relay.json /var/lib/msboost-agent-updater/status-executor.json
     rmdir -- /var/lib/msboost-agent-updater >/dev/null 2>&1 || true
   fi
-  rm -f -- "$binary" "$managed/gost-v3.3.0" "$managed/agent-updater" "$marker"
+  rm -f -- "$binary" "$managed/gost-v3.3.0" "$managed/gost-v3.3.3" "$managed/agent-updater" "$marker"
   rmdir -- "$managed" || relay_uninstall_fail '共享程序目录仍有其他文件，已保留以便人工核查。'
 elif [[ -f /var/lib/msboost-agent-updater/status-relay.json && ! -L /var/lib/msboost-agent-updater/status-relay.json ]]; then
   rm -f -- /var/lib/msboost-agent-updater/status-relay.json

@@ -117,6 +117,16 @@ for name, extra, stop in [('foreign-files', True, 'normal'), ('stop-fails', Fals
     assert not list(BACKUPS.glob('uninstall-relay.*/relay.tar.gz'))
     print('PASS', name, flush=True)
 
+for keep_old in (False, True):
+    reset()
+    UNIT.write_text(UNIT.read_text().replace('gost-v3.3.0', 'gost-v3.3.3'))
+    run('--check', ok=False)
+    write(MANAGED/'gost-v3.3.3', 'new fixture gost', 0o755)
+    if not keep_old:
+        (MANAGED/'gost-v3.3.0').unlink()
+    run('--acknowledge-stop')
+    assert not MANAGED.exists() and not UNIT.exists()
+
 reset()
 run('--check')
 assert STATUS.exists() and ROOT.exists() and not Path('/run/msboost-agent-install').exists()

@@ -37,8 +37,8 @@ func TestRealGostKeepLastNewConnectionsAndRuleIsolation(t *testing.T) {
 		t.Fatal("verified real GOST_TEST_BINARY required")
 	}
 	version, err := exec.Command(binary, "-V").CombinedOutput()
-	if err != nil || !strings.Contains(string(version), "3.3.0") {
-		t.Fatalf("real pinned GOST 3.3.0 required: %v", err)
+	if err != nil || !strings.Contains(string(version), "3.3.3") {
+		t.Fatalf("real pinned GOST 3.3.3 required: %v", err)
 	}
 	dir, err := os.MkdirTemp("", "ri-")
 	if err != nil {

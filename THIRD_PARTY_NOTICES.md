@@ -49,14 +49,14 @@ MSBOOST 脚本运行时使用 [MetaCubeX/mihomo](https://github.com/MetaCubeX/mi
 
 ## 3. GOST
 
-Executor 的客户中转安装和 Relay Agent 使用独立的 [go-gost/gost](https://github.com/go-gost/gost) 进程。当前安装器固定 [v3.3.0](https://github.com/go-gost/gost/releases/tag/v3.3.0)，上游 [LICENSE](https://github.com/go-gost/gost/blob/v3.3.0/LICENSE) 为 MIT，版权声明包括 `Copyright (c) 2016 ginuerzh`。
+Executor 的客户中转安装和 Relay Agent 使用独立的 [go-gost/gost](https://github.com/go-gost/gost) 进程。当前安装器固定 [v3.3.3](https://github.com/go-gost/gost/releases/tag/v3.3.3)，上游 [LICENSE](https://github.com/go-gost/gost/blob/v3.3.3/LICENSE) 为 MIT，版权声明包括 `Copyright (c) 2016 ginuerzh`。
 
-安装器使用的官方 Linux 归档及其 SHA256 如下，来源为同版本 [checksums.txt](https://github.com/go-gost/gost/releases/download/v3.3.0/checksums.txt)：
+安装器使用的官方 Linux 归档及其 SHA256 如下，来源为同版本 [checksums.txt](https://github.com/go-gost/gost/releases/download/v3.3.3/checksums.txt)：
 
 | 架构 / 归档 | SHA256 |
 |---|---|
-| `gost_3.3.0_linux_amd64.tar.gz` | `676fb7f78d267b6ae73df719c0c7f2b565dde7147da935cfafbc1e1da558b6d5` |
-| `gost_3.3.0_linux_arm64.tar.gz` | `d03699e3f385d4ff5dad68046712adfcc7515325a064d2ab046e0bece30f8f8f` |
+| `gost_3.3.3_linux_amd64.tar.gz` | `f4c1255dc892a7014c0ad6e5f1c3573108f7bea4403f04f21873406ab58aa666` |
+| `gost_3.3.3_linux_arm64.tar.gz` | `4c704c92df6eeea8a3b08d0de4fd3c44343095a20136b3b6cf334f98d2f174ab` |
 
 准确下载链接及安装流程见 [Agent 安装说明](docs/agent-installation.md)。这些是上游 GOST 资产，与本项目独立构建的 Agent 二进制不同。分发 GOST 或包含它的交付物时应一并保留其许可与版权声明；校验摘要不能替代许可文本。
 

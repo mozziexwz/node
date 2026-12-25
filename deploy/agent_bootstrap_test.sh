@@ -36,6 +36,11 @@ if ! run_bootstrap > "$TEST_WORK/success.log" 2>&1; then
 fi
 grep -q '安装流程结束' "$TEST_WORK/success.log" || fail 'missing Chinese completion guidance'
 grep -qx executor "$AGENT_TEST_TRACE" || fail 'capability not forwarded'
+grep -Fxq '3.3.3' "$AGENT_TEST_TRACE" || fail 'new GOST pin not forwarded'
+printf '%s\n' 'DEFAULT_GOST_VERSION=3.3.0' >> "$AGENT_TEST_ASSETS/install-agent.sh"
+(cd "$AGENT_TEST_ASSETS" && sha256sum --text install-agent.sh msboost-agent-linux-amd64 > SHA256SUMS)
+run_bootstrap > "$TEST_WORK/legacy.log" 2>&1
+grep -Fxq '3.3.0' "$AGENT_TEST_TRACE" || fail 'historical installer pin lost'
 grep -qx -- '--agent-sha256' "$AGENT_TEST_TRACE" || fail 'checksum not forwarded'
 ! grep -q 'abcdefghijklmnopqrstuvwxyz1234567890' "$TEST_WORK/success.log" || fail 'enrollment token leaked'
 rm -- "$AGENT_TEST_TRACE"

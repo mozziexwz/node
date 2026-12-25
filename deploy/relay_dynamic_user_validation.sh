@@ -88,9 +88,9 @@ ASSETS=$1
 for binary in msboost-agent relayruntime.test; do
   [[ -f $ASSETS/bin/$binary && ! -L $ASSETS/bin/$binary && $(stat -c '%u:%g' "$ASSETS/bin/$binary") == 0:0 ]] || exit 2
 done
-GOST=/usr/local/libexec/msboost-free/gost-676fb7f78d267b6ae73df719c0c7f2b565dde7147da935cfafbc1e1da558b6d5
+GOST=/usr/local/libexec/msboost-free/gost-f4c1255dc892a7014c0ad6e5f1c3573108f7bea4403f04f21873406ab58aa666
 [[ -f $GOST && ! -L $GOST && $(realpath -e "$GOST") == "$GOST" && $(stat -c '%u:%g:%a' "$GOST") == 0:0:755 ]] || exit 2
-[[ $(sha256sum "$GOST" | cut -d ' ' -f1) == 1d8f971e9447cf4114fb1376b85c8c14e840db50ae8dbe895398a34e97c13e08 ]] || exit 2
+[[ $(sha256sum "$GOST" | cut -d ' ' -f1) == a60f87707d679d154fad93d05313284baf3dea71fdb9ec18afecaac35db946dd ]] || exit 2
 # /run is commonly a small tmpfs on a test VPS. Stage only in an existing,
 # protected disk path visible under ProtectHome/PrivateTmp; do not alter those
 # service protections or create/relax a shared parent. Require all asset bytes
@@ -139,7 +139,7 @@ for binary in msboost-agent relayruntime.test; do
   [[ $(sha256sum "$STAGE/$binary" | cut -d ' ' -f1) == "$(sha256sum "$ASSETS/bin/$binary" | cut -d ' ' -f1)" ]]
 done
 install -o root -g root -m 0755 -- "$GOST" "$STAGE/gost"
-[[ $(sha256sum "$STAGE/gost" | cut -d ' ' -f1) == 1d8f971e9447cf4114fb1376b85c8c14e840db50ae8dbe895398a34e97c13e08 ]]
+[[ $(sha256sum "$STAGE/gost" | cut -d ' ' -f1) == a60f87707d679d154fad93d05313284baf3dea71fdb9ec18afecaac35db946dd ]]
 # The test has no forwarding records; GOST is pinned and never replaced or run.
 # RootDirectory and PrivateUsers are deliberately absent, as in the real unit.
 systemd-run --unit "$UNIT" --description "MSBOOST isolated DynamicUser validation $NAME" \

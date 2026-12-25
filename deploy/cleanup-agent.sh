@@ -66,9 +66,9 @@ if [[ -f $unitfile ]]; then
   grep -Fxq "Description=MSBOOST $role Agent" "$unitfile" && grep -Fxq "EnvironmentFile=$envfile" "$unitfile" && [[ $(grep -c '^ExecStart=' "$unitfile") == 1 ]] || fail '服务单元不是本项目受管形态'
   exec_line=$(grep '^ExecStart=' "$unitfile")
   if [[ $role == relay ]]; then
-    [[ $exec_line == 'ExecStart=/usr/local/bin/msboost-agent --capability relay --state-dir /var/lib/private/msboost-relay --gost-binary /usr/local/libexec/msboost-agent/gost-v3.3.0 --offline-policy keep_last' || $exec_line == 'ExecStart=/usr/local/bin/msboost-agent --capability relay --state-dir /var/lib/msboost-relay --gost-binary /usr/local/libexec/msboost-agent/gost-v3.3.0 --offline-policy lease' ]] || fail '中转服务执行参数不匹配'
+    [[ $exec_line == 'ExecStart=/usr/local/bin/msboost-agent --capability relay --state-dir /var/lib/private/msboost-relay --gost-binary /usr/local/libexec/msboost-agent/gost-v3.3.'[03]' --offline-policy keep_last' || $exec_line == 'ExecStart=/usr/local/bin/msboost-agent --capability relay --state-dir /var/lib/msboost-relay --gost-binary /usr/local/libexec/msboost-agent/gost-v3.3.'[03]' --offline-policy lease' ]] || fail '中转服务执行参数不匹配'
   else
-    [[ $exec_line == 'ExecStart=/usr/local/bin/msboost-agent --capability executor --state-dir /var/lib/msboost-relay --gost-binary /usr/local/libexec/msboost-agent/gost-v3.3.0' ]] || fail '执行机服务执行参数不匹配'
+    [[ $exec_line == 'ExecStart=/usr/local/bin/msboost-agent --capability executor --state-dir /var/lib/msboost-relay --gost-binary /usr/local/libexec/msboost-agent/gost-v3.3.'[03] ]] || fail '执行机服务执行参数不匹配'
   fi
   grep -Fxq 'DynamicUser=true' "$unitfile" || fail '服务不是受管私有用户形态'
   ! grep -Eq '^[[:space:]]*(Exec(StartPre|StartPost|Stop|StopPost|Reload|Condition)|RootDirectory|RootImage|BindPaths|BindReadOnlyPaths|EnvironmentFile)[[:space:]]*=' <(grep -vFx "EnvironmentFile=$envfile" "$unitfile") || fail '服务包含自定义执行钩子或路径映射，未自动清理'

@@ -5,6 +5,9 @@ TEST_REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
 mkdir -p "$TEST_REPO/.cache"
 TEST_WORK=$(mktemp -d "$TEST_REPO/.cache/bootstrap-test.XXXXXXXX")
 trap '[[ -n $TEST_WORK && -d $TEST_WORK && ! -L $TEST_WORK ]] && rm -rf -- "$TEST_WORK"' EXIT
+grep -Fxq 'gost_version=3.3.3' "$TEST_REPO/agent.sh"
+grep -Fxq 'DEFAULT_GOST_VERSION=3.3.3' "$TEST_REPO/deploy/install-agent.sh"
+grep -Fq -- '--gost-binary ${managed}/gost-v${DEFAULT_GOST_VERSION}' "$TEST_REPO/deploy/install-agent.sh"
 source "$TEST_REPO/install.sh"
 source "$TEST_REPO/deploy/version_test.sh"
 version_check_tree "$TEST_REPO" "$INITIAL_VERSION" || { printf '%s\n' 'FAIL: release entrypoint defaults disagree' >&2; exit 1; }

@@ -43,8 +43,8 @@ func TestRealGostPrivateDiskFullKeepsOriginalConnection(t *testing.T) {
 		t.Fatal("trusted absolute, non-writable GOST executable required")
 	}
 	binary, err := os.ReadFile(gost)
-	if err != nil || fmt.Sprintf("%x", sha256.Sum256(binary)) != "1d8f971e9447cf4114fb1376b85c8c14e840db50ae8dbe895398a34e97c13e08" {
-		t.Fatal("GOST 3.3.0 linux/amd64 executable checksum mismatch")
+	if err != nil || fmt.Sprintf("%x", sha256.Sum256(binary)) != "a60f87707d679d154fad93d05313284baf3dea71fdb9ec18afecaac35db946dd" {
+		t.Fatal("GOST 3.3.3 linux/amd64 executable checksum mismatch")
 	}
 	dir, err := os.MkdirTemp("", "msboost-disk-fault-")
 	if err != nil {

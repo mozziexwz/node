@@ -128,7 +128,7 @@ func TestDynamicUserServiceChild(t *testing.T) {
 	hash := sha256.New()
 	_, copyErr := io.Copy(hash, file)
 	_ = file.Close()
-	if copyErr != nil || hex.EncodeToString(hash.Sum(nil)) != "1d8f971e9447cf4114fb1376b85c8c14e840db50ae8dbe895398a34e97c13e08" {
+	if copyErr != nil || hex.EncodeToString(hash.Sum(nil)) != "a60f87707d679d154fad93d05313284baf3dea71fdb9ec18afecaac35db946dd" {
 		t.Fatal("GOST checksum mismatch")
 	}
 	cfg := Config{ServerURL: "http://127.0.0.1:1", StateDir: public, GostBinary: gost, OfflinePolicy: KeepLast}

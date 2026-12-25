@@ -69,6 +69,15 @@ def run(role, *, cleanup=False, confirm=True, ok=True):
         assert b'fixture-private-only' not in output
     finally:os.close(fd)
 
+for role, unit in [('relay', UNIT), ('executor', executor_unit)]:
+    setup()
+    previous = unit.read_text()
+    unit.write_text(previous.replace('gost-v3.3.0', 'gost-v3.3.1'))
+    run(role, ok=False)
+    unit.write_text(previous.replace('gost-v3.3.0', 'gost-v3.3.3'))
+    run(role, cleanup=True)
+    assert not unit.exists() and BIN.exists()
+
 setup()
 run('executor')
 assert executor_unit.exists() and ROOT.exists()

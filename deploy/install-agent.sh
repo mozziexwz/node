@@ -8,14 +8,14 @@ usage() {
   --capability executor|relay --server https://YOUR_DOMAIN \
   --agent /absolute/path/to/msboost-agent-linux-ARCH \
   --agent-sha256 EXPECTED_SHA256 --token-file /root/agent-token \
-  --gost-version 3.3.0
+  --gost-version 3.3.3
 
 通常请使用仓库根 agent.sh 下载预构建版本；仅源码部署时先为目标架构构建：
   CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o dist/msboost-agent-linux-amd64 ./cmd/agent
   sha256sum dist/msboost-agent-linux-amd64
 
 令牌文件必须归 root 所有，权限 0600 或更严格，只包含对应角色的注册令牌。
-安装过程不会回显令牌。GOST 固定为已审核的 3.3.0，不使用 latest。
+安装过程不会回显令牌。GOST 固定为已审核的 3.3.3，不使用 latest。
 只更新带 MSBOOST 所有权标记的安装；服务启动失败时尝试恢复原程序、服务与配置。
 中转节点统一使用 keep_last，面板离线时保留最后配置。
 升级会重启服务并中断现有连接，请选择维护时间。
@@ -28,7 +28,7 @@ HELP
 }
 fail() { printf '错误：%s\n' "$*" >&2; exit 1; }
 step() { printf '\n  → %s\n' "$*" >&2; }
-DEFAULT_GOST_VERSION=3.3.0
+DEFAULT_GOST_VERSION=3.3.3
 install_agent_parse_args() {
 capability=''; server=''; agent_file=''; agent_sha=''; token_file=''; gost_version=''; offline_policy=''; offline_policy_set=0; acknowledge_restart=0; fresh_reset=0; upgrade_in_place=0; updater_upgrade=0
 while (( $# )); do
@@ -136,7 +136,7 @@ relay_unit_uses_v2() {
           --capability) [[ ${words[i+1]} == relay && $role == 0 ]] || return 1; role=1 ;;
           --offline-policy) [[ ${words[i+1]} == keep_last && $policy == 0 ]] || return 1; policy=1 ;;
           --state-dir) [[ $state_path == 0 && ( ${words[i+1]} == /var/lib/msboost-relay || ${words[i+1]} == /var/lib/private/msboost-relay ) ]] || return 1; state_path=1 ;;
-          --gost-binary) [[ $gost_path == 0 && ${words[i+1]} == /usr/local/libexec/msboost-agent/gost-v3.3.0 ]] || return 1; gost_path=1 ;;
+          --gost-binary) [[ $gost_path == 0 && ${words[i+1]} == /usr/local/libexec/msboost-agent/gost-v3.3.[03] ]] || return 1; gost_path=1 ;;
           *) return 1 ;;
         esac
       done
@@ -314,7 +314,7 @@ executor_unit_is_managed() {
             case ${words[i]} in
               --capability) [[ ${words[i+1]} == executor && $role == 0 ]] || return 1; role=1 ;;
               --state-dir) [[ $state_path == 0 && ${words[i+1]} == /var/lib/msboost-relay ]] || return 1; state_path=1 ;;
-              --gost-binary) [[ $gost_path == 0 && ${words[i+1]} == /usr/local/libexec/msboost-agent/gost-v3.3.0 ]] || return 1; gost_path=1 ;;
+              --gost-binary) [[ $gost_path == 0 && ${words[i+1]} == /usr/local/libexec/msboost-agent/gost-v3.3.[03] ]] || return 1; gost_path=1 ;;
               *) return 1 ;;
             esac
           done ;;
@@ -595,8 +595,8 @@ agent_sha=${agent_sha,,}
 [[ "$(sha256sum "$agent_file" | cut -d' ' -f1)" == "$agent_sha" ]] || fail 'Agent SHA-256 校验失败。'
 
 case "$(uname -m)" in
-  x86_64) arch=amd64; expected_machine=62; gost_sha=676fb7f78d267b6ae73df719c0c7f2b565dde7147da935cfafbc1e1da558b6d5 ;;
-  aarch64|arm64) arch=arm64; expected_machine=183; gost_sha=d03699e3f385d4ff5dad68046712adfcc7515325a064d2ab046e0bece30f8f8f ;;
+  x86_64) arch=amd64; expected_machine=62; gost_sha=f4c1255dc892a7014c0ad6e5f1c3573108f7bea4403f04f21873406ab58aa666; gost_bin_sha=a60f87707d679d154fad93d05313284baf3dea71fdb9ec18afecaac35db946dd ;;
+  aarch64|arm64) arch=arm64; expected_machine=183; gost_sha=4c704c92df6eeea8a3b08d0de4fd3c44343095a20136b3b6cf334f98d2f174ab; gost_bin_sha=54e51ce27ade96e6908d4b5e013bee07721f8a2c5fb31c8a14c038162f17d69c ;;
   *) fail '当前仅支持 amd64 和 arm64 架构。' ;;
 esac
 [[ "$(od -An -tx1 -N4 "$agent_file" | tr -d ' \n')" == 7f454c46 ]] || fail 'Agent 必须是 Linux ELF 程序。'
@@ -690,11 +690,12 @@ fi
 if [[ "$capability" == relay ]]; then
   command -v curl >/dev/null || fail '请先安装 curl 与 ca-certificates。'
   command -v tar >/dev/null || fail '请先安装 tar。'
-  gost_url="https://github.com/go-gost/gost/releases/download/v3.3.0/gost_3.3.0_linux_${arch}.tar.gz"
+  gost_url="https://github.com/go-gost/gost/releases/download/v3.3.3/gost_3.3.3_linux_${arch}.tar.gz"
   curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 --max-time 180 "$gost_url" -o "$stage/gost.tar.gz" || fail 'GOST 下载失败，请检查服务器访问 GitHub 的网络。'
   printf '%s  %s\n' "$gost_sha" "$stage/gost.tar.gz" | sha256sum -c - >/dev/null || fail 'GOST SHA-256 校验失败。'
   tar -xzf "$stage/gost.tar.gz" -C "$stage" gost
   [[ -f "$stage/gost" && ! -L "$stage/gost" ]] || fail 'GOST 发布包缺少正确程序文件。'
+  printf '%s  %s\n' "$gost_bin_sha" "$stage/gost" | sha256sum -c - >/dev/null || fail 'GOST 程序 SHA-256 校验失败。'
   "$stage/gost" -V >/dev/null
 fi
 printf 'MSBOOST_SERVER_URL=%s\n' "$server" > "$stage/environment"
@@ -711,12 +712,12 @@ if [[ "$capability" == executor ]]; then
   [[ $executor_slots =~ ^[1-8]$ ]] || fail 'MSBOOST_EXECUTOR_SLOTS 须为 1–8 的整数。'
   printf 'MSBOOST_EXECUTOR_SLOTS=%s\n' "$executor_slots" >> "$stage/environment"
   cat >> "$stage/environment" <<'PINS'
-GOST_AMD64_URL=https://github.com/go-gost/gost/releases/download/v3.3.0/gost_3.3.0_linux_amd64.tar.gz
-GOST_AMD64_SHA256=676fb7f78d267b6ae73df719c0c7f2b565dde7147da935cfafbc1e1da558b6d5
-GOST_ARM64_URL=https://github.com/go-gost/gost/releases/download/v3.3.0/gost_3.3.0_linux_arm64.tar.gz
-GOST_ARM64_SHA256=d03699e3f385d4ff5dad68046712adfcc7515325a064d2ab046e0bece30f8f8f
-GOST_AMD64_BIN_SHA256=1d8f971e9447cf4114fb1376b85c8c14e840db50ae8dbe895398a34e97c13e08
-GOST_ARM64_BIN_SHA256=b08b837c300267b820ac324796ca2cf2ee40f432abb7b8da8d6a877b5b115ea4
+GOST_AMD64_URL=https://github.com/go-gost/gost/releases/download/v3.3.3/gost_3.3.3_linux_amd64.tar.gz
+GOST_AMD64_SHA256=f4c1255dc892a7014c0ad6e5f1c3573108f7bea4403f04f21873406ab58aa666
+GOST_ARM64_URL=https://github.com/go-gost/gost/releases/download/v3.3.3/gost_3.3.3_linux_arm64.tar.gz
+GOST_ARM64_SHA256=4c704c92df6eeea8a3b08d0de4fd3c44343095a20136b3b6cf334f98d2f174ab
+GOST_AMD64_BIN_SHA256=a60f87707d679d154fad93d05313284baf3dea71fdb9ec18afecaac35db946dd
+GOST_ARM64_BIN_SHA256=54e51ce27ade96e6908d4b5e013bee07721f8a2c5fb31c8a14c038162f17d69c
 PINS
 else
   if (( ! upgrade_in_place )); then
@@ -739,7 +740,7 @@ Wants=network-online.target${relay_firewall_wants}
 Type=simple
 DynamicUser=true
 EnvironmentFile=${envfile}
-ExecStart=${binary} --capability ${capability} --state-dir ${relay_state_dir} --gost-binary ${managed}/gost-v3.3.0${relay_policy_arg}
+ExecStart=${binary} --capability ${capability} --state-dir ${relay_state_dir} --gost-binary ${managed}/gost-v${DEFAULT_GOST_VERSION}${relay_policy_arg}
 Restart=on-failure
 RestartSec=5
 NoNewPrivileges=true
@@ -897,7 +898,7 @@ else
 fi
 install -d -m 0755 "$managed"
 printf 'MSBOOST_AGENT_MANAGED_V1\n' > "$managed/managed-v1"
-if [[ "$capability" == relay ]]; then atomic_install_file 0755 "$stage/gost" "$managed/gost-v3.3.0"; fi
+if [[ "$capability" == relay ]]; then atomic_install_file 0755 "$stage/gost" "$managed/gost-v${DEFAULT_GOST_VERSION}"; fi
 atomic_install_file 0755 "$stage/msboost-agent" "$binary"
 install -m 0600 "$stage/environment" "$envfile"
 install -m 0644 "$stage/unit" "$unitfile"

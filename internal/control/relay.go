@@ -1210,7 +1210,7 @@ func (a *App) relayInstallationInstructions() map[string]any {
 		"installer": "deploy/install-agent.sh",
 		"args": []string{"--capability", "relay", "--server", a.Config.PublicURL,
 			"--agent", "/absolute/path/to/reviewed-msboost-agent", "--agent-sha256", "REPLACE_WITH_REVIEWED_SHA256",
-			"--token-file", "/root/msboost-relay-token", "--gost-version", "3.3.0"},
+			"--token-file", "/root/msboost-relay-token", "--gost-version", "3.3.3"},
 		"tokenEnvironment": "MSBOOST_RELAY_ENROLLMENT_TOKEN",
 		"instructions":     "先将一次性注册令牌保存到 root 所有、权限 0600 的 token-file；替换实际 Agent 路径与审核后的 SHA256，再以 sudo bash 运行 installer。不要把令牌放入命令行参数。",
 	}

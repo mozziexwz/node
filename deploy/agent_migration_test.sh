@@ -32,8 +32,8 @@ fixture_binary "$TEST_WORK/unsupported-prefix" '  -offline-policy-unsupported st
 install_agent_parse_args --capability relay --server https://panel.example.test/
 [[ $offline_policy == keep_last && $acknowledge_restart == 0 && $server == https://panel.example.test ]] || test_fail 'v0.3 relay default is not keep_last'
 reject install_agent_parse_args --capability relay --offline-policy lease
-install_agent_parse_args --capability relay --offline-policy keep_last --acknowledge-relay-restart --agent /fixture/agent --gost-version 3.3.0
-[[ $offline_policy == keep_last && $acknowledge_restart == 1 && $agent_file == /fixture/agent && $gost_version == 3.3.0 ]] || test_fail 'explicit migration flags lost'
+install_agent_parse_args --capability relay --offline-policy keep_last --acknowledge-relay-restart --agent /fixture/agent --gost-version 3.3.3
+[[ $offline_policy == keep_last && $acknowledge_restart == 1 && $agent_file == /fixture/agent && $gost_version == 3.3.3 ]] || test_fail 'explicit migration flags lost'
 install_agent_parse_args --capability relay --fresh-reset --acknowledge-relay-restart
 [[ $fresh_reset == 1 && $acknowledge_restart == 1 && $offline_policy == keep_last ]] || test_fail 'fresh reset confirmation was lost'
 install_agent_parse_args --capability relay --upgrade-in-place --acknowledge-relay-restart
@@ -229,6 +229,16 @@ good_unit="$TEST_WORK/good-unit"; printf '[Service]\n%s\n' "$unit_line" > "$good
 relay_unit_uses_v2 "$good_unit" || test_fail 'generated v2 unit rejected'
 good_private_unit="$TEST_WORK/good-private-unit"; printf '[Service]\n%s\n' "${unit_line/\/var\/lib\/msboost-relay/\/var\/lib\/private\/msboost-relay}" > "$good_private_unit"
 relay_unit_uses_v2 "$good_private_unit" || test_fail 'private direct-path v2 unit rejected'
+for pin in 3.3.3 3.3.1 3.3.30; do
+  sed "s/gost-v3.3.0/gost-v$pin/" "$good_private_unit" > "$TEST_WORK/relay-pin"
+  sed "s/gost-v3.3.0/gost-v$pin/" "$exec_fixture/unit" > "$TEST_WORK/executor-pin"
+  if [[ $pin == 3.3.3 ]]; then
+    relay_unit_uses_v2 "$TEST_WORK/relay-pin" && executor_unit_is_managed "$TEST_WORK/executor-pin" || test_fail 'new GOST unit rejected'
+  else
+    reject relay_unit_uses_v2 "$TEST_WORK/relay-pin"
+    reject executor_unit_is_managed "$TEST_WORK/executor-pin"
+  fi
+done
 for fault in lease comment prefix duplicate-policy duplicate-role duplicate-state duplicate-gost missing-state missing-gost duplicate-exec wrong-section continuation whitespace-exec spaced-exec unknown-executable unknown-arg wrong-state private-state-suffix private-state-traversal crlf; do
   bad_unit="$TEST_WORK/unit-$fault"
   case $fault in
@@ -276,7 +286,10 @@ for scenario in relay-old-binary relay-lease-unit relay-comment-unit executor-ol
     relay-old-binary|executor-old-binary|legacy-no-v2|fresh-install-own-unit) cp "$TEST_WORK/v1" "$backup/binary" ;;
     relay-lease-unit) cp "$TEST_WORK/unit-lease" "$backup/unit" ;;
     relay-comment-unit) cp "$TEST_WORK/unit-comment" "$backup/unit" ;;
-    relay-private-safe-v2) cp "$good_private_unit" "$backup/unit" ;;
+    relay-private-safe-v2)
+      cp "$good_private_unit" "$backup/unit"
+      sed "s/gost-v3.3.0/gost-v$DEFAULT_GOST_VERSION/" "$good_private_unit" > "$unitfile"
+      relay_unit_uses_v2 "$unitfile" || test_fail 'upgraded unit not managed' ;;
     relay-fresh-reset-failed)
       relay_reset_moved=1 relay_reset_state="$case_dir/state"
       mkdir "$backup/relay-state" "$relay_reset_state"
@@ -290,6 +303,9 @@ for scenario in relay-old-binary relay-lease-unit relay-comment-unit executor-ol
   if [[ $scenario == *safe-v2 || $scenario == legacy-no-v2 || $scenario == relay-fresh-reset-failed || $scenario == fresh-install-own-unit ]]; then
     cmp "$binary" "$backup/binary" && cmp "$unitfile" "$backup/unit" || test_fail 'compatible rollback files not restored'
     grep -Fxq "start $unit" "$TRACE" || test_fail 'compatible rollback did not restore prior active state'
+    if [[ $scenario == relay-private-safe-v2 ]]; then
+      grep -Fq 'gost-v3.3.0 ' "$unitfile" && cmp "$envfile" "$backup/environment" || test_fail 'lost old GOST pin on rollback'
+    fi
     if [[ $scenario == relay-fresh-reset-failed ]]; then
       [[ $(< "$relay_reset_state/relay-token.json") == old-identity && $(< "$backup/failed-new-relay-state/relay-token.json") == new-identity ]] || test_fail 'failed fresh reset did not restore old identity and quarantine new registration'
     fi

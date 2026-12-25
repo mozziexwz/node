@@ -187,8 +187,8 @@ jobs:
         shell: bash
         run: |
           mkdir -p .runtime/gost
-          curl --fail --location --proto '=https' --tlsv1.2 https://github.com/go-gost/gost/releases/download/v3.3.0/gost_3.3.0_linux_amd64.tar.gz -o .runtime/gost/archive.tar.gz
-          printf '%s\n' '676fb7f78d267b6ae73df719c0c7f2b565dde7147da935cfafbc1e1da558b6d5  .runtime/gost/archive.tar.gz' | sha256sum --check --strict
+          curl --fail --location --proto '=https' --tlsv1.2 https://github.com/go-gost/gost/releases/download/v3.3.3/gost_3.3.3_linux_amd64.tar.gz -o .runtime/gost/archive.tar.gz
+          printf '%s\n' 'f4c1255dc892a7014c0ad6e5f1c3573108f7bea4403f04f21873406ab58aa666  .runtime/gost/archive.tar.gz' | sha256sum --check --strict
           tar -xzf .runtime/gost/archive.tar.gz -C .runtime/gost gost
           GOST_TEST_BINARY="$PWD/.runtime/gost/gost" go test -race ./internal/relayruntime -run TestRealGost -count=1 -v
           GOST_TEST_BINARY="$PWD/.runtime/gost/gost" go test -race ./internal/executor -run 'TestReal(GostCredentialConfigFileName|FreeRelayGuard)$' -count=1 -v
@@ -291,8 +291,8 @@ jobs:
           go test -c -race -o .runtime/relay-endurance/relay.test ./internal/relayruntime
       - name: Verify pinned official GOST executable
         run: |
-          curl --fail --location --proto '=https' --tlsv1.2 https://github.com/go-gost/gost/releases/download/v3.3.0/gost_3.3.0_linux_amd64.tar.gz -o .runtime/relay-endurance/gost.tar.gz
-          printf '%s\n' '676fb7f78d267b6ae73df719c0c7f2b565dde7147da935cfafbc1e1da558b6d5  .runtime/relay-endurance/gost.tar.gz' | sha256sum --check --strict
+          curl --fail --location --proto '=https' --tlsv1.2 https://github.com/go-gost/gost/releases/download/v3.3.3/gost_3.3.3_linux_amd64.tar.gz -o .runtime/relay-endurance/gost.tar.gz
+          printf '%s\n' 'f4c1255dc892a7014c0ad6e5f1c3573108f7bea4403f04f21873406ab58aa666  .runtime/relay-endurance/gost.tar.gz' | sha256sum --check --strict
           tar -xzf .runtime/relay-endurance/gost.tar.gz -C .runtime/relay-endurance gost
       - name: Real persistent TCP and TLS connections through independent agents
         env:

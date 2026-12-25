@@ -64,8 +64,8 @@ func TestRealControlBackupPauseAndOfflineConnection(t *testing.T) {
 		t.Fatal("verified absolute GOST binary required")
 	}
 	version, err := exec.Command(gost, "-V").CombinedOutput()
-	if err != nil || !strings.Contains(string(version), "3.3.0") {
-		t.Fatal("verified GOST 3.3.0 required")
+	if err != nil || !strings.Contains(string(version), "3.3.3") {
+		t.Fatal("verified GOST 3.3.3 required")
 	}
 	dir, err := os.MkdirTemp("", "rc-")
 	if err != nil {

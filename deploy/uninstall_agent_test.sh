@@ -29,6 +29,10 @@ printf '%s\n' \
   'ExecStart=/usr/local/bin/msboost-agent --capability relay --state-dir /var/lib/private/msboost-relay --gost-binary /usr/local/libexec/msboost-agent/gost-v3.3.0 --offline-policy keep_last' \
   'StateDirectory=msboost-relay' > "$unit"
 relay_uninstall_unit_preflight "$unit" /var/lib/private/msboost-relay "$(id -u)"
+sed 's/gost-v3.3.0/gost-v3.3.3/' "$unit" > "$work/new-unit"
+relay_uninstall_unit_preflight "$work/new-unit" /var/lib/private/msboost-relay "$(id -u)"
+sed 's/gost-v3.3.0/gost-v3.3.1/' "$unit" > "$work/unknown-unit"
+if relay_uninstall_unit_preflight "$work/unknown-unit" /var/lib/private/msboost-relay "$(id -u)"; then exit 1; fi
 relay_uninstall_identity_preflight "$state" aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa https://panel.example.test 1
 if relay_uninstall_identity_preflight "$state" bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb https://panel.example.test; then echo 'accepted wrong node ID' >&2; exit 1; fi
 if relay_uninstall_identity_preflight "$state" aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa https://other.example.test; then echo 'accepted wrong panel' >&2; exit 1; fi
@@ -56,6 +60,8 @@ managed=$work/managed
 mkdir -- "$managed"
 printf 'MSBOOST_AGENT_MANAGED_V1\n' > "$managed/managed-v1"
 printf 'synthetic gost\n' > "$managed/gost-v3.3.0"
+relay_uninstall_managed_manifest "$managed" "$(id -u)"
+cp "$managed/gost-v3.3.0" "$managed/gost-v3.3.3"
 relay_uninstall_managed_manifest "$managed" "$(id -u)"
 printf 'synthetic firewall helper\n' > "$managed/relay-firewall"
 relay_uninstall_managed_manifest "$managed" "$(id -u)"

@@ -123,7 +123,10 @@ if (( fresh_reset )); then relay_options+=(--fresh-reset); fi
 if (( upgrade_in_place )); then relay_options+=(--upgrade-in-place); fi
 token_options=()
 if (( ! upgrade_in_place )); then token_options+=(--token-file "$token_file"); fi
+# A selected historical release can require its own reviewed GOST pin.
+gost_version=3.3.3
+if grep -Fxq 'DEFAULT_GOST_VERSION=3.3.0' "$stage/install-agent.sh"; then gost_version=3.3.0; fi
 bash "$stage/install-agent.sh" --capability "$capability" --server "$server" \
   --agent "$stage/msboost-agent-linux-${arch}" --agent-sha256 "$agent_sha" \
-  "${token_options[@]}" --gost-version 3.3.0 "${relay_options[@]}" || fail 'Agent 安装未完成，请根据上方阶段与错误处理后重试；不要公开令牌文件。'
+  "${token_options[@]}" --gost-version "$gost_version" "${relay_options[@]}" || fail 'Agent 安装未完成，请根据上方阶段与错误处理后重试；不要公开令牌文件。'
 printf '\n安装流程结束。请到后台确认执行机 / 节点在线；进程已启动不等于已成功连接控制面。\n'

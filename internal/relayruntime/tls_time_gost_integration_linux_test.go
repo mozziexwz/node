@@ -42,8 +42,8 @@ func TestRealGostTLSCertificateTimeBoundaries(t *testing.T) {
 		t.Fatal("trusted absolute non-writable GOST executable required")
 	}
 	raw, err := os.ReadFile(binary)
-	if err != nil || fmt.Sprintf("%x", sha256.Sum256(raw)) != "1d8f971e9447cf4114fb1376b85c8c14e840db50ae8dbe895398a34e97c13e08" {
-		t.Fatal("requires pinned Linux amd64 GOST 3.3.0")
+	if err != nil || fmt.Sprintf("%x", sha256.Sum256(raw)) != "a60f87707d679d154fad93d05313284baf3dea71fdb9ec18afecaac35db946dd" {
+		t.Fatal("requires pinned Linux amd64 GOST 3.3.3")
 	}
 	now := time.Now().Truncate(time.Second)
 	for _, tc := range []struct {
