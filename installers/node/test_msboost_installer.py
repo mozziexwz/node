@@ -335,10 +335,10 @@ echo ROLLBACK_VERIFIED
 '''
 
 PINNED_ENGINE = {
-    "mihomo-linux-amd64-compatible-v1.19.33.gz": "386508bfb1c72c43b6a0eda73708ecdce82546581b0ebcb16366c53757c622b6",
-    "mihomo-linux-amd64-v1-v1.19.33.gz": "8ec92e7b2fdc6b853ba00156bab7e4e965c8b0d843b8c4ac8ab98795f02ad524",
-    "mihomo-linux-amd64-v1.19.33.gz": "132f6f3edf9a65e62f04853aed3358472e0b2b7666daa8419edfa2ddf5bb6323",
-    "mihomo-linux-arm64-v1.19.33.gz": "ba408b317080ee265c46cb923a50018c1b82cbd708551cdd46a1e3e307396187",
+    "mihomo-linux-amd64-compatible-v1.19.36.gz": "fd5dffb1d8b3a9428fc63b42dc31c7620165cb46a76e0fe313eb1d41ef4d0f69",
+    "mihomo-linux-amd64-v1-v1.19.36.gz": "5777e4707c64d3b49767509e052783345353d676df04652c50ac4795526f2f0d",
+    "mihomo-linux-amd64-v1.19.36.gz": "05b3d60ccfd828ce62f5b70e1e24f15b8e4cda312e4795d82775ed3ce0c0ffcf",
+    "mihomo-linux-arm64-v1.19.36.gz": "8ded8c0519e8c10cecdc0e41f1317e798c47947f7337c91a562600ab3ce60925",
 }
 # LOW_ENTROPY_MODE_* enum values from mieru pkg/appctl/proto/base.proto.
 LOW_ENTROPY_ENUM = {"32": 1, "40": 2, "48": 3, "56": 4}
@@ -396,14 +396,56 @@ def guard_block():
     return result.group(0)
 
 class EngineAndTrafficPatternTests(unittest.TestCase):
+    @unittest.skipUnless(bash(), "Bash unavailable")
+    def test_rules_fail_before_deployment_and_clean_staging(self):
+        validate = next(line for line in SCRIPT.splitlines() if 'validate.yaml" -t' in line)
+        self.assertLess(SCRIPT.index("\nstage_filter_rules\n"), SCRIPT.index(validate))
+        self.assertLess(SCRIPT.index(validate), SCRIPT.index("TX_ACTIVE=1"))
+        for fault, message in [("download", "download gfw.mrs"), ("empty", "is empty"),
+                               ("corrupt", "could not load"), ("config", "rejected"), ("ok", "")]:
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory(dir=HERE) as directory:
+                root = Path(directory)
+                (root / "existing").write_bytes(b"old")
+                body = (function("fail") + function("stage_filter_rules") + function("on_exit") +
+                        "cd '" + Path(os.path.relpath(root)).as_posix() + "'\nfault=" + fault + "\n" +
+                        r'''STAGE_DIR=stage BACKUP_DIR= RULE_URL=https://example.invalid/gfw.mrs TX_ACTIVE=0
+cleanup_test() { :; }
+trap on_exit EXIT
+mkdir -p stage/runtime/ruleset
+download_file() {
+  case $fault in
+    download) return 22 ;;
+    empty) : > "$2" ;;
+    corrupt) echo invalid > "$2" ;;
+    *) echo valid > "$2" ;;
+  esac
+}
+cat > stage/msboost <<'SH'
+#!/usr/bin/env bash
+if [[ $1 == convert-ruleset ]]; then
+  [[ $2 == domain && $3 == mrs && $(cat "$4") == valid && $5 == /dev/null ]]
+else
+  [[ $fault != config ]]
+fi
+SH
+chmod +x stage/msboost
+export fault
+stage_filter_rules
+''' + validate + "\necho new > existing\n")
+                result = run_bash(body)
+                self.assertEqual(result.returncode == 0, fault == "ok", result.stderr)
+                self.assertIn(message, result.stderr)
+                self.assertFalse((root / "stage").exists())
+                self.assertEqual((root / "existing").read_bytes().strip(), b"new" if fault == "ok" else b"old")
+
     def test_pinned_engine_version_files_and_hashes(self):
-        self.assertIn('readonly PINNED_ENGINE_VERSION="v1.19.33"\n', SCRIPT)
+        self.assertIn('readonly PINNED_ENGINE_VERSION="v1.19.36"\n', SCRIPT)
         self.assertIn('readonly VERSION="${MSBOOST_ENGINE_VERSION:-${PINNED_ENGINE_VERSION}}"\n', SCRIPT)
         rows = [line.split() for line in heredoc("MSBOOST_PINNED_ENGINE").splitlines()]
         self.assertEqual({name: digest for name, digest in rows}, PINNED_ENGINE)
         for name, digest in rows:
             self.assertRegex(digest, r"\A[0-9a-f]{64}\Z")
-            self.assertTrue(name.endswith("-v1.19.33.gz"), name)
+            self.assertTrue(name.endswith("-v1.19.36.gz"), name)
         # Every name the selector can choose for the pinned version is reviewed.
         selector = function("download_engine")
         for name in PINNED_ENGINE:
@@ -415,19 +457,19 @@ class EngineAndTrafficPatternTests(unittest.TestCase):
 
     def test_pinned_selection_ignores_unreviewed_assets(self):
         code = engine_selector()
-        assets = [{"name": "mihomo-linux-arm64-v8-v1.19.33.gz", "browser_download_url": "https://example.invalid/v8", "digest": "sha256:" + "0" * 64},
-                  {"name": "mihomo-linux-arm64-v1.19.33.gz", "browser_download_url": "https://example.invalid/arm64", "digest": "sha256:" + "1" * 64},
-                  {"name": "mihomo-linux-amd64-v1.19.33.gz", "browser_download_url": "https://example.invalid/amd64", "digest": "sha256:" + "2" * 64}]
+        assets = [{"name": "mihomo-linux-arm64-v8-v1.19.36.gz", "browser_download_url": "https://example.invalid/v8", "digest": "sha256:" + "0" * 64},
+                  {"name": "mihomo-linux-arm64-v1.19.36.gz", "browser_download_url": "https://example.invalid/arm64", "digest": "sha256:" + "1" * 64},
+                  {"name": "mihomo-linux-amd64-v1.19.36.gz", "browser_download_url": "https://example.invalid/amd64", "digest": "sha256:" + "2" * 64}]
         with tempfile.TemporaryDirectory() as directory:
             release = Path(directory) / "release.json"
             release.write_text(json.dumps({"assets": assets}), encoding="utf-8")
             pinned = " ".join(PINNED_ENGINE)
-            out = subprocess.run([sys.executable, "-c", code, str(release), "arm64", "v1.19.33", pinned], capture_output=True, text=True)
-            self.assertEqual(out.stdout.splitlines()[1], "mihomo-linux-arm64-v1.19.33.gz")
-            out = subprocess.run([sys.executable, "-c", code, str(release), "arm64", "v1.19.33", ""], capture_output=True, text=True)
-            self.assertEqual(out.stdout.splitlines()[1], "mihomo-linux-arm64-v8-v1.19.33.gz")
-            out = subprocess.run([sys.executable, "-c", code, str(release), "amd64", "v1.19.33", pinned], capture_output=True, text=True)
-            self.assertEqual(out.stdout.splitlines()[1], "mihomo-linux-amd64-v1.19.33.gz")
+            out = subprocess.run([sys.executable, "-c", code, str(release), "arm64", "v1.19.36", pinned], capture_output=True, text=True)
+            self.assertEqual(out.stdout.splitlines()[1], "mihomo-linux-arm64-v1.19.36.gz")
+            out = subprocess.run([sys.executable, "-c", code, str(release), "arm64", "v1.19.36", ""], capture_output=True, text=True)
+            self.assertEqual(out.stdout.splitlines()[1], "mihomo-linux-arm64-v8-v1.19.36.gz")
+            out = subprocess.run([sys.executable, "-c", code, str(release), "amd64", "v1.19.36", pinned], capture_output=True, text=True)
+            self.assertEqual(out.stdout.splitlines()[1], "mihomo-linux-amd64-v1.19.36.gz")
 
     def test_traffic_patterns_are_mieru_protobuf(self):
         if not bash(): self.skipTest("Bash unavailable")
@@ -563,7 +605,7 @@ class EngineAndTrafficPatternTests(unittest.TestCase):
             root = Path(os.path.relpath(directory, Path.cwd())).as_posix()
             Path(directory, "msboost.service").write_bytes(unit("msboost.service"))
             Path(directory, "msboost-tcp-probe.service").write_bytes(unit("msboost-tcp-probe.service"))
-            body = ("MANAGED_MARKER=msboost-installer-v1\nUSER_NAME=u\nUSER_PASS=p\nPORT=1\nVERSION=v1.19.33\nLOW_ENTROPY=48\nUDP_ENABLED=1\n"
+            body = ("MANAGED_MARKER=msboost-installer-v1\nUSER_NAME=u\nUSER_PASS=p\nPORT=1\nVERSION=v1.19.36\nLOW_ENTROPY=48\nUDP_ENABLED=1\n"
                     "NEW_FW_UFW_OWNED=0\nNEW_FW_FIREWALLD_RUNTIME_OWNED=0\nNEW_FW_FIREWALLD_PERMANENT_OWNED=0\nFW_FIREWALLD_ZONE=\n"
                     "NEW_FW_UFW_UDP_OWNED=1\nNEW_FW_FIREWALLD_RUNTIME_UDP_OWNED=0\nNEW_FW_FIREWALLD_PERMANENT_UDP_OWNED=0\n"
                     "STAGE_DIR='" + root + "'\n" + heredoc_function("write_install_state") + "write_install_state '" + root + "/install.env'\n")
@@ -571,7 +613,7 @@ class EngineAndTrafficPatternTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             lines = Path(directory, "install.env").read_text(encoding="utf-8").splitlines()
             self.assertIn("LOW_ENTROPY=48", lines)
-            self.assertIn("ENGINE_VERSION=v1.19.33", lines)
+            self.assertIn("ENGINE_VERSION=v1.19.36", lines)
             for line in ("UDP=1", "FIREWALL_UFW_UDP_OWNED=1", "FIREWALLD_RUNTIME_UDP_OWNED=0", "FIREWALLD_PERMANENT_UDP_OWNED=0"):
                 self.assertIn(line, lines)
         fixture = VirtualLinux()

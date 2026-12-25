@@ -23,14 +23,14 @@ import (
 
 func base64Std(data []byte) string { return base64.StdEncoding.EncodeToString(data) }
 
-// mihomo is the same release the node installer pins (v1.19.33), checked
+// mihomo is the same release the node installer pins (v1.19.36), checked
 // against the reviewed archive digests before it is ever run. It is GPL-3.0
 // software, downloaded and run as its own process.
 type mihomoRelease struct{ URL, SHA256 string }
 
 var mihomoReleases = map[string]mihomoRelease{
-	"amd64": {"https://github.com/MetaCubeX/mihomo/releases/download/v1.19.33/mihomo-linux-amd64-compatible-v1.19.33.gz", "386508bfb1c72c43b6a0eda73708ecdce82546581b0ebcb16366c53757c622b6"},
-	"arm64": {"https://github.com/MetaCubeX/mihomo/releases/download/v1.19.33/mihomo-linux-arm64-v1.19.33.gz", "ba408b317080ee265c46cb923a50018c1b82cbd708551cdd46a1e3e307396187"},
+	"amd64": {"https://github.com/MetaCubeX/mihomo/releases/download/v1.19.36/mihomo-linux-amd64-compatible-v1.19.36.gz", "fd5dffb1d8b3a9428fc63b42dc31c7620165cb46a76e0fe313eb1d41ef4d0f69"},
+	"arm64": {"https://github.com/MetaCubeX/mihomo/releases/download/v1.19.36/mihomo-linux-arm64-v1.19.36.gz", "8ded8c0519e8c10cecdc0e41f1317e798c47947f7337c91a562600ab3ce60925"},
 }
 
 type mihomoRunner struct {

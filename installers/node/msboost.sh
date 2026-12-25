@@ -29,7 +29,7 @@ readonly PROBE_CONFIG="${APP_DIR}/tcp-probe.json"
 readonly PROBE_PORT=20424
 readonly STATE_FILE="${APP_DIR}/install.env"
 readonly CLIENT_CONFIG="/root/直连.json"
-readonly PINNED_ENGINE_VERSION="v1.19.33"
+readonly PINNED_ENGINE_VERSION="v1.19.36"
 readonly VERSION="${MSBOOST_ENGINE_VERSION:-${PINNED_ENGINE_VERSION}}"
 readonly RULE_URL="https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/gfw.mrs"
 readonly TIMEZONE="Asia/Shanghai"
@@ -784,10 +784,10 @@ download_file() {
 pinned_engine_assets() {
   [[ "${VERSION}" == "${PINNED_ENGINE_VERSION}" ]] || return 0
   cat <<'MSBOOST_PINNED_ENGINE'
-mihomo-linux-amd64-compatible-v1.19.33.gz 386508bfb1c72c43b6a0eda73708ecdce82546581b0ebcb16366c53757c622b6
-mihomo-linux-amd64-v1-v1.19.33.gz 8ec92e7b2fdc6b853ba00156bab7e4e965c8b0d843b8c4ac8ab98795f02ad524
-mihomo-linux-amd64-v1.19.33.gz 132f6f3edf9a65e62f04853aed3358472e0b2b7666daa8419edfa2ddf5bb6323
-mihomo-linux-arm64-v1.19.33.gz ba408b317080ee265c46cb923a50018c1b82cbd708551cdd46a1e3e307396187
+mihomo-linux-amd64-compatible-v1.19.36.gz fd5dffb1d8b3a9428fc63b42dc31c7620165cb46a76e0fe313eb1d41ef4d0f69
+mihomo-linux-amd64-v1-v1.19.36.gz 5777e4707c64d3b49767509e052783345353d676df04652c50ac4795526f2f0d
+mihomo-linux-amd64-v1.19.36.gz 05b3d60ccfd828ce62f5b70e1e24f15b8e4cda312e4795d82775ed3ce0c0ffcf
+mihomo-linux-arm64-v1.19.36.gz 8ded8c0519e8c10cecdc0e41f1317e798c47947f7337c91a562600ab3ce60925
 MSBOOST_PINNED_ENGINE
 }
 
@@ -868,8 +868,15 @@ PY
 download_engine
 
 note "Downloading the current GFW domain data"
-download_file "${RULE_URL}" "${STAGE_DIR}/runtime/ruleset/msboost-filter.mrs"
-[[ -s "${STAGE_DIR}/runtime/ruleset/msboost-filter.mrs" ]] || fail "The downloaded GFW rule data is empty."
+stage_filter_rules() {
+  local rules="${STAGE_DIR}/runtime/ruleset/msboost-filter.mrs"
+  download_file "${RULE_URL}" "$rules" || fail "Could not download gfw.mrs."
+  [[ -s "$rules" ]] || fail "Downloaded gfw.mrs is empty."
+  # Configuration testing alone does not decode the remote provider's cache.
+  "${STAGE_DIR}/msboost" convert-ruleset domain mrs "$rules" /dev/null 2>/dev/null ||
+    fail "Mihomo could not load gfw.mrs as a domain rule set."
+}
+stage_filter_rules
 
 cat > "${STAGE_DIR}/runtime/ruleset/msboost-direct.yaml" <<'EOF'
 # Reviewed snapshot: 2026-10-17. Rules are evaluated before msboost-filter.
@@ -1559,7 +1566,7 @@ PY
 python3 -B "${STAGE_DIR}/app/relay_tcp_probe.py" --config "${STAGE_DIR}/app/tcp-probe.json" --validate-config
 
 note "Validating the staged configuration before deployment"
-"${STAGE_DIR}/msboost" -d "${STAGE_DIR}/runtime" -f "${STAGE_DIR}/validate.yaml" -t
+"${STAGE_DIR}/msboost" -d "${STAGE_DIR}/runtime" -f "${STAGE_DIR}/validate.yaml" -t || fail "Mihomo rejected the staged configuration or rules."
 
 valid_global_ipv4() {
   python3 - "$1" <<'PY'

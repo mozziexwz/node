@@ -4,10 +4,25 @@ import (
 	"context"
 	"errors"
 	"net"
+	"os"
+	"path"
 	"strings"
 	"sync"
 	"testing"
 )
+
+func TestVerifierUsesInstallerPins(t *testing.T) {
+	script, err := os.ReadFile("../../installers/node/msboost.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, arch := range []string{"amd64", "arm64"} {
+		asset := mihomoReleases[arch]
+		if !validSHA(asset.SHA256) || !strings.Contains(string(script), path.Base(asset.URL)+" "+asset.SHA256+"\n") {
+			t.Fatalf("%s verifier and installer releases differ", arch)
+		}
+	}
+}
 
 func relayRemote() *fakeRemote {
 	return &fakeRemote{run: func(s SSH, script string) ([]byte, error) {
