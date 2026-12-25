@@ -68,7 +68,7 @@ export function LocalAppTips({ checksum = false }: { checksum?: boolean }) {
         <span>
           <b>SmartScreen</b>
           ：程序没有代码签名，Windows 可能提示「Windows
-          已保护你的电脑」。点「更多信息」，再点「仍要运行」。
+          已保护你的电脑」。先确认官网下载来源并核对 ZIP 文件的 SHA-256，无法核实时请勿运行。
         </span>
       </li>
       <li>

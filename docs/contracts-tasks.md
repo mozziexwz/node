@@ -67,8 +67,12 @@ Task 字段：`id,userId,kind,host,sshPort,sshFingerprint,mode?,remark?,state,ph
 | POST | `/api/relay-codes/redeem` | `{code,clientConfig,remark,front?,consent:true}`，需要 `Idempotency-Key`；`front` 为使用者自己的前置机 SSH（需指纹检查）。先预占一次，任务成功才计次，失败、中断或前置机失败（执行机会删除刚建立的中转）都归还；最后一次用完时立即删除 SSH。创建 `relay-code` 任务（计入使用者的 `relay` 限额），带宽按中转码设定。拥有者服务器上只写入使用者邮箱和节点 IP、端口，不写节点认证。 |
 | GET | `/api/relay-codes/used` | 我使用的中转：打码服务器 IP 和拥有者邮箱、入口端口、我的节点、带宽、来源中转码尾号。只显示建立时的结果。 |
 | POST | `/api/relay-servers/inventory` | `{ssh}` 或 `{codeId}`（需管理员允许使用暂存 SSH），只读读取服务器上全部 MSBOOST 中转。 |
-| POST | `/api/relay-servers/actions` | `{ssh 或 codeId,action:rate\|pause\|resume\|restart\|delete,items,rateMbps?}`，`items` 为受管编号（1–100 条），只作用于列出的中转。 |
+| POST | `/api/relay-servers/actions` | `{ssh 或 codeId,action:rate\|pause\|resume\|restart\|upgrade\|delete,items,rateMbps?}`，`items` 为受管编号（1–100 条），只作用于列出的中转。 |
 | GET | `/api/relay-servers/results/{taskId}` | 读取或操作完成后 10 分钟内，请求者取回 `{os,relays}` 或 `{managed}`。列表只返回打码节点 IP。 |
+
+中转清单的可选字段 `gostVersion`（`3.3.0`、`3.3.3` 或 `unknown`）取自受管单元引用的归档摘要。`gostUpgradeAvailable` 只对已识别的旧版本为真。旧执行机可能省略这两个字段。升级要求执行机声明 `X-MSBOOST-Gost-Upgrade: 1`（`gost_upgrade_v1`），不接受带宽参数或客户指定的下载地址。任务按请求顺序逐条返回结果，需检查每条的 `ok` 和 `error`。
+
+升级只替换受管单元的程序路径，保留旧程序、端口、配置、限速、防火墙和使用者记录。运行中的服务将重启并短暂断开，暂停和停止的服务保持原状态。目标版本相同则直接成功。`unknown_version` 表示无法安全确认版本，`rolled_back` 表示已恢复旧版，`rollback_failed` 表示恢复未能确认，需检查服务。
 
 `preview` 和 `redeem` 共用使用尝试限流：每账号每小时 10 次、每 IP 每小时 30 次（管理员可调）。读取和操作共用 `relay-manage` 限额（默认每 15 分钟 20 次），每次写审计（不含 SSH）。只读的 `relay-check`、`relay-inventory` 不占用服务器，也不被其他任务阻挡。
 
@@ -159,7 +163,7 @@ UI 折叠入口为“卸载 MSBOOST”或“卸载自备中转”。点击“继
 
 主要阶段为 `ssh_connect,ssh_host_key,ssh_auth,ssh_handshake,ssh_session,preflight,dependencies,download,integrity,extract,binary,bbr,install,service,config,target,relay,front,prepare,submission_unknown,ownership,cleanup,execution,executor`，UI 显示中文。面板另写 `queue_timeout`、`executor_timeout`、`server_restart`、`waiting_result`；执行中进度另有 `reboot`（DD 正在提交重启，仅用于进度）。CPU 上升、能探测到指纹等现象不能单独证明任务失败原因。
 
-**中转 GOST 获取**（`relay`、`relay-code`、`front`）按以下顺序，界面不出现开关，全程自动降级：
+**中转 GOST 获取**（`relay`、`relay-code`、`front` 以及 `relay-manage` 的 `upgrade` 操作）按以下顺序，界面不出现开关，全程自动降级：
 1. **远端缓存复用**：执行机配置了 `GOST_*_BIN_SHA256`（解压后程序的固定 SHA-256）时，远端先检查 `/usr/local/libexec/msboost-free/gost-<归档 SHA>`：普通文件、非符号链接、`uid 0`、无组/其他写权限、ELF 魔数与 `uname -m` 架构一致、SHA-256 等于配置值，全部通过即跳过下载与解压（`source=cache`）；路径存在但任一检查失败报 `ownership_failed`，绝不覆盖未知或被篡改的共享程序。配置值为空时沿用“下载后再校验”。解压出的程序与配置值不符时报 `integrity_failed`，不以错误名称发布。
 2. **GitHub 直连低速熔断**：`curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --tlsv1.2`，连接 8 秒、低于 150 KB/s 持续 8 秒熔断、总上限 40 秒。
 3. **执行机 SSH 推送**（仅该执行机开启 `relayPushEnabled` 且引擎带本地缓存时）：第 1 段直连失败后远端以 `MSBOOST_NEED_FALLBACK=1` 退出（依赖与 BBR 已就绪，第 2 段幂等）。执行机按摘要加锁取得并核验本地缓存归档（经同目录临时文件原子改名），推送前再次核验，经现有 SSH 连接把文件绑定到会话标准输入流式发送（不拼进脚本、不依赖 `sftp-server`，同时推送上限 3、单次 90 秒）；远端核对 `/usr/local/libexec/msboost-free` 所有权，写入 `0600` 暂存 `.push-<任务>.tar.gz` 并 `sha256sum -c`，第 2 段直接解压，`cleanup` 无论成败都删除暂存文件。推送失败或超时先清理暂存再进入第 4 步。

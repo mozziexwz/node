@@ -61,6 +61,8 @@ Relay 只支持 `keep_last`：面板离线时保留最后确认配置。新版�
 
 ## 中转 GOST 下载加速
 
+受管安装器只写入 GOST v3.3.3，原地升级、清理和卸载仍识别已审核的 v3.3.0 单元。升级不覆盖旧程序，失败时原单元仍可引用原路径。单角色清理保留共享程序，卸载最后一个受管角色时才移除这两个路径下的程序。
+
 执行机服务环境写入固定的 `GOST_AMD64_BIN_SHA256` / `GOST_ARM64_BIN_SHA256`（官方 v3.3.3 解压后程序的 SHA-256），同一台客户服务器的第 2 条中转直接复用已缓存的 GOST，不再下载。执行机单元带 `CacheDirectory=msboost-executor`（`0700`），在 `ProtectSystem=strict` 下也有可写缓存目录；Go 侧依次使用 `MSBOOST_GOST_CACHE_DIR`、`$CACHE_DIRECTORY/gost-cache`、私有临时目录。后台把国内线路优质执行机设为「SSH 推送」后，客户服务器直连 GitHub 过慢时由执行机经现有 SSH 连接推送自己缓存并校验过的归档，不开放任何执行机端口；推送不可用时自动改用后台「系统设置 → 中转加速站」中的加速前缀。`cleanup-agent.sh --capability executor` 会列出并清理这个缓存目录（只允许其中的固定归档和下载临时文件，否则停止），缓存不进入私有备份。
 
 ## 执行机卸载与残缺安装清理

@@ -265,7 +265,7 @@ test(
               ),
             ).toBeVisible();
             await expect(
-              page.getByText("仅支持 Debian 11、12、13，不支持其他发行版或版本。", { exact: true }),
+              page.getByText("推荐 Debian 12 / 13。Debian 11 保留兼容，不建议新部署。其他系统暂不支持。", { exact: true }),
             ).toBeVisible();
             await expect(
               page.getByRole("button", { name: "开始配置", exact: true }),
@@ -291,7 +291,7 @@ test(
               page.getByText("请先备份旧配置", { exact: false }),
             ).toHaveCount(0);
             await expect(
-              page.getByText("仅支持 Debian 11、12、13，不支持其他发行版或版本。", { exact: true }),
+              page.getByText("推荐 Debian 12 / 13。Debian 11 保留兼容，不建议新部署。其他系统暂不支持。", { exact: true }),
             ).toBeVisible();
             await navigate(page, "dd");
             await expect(page.getByRole("heading", { level: 1 })).toHaveText(

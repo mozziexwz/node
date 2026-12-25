@@ -890,7 +890,7 @@ main { min-width: 0; }
     <div>
       <span class="pill"><svg width="16" height="16" aria-hidden="true"><use href="#app-icon"/></svg> 适用于 v1.3.3 · Windows 10 / 11（64 位）</span>
       <h1>MSBOOST 启动器 <span>使用指南</span></h1>
-      <p class="lead">导入节点配置 → 开始加速 → 打开 MapleStory。<br>启动器只加速 MapleStory 相关程序，浏览器、聊天、下载等其他软件照常直连。</p>
+      <p class="lead">导入节点配置 → 开始加速 → 打开 MapleStory。<br>启动器默认只加速 MapleStory 相关程序，浏览器、聊天、下载等其他软件照常直连。</p>
     </div>
     <div class="hero-art">
       <div class="say">你好，我是小枫！<br>3 步就能开始加速～</div>
@@ -944,8 +944,8 @@ main { min-width: 0; }
     <p class="cap">开始加速后：游戏走节点，其他软件照常直连</p>
   </div>
   <div class="cards">
-    <div class="card good"><b><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.85 8.62a4 4 0 0 1 4.78-4.77 4 4 0 0 1 6.74 0 4 4 0 0 1 4.78 4.78 4 4 0 0 1 0 6.74 4 4 0 0 1-4.77 4.78 4 4 0 0 1-6.75 0 4 4 0 0 1-4.78-4.77 4 4 0 0 1 0-6.76Z"/><path d="m9 12 2 2 4-4"/></svg>只加速游戏</b><p>按程序分流：MapleStory、Nexon 登录器、反作弊等程序走节点，其他软件不受影响。</p></div>
-    <div class="card good"><b><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="m9 12 2 2 4-4"/></svg>不乱改系统</b><p>不改路由表、DNS 和系统代理，也不装虚拟网卡。停止加速就恢复原样。</p></div>
+    <div class="card good"><b><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.85 8.62a4 4 0 0 1 4.78-4.77 4 4 0 0 1 6.74 0 4 4 0 0 1 4.78 4.78 4 4 0 0 1 0 6.74 4 4 0 0 1-4.77 4.78 4 4 0 0 1-6.75 0 4 4 0 0 1-4.78-4.77 4 4 0 0 1 0-6.76Z"/><path d="m9 12 2 2 4-4"/></svg>默认只加速游戏</b><p>按程序分流：MapleStory、Nexon 登录器、反作弊等程序走节点，其他软件不受影响。</p></div>
+    <div class="card good"><b><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="m9 12 2 2 4-4"/></svg>系统设置不变</b><p>不修改系统 DNS 设置，加速期间会处理指定游戏域名的解析。不改路由表和系统代理，也不装虚拟网卡。</p></div>
     <div class="card good"><b><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2"/></svg>解压即用</b><p>不用安装。节点配置、日志和设置都保存在程序所在的文件夹里。</p></div>
   </div>
   <h3><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m3 17 2 2 4-4"/><path d="m3 7 2 2 4-4"/><path d="M13 6h8"/><path d="M13 12h8"/><path d="M13 18h8"/></svg>开始前需要准备</h3>
@@ -959,6 +959,7 @@ main { min-width: 0; }
 
 <section class="sec" id="start">
   <h2><span class="num">2</span>解压和第一次打开</h2>
+  <p><b>先核对 ZIP 文件。</b>从 MSBOOST 官网下载后，在压缩包所在的文件夹打开 PowerShell，输入 <code>Get-FileHash -Algorithm SHA256 -LiteralPath '.\文件名.zip'</code>，把“文件名.zip”换成实际文件名。将输出的 Hash 与官网下载页同版本 ZIP 的 SHA-256 逐位比较，大小写不影响结果。校验值缺失、不同或来源不明时，请勿解压运行，先联系支持人员核实。</p>
   <ol class="steps">
     <li><b>解压到一个新文件夹</b>
       <p>把下载的 zip 解压到一个新文件夹，例如 <code>D:\MSBOOST\</code>。不要在压缩包里直接双击运行：程序要在自己旁边保存节点配置和日志。</p>
@@ -996,7 +997,7 @@ main { min-width: 0; }
       </div>
     </div>
   </div>
-  <p class="sketch-note">示意图：先点 ① 更多信息，再点 ② 仍要运行，最后在权限提示里点 ③ 是。实际样式以你的 Windows 为准。</p>
+  <p class="sketch-note">示意图：确认来源和校验值、排除安全风险后，点 ① 更多信息，再点 ② 仍要运行，最后在权限提示里点 ③ 是。实际样式以你的 Windows 为准。</p>
 
   <h3><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 4.1 12 6"/><path d="m5.1 8-2.9-.8"/><path d="m6 12-1.9 2"/><path d="M7.2 2.2 8 5.1"/><path d="M9.037 9.69a.498.498 0 0 1 .653-.653l11 4.5a.5.5 0 0 1-.074.949l-4.349 1.041a1 1 0 0 0-.74.739l-1.04 4.35a.5.5 0 0 1-.95.074z"/></svg>看到主窗口就成功了</h3>
   <p>窗口是固定大小的小窗口：顶部是 6 个标签页，底部状态栏一直显示加速状态。第一次打开还没有节点配置，「加速」页会提示你先导入：</p>
@@ -1007,11 +1008,12 @@ main { min-width: 0; }
   </ol>
   <div class="tip warn"><svg class="mascot " viewBox="0 0 440 440" width="74" height="74" role="img" aria-label="小枫"><path d="M318 120q14 22 0 30q-14-8 0-30z" fill="#7cc7ff" stroke="#4a2511" stroke-width="5" stroke-linejoin="round"/><use href="#mf-body"/><ellipse cx="176" cy="230" rx="13" ry="16" fill="#2b1609"/><ellipse cx="232" cy="230" rx="13" ry="16" fill="#2b1609"/>
 <circle cx="172" cy="224" r="5" fill="#fff"/><circle cx="228" cy="224" r="5" fill="#fff"/>
-<path d="M160 200l26 8M248 200l-26 8" stroke="#2b1609" stroke-width="6" stroke-linecap="round"/><ellipse cx="148" cy="256" rx="17" ry="10" fill="#ff5f6d" opacity=".42"/><ellipse cx="260" cy="256" rx="17" ry="10" fill="#ff5f6d" opacity=".42"/><ellipse cx="204" cy="258" rx="8" ry="10" fill="#8a2a12" stroke="#2b1609" stroke-width="5"/><path d="M120 276q-26 18-30 46" stroke="#4a2511" stroke-width="13" stroke-linecap="round" fill="none"/><circle cx="89" cy="326" r="15" fill="#ffb347" stroke="#4a2511" stroke-width="8"/><path d="M288 276q26 18 30 46" stroke="#4a2511" stroke-width="13" stroke-linecap="round" fill="none"/><circle cx="319" cy="326" r="15" fill="#ffb347" stroke="#4a2511" stroke-width="8"/></svg><div class="bubble"><b><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"/><path d="M12 9v4"/><path d="M12 17h.01"/></svg>杀毒软件报毒？</b><p>启动器带有网络分流驱动，并且需要管理员权限，部分杀毒软件可能误报。可以把程序文件夹加入白名单，或者向杀毒软件厂商提交误报。</p></div></div>
+<path d="M160 200l26 8M248 200l-26 8" stroke="#2b1609" stroke-width="6" stroke-linecap="round"/><ellipse cx="148" cy="256" rx="17" ry="10" fill="#ff5f6d" opacity=".42"/><ellipse cx="260" cy="256" rx="17" ry="10" fill="#ff5f6d" opacity=".42"/><ellipse cx="204" cy="258" rx="8" ry="10" fill="#8a2a12" stroke="#2b1609" stroke-width="5"/><path d="M120 276q-26 18-30 46" stroke="#4a2511" stroke-width="13" stroke-linecap="round" fill="none"/><circle cx="89" cy="326" r="15" fill="#ffb347" stroke="#4a2511" stroke-width="8"/><path d="M288 276q26 18 30 46" stroke="#4a2511" stroke-width="13" stroke-linecap="round" fill="none"/><circle cx="319" cy="326" r="15" fill="#ffb347" stroke="#4a2511" stroke-width="8"/></svg><div class="bubble"><b><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"/><path d="M12 9v4"/><path d="M12 17h.01"/></svg>杀毒软件报毒？</b><p>启动器带有网络分流驱动，并且需要管理员权限，部分杀毒软件可能误报。请先确认官网下载来源并核对 ZIP 的 SHA-256，仍有疑问时不要运行。确认误报后可向安全软件厂商反馈。</p></div></div>
 </section>
 
 <section class="sec" id="configs">
   <h2><span class="num">3</span>导入节点配置</h2>
+  <p><b>新旧节点兼容。</b>当前官方启动器可以沿用旧节点的配置。升级节点核心会短暂断开连接，保留原端口和登录信息，原 TCP 配置可继续使用。极旧的第三方客户端（Mieru v3.30.1 及更早版本，或 Mihomo v1.19.23 及更早版本）可能无法连接升级后的节点，建议先更新客户端。</p>
   <p class="intro">节点配置是一个 <code>.json</code> 文件，里面有节点的地址和连接密码，启动器靠它连接你的节点。它可能来自：</p>
   <div class="cards">
     <div class="card"><b><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20"/><path d="M2 12h20"/></svg>MSBOOST 网站</b><p>「部署 MSBOOST」完成后点「下载配置」；以后也能在同一个浏览器的「任务记录」里再次下载。</p></div>
@@ -1274,6 +1276,7 @@ main { min-width: 0; }
 
 <section class="sec" id="remove">
   <h2><span class="num">10</span>更新、换电脑与卸载</h2>
+  <p><b>更新记录。</b>本次指南补充了 ZIP 校验、新旧节点兼容和 DNS 处理说明。后续启动器计划升级至 Mieru v3.41.0 和 ProxyBridge v4.4.0（Windows）。更新启动器不会更改服务器上的核心。选择 UDP 时，双协议节点在开始加速时试连失败会自动回退 TCP，游戏过程中断线需重新开始加速。</p>
   <div class="cards">
     <div class="card"><b><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/></svg>更新到新版本</b><p>启动器不会自动更新。在 MSBOOST 网站下载新版本，先从托盘菜单“退出”旧版，再把新 zip 里的文件解压到原来的文件夹、覆盖同名文件。configs 里的节点配置和设置都会保留。</p></div>
     <div class="card"><b><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 16V7a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v9m16 0H4m16 0 1.28 2.55a1 1 0 0 1-.9 1.45H3.62a1 1 0 0 1-.9-1.45L4 16"/></svg>换电脑</b><p>退出程序后，把整个文件夹复制到新电脑就行：节点配置、日志和设置都在里面。</p></div>

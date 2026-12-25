@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { chromium, expect } from "@playwright/test";
 import { build } from "esbuild";
@@ -23,8 +24,22 @@ test("the usage guides run only the shared script file", () => {
     );
     assert.doesNotMatch(html, /\son[a-z]+\s*=\s*["']/i, name);
     assert.doesNotMatch(html, /javascript:/i, name);
-    assert.doesNotMatch(html, /冒险岛|转发/, name);
+    assert.doesNotMatch(html, /冒险岛|转发|加入白名单/, name);
+    assert.match(html, /Get-FileHash -Algorithm SHA256/, name);
+    assert.match(html, /截图取自 v\d+\.\d+\.\d+/, name);
+    assert.match(html, name === "launcher.html" ? /自动回退 TCP/ : /目标端口小于 1024 时只中转 TCP/, name);
     assert.doesNotMatch(html, /github\.com/i, name);
+  }
+});
+
+test("offline guides only inline the shared script", () => {
+  const tool = fileURLToPath(new URL("../../../scripts/offline-guide.mjs", import.meta.url));
+  const script = fs.readFileSync(guides + "guide.js", "utf8").replaceAll("\r\n", "\n").trimEnd();
+  for (const name of ["launcher", "local"]) {
+    const html = fs.readFileSync(guides + name + ".html", "utf8").replaceAll("\r\n", "\n");
+    const offline = execFileSync(process.execPath, [tool, name], { encoding: "utf8", maxBuffer: 4 * 1024 * 1024 });
+    assert.ok(offline.includes(`<script>\n${script}\n</script>`));
+    assert.ok(offline.replace(`<script>\n${script}\n</script>`, '<script src="guide.js"></script>') === html);
   }
 });
 

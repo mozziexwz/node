@@ -1415,7 +1415,7 @@ export function ToolForm({
           {kind !== "deploy" && !node && <ErrorNotice error={error} />}
           {["deploy", "upgrade", "relay"].includes(kind) && (
             <Notice tone="orange">
-              仅支持 Debian 11、12、13，不支持其他发行版或版本。
+              推荐 Debian 12 / 13。Debian 11 保留兼容，不建议新部署。其他系统暂不支持。
             </Notice>
           )}
           <div className="form-actions">

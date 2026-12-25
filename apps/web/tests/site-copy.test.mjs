@@ -13,7 +13,7 @@ function sources(folder) {
     return /\.(tsx?|css|html)$/.test(entry.name) ? [file] : [];
   });
 }
-const files = [...sources(path.join(web, "src")), path.join(web, "index.html")];
+const files = [...sources(path.join(web, "src")), ...sources(path.join(web, "public/guides")), path.join(web, "index.html")];
 
 test("the site says MapleStory and 中转, and no longer mentions the BAT launcher", () => {
   for (const file of files) {

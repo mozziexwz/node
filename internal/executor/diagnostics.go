@@ -133,7 +133,8 @@ msboost_diagnostic() {
     # "Refusing to overwrite", "symbolic-link", "Unsupported CPU
     # architecture"). sha256sum's ": FAILED" stays case-sensitive so an
     # ordinary line ending in "failed" is not read as an integrity error.
-    if grep -Eiq 'curl: \([0-9]+\)|wget: unable|Could not resolve|Temporary failure resolving|Failed to fetch' "$work/private.log"; then code=download_failed
+    if grep -Eiq 'curl: \([0-9]+\)|wget: unable|Could not resolve|Temporary failure resolving|Failed to fetch|Could not download gfw\.mrs' "$work/private.log"; then code=download_failed
+    elif grep -Eiq 'Downloaded gfw\.mrs is empty|could not load gfw\.mrs' "$work/private.log"; then code=integrity_failed
     elif grep -Eiq 'SHA-?256.*(mismatch|failed)|checksum.*(mismatch|failed)' "$work/private.log" || grep -Eq ': FAILED$' "$work/private.log"; then code=integrity_failed
     elif grep -Eiq 'not marked as an msboost|refusing to overwrite|refusing a symbolic|symbolic[ -]link|ownership' "$work/private.log"; then code=ownership_failed
     elif grep -Eiq 'Unsupported (CPU )?(distribution|architecture|operating)|running systemd instance is required' "$work/private.log"; then code=unsupported_system

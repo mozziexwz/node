@@ -697,7 +697,7 @@ function UseCodeForm({
         {useFront && (
           <div className="mt16">
             <Notice tone="orange">
-              前置机仅支持 Debian 11、12、13，不支持其他发行版或版本。
+              前置机推荐 Debian 12 / 13。Debian 11 保留兼容，不建议新部署。其他系统暂不支持。
             </Notice>
           </div>
         )}
@@ -821,8 +821,7 @@ function MakeCodeForm({
           trustNote="“指纹”是服务器的身份标记，不是密码。生成中转码时会固定这台服务器的指纹；之后指纹变化（例如服务器重装），这个中转码会停止使用。验证方式与手动配置中转相同。"
         />
         <Notice>
-          提交后先用这组 SSH 登录检查：系统是否为 Debian
-          11–13、能否安装中转。检查通过才生成中转码并加密暂存
+          提交后先用这组 SSH 登录，检查系统能否安装中转。推荐 Debian 12 / 13。Debian 11 保留兼容，不建议新部署。检查通过才生成中转码并加密暂存
           SSH；检查不通过不会保存任何信息。
         </Notice>
         <div className="step-label mt24">
@@ -915,7 +914,7 @@ function MakeCodeForm({
         </Notice>
         <div className="mt16">
           <Notice tone="orange">
-            仅支持 Debian 11、12、13，不支持其他发行版或版本。
+            推荐 Debian 12 / 13。Debian 11 保留兼容，不建议新部署。其他系统暂不支持。
           </Notice>
         </div>
         <ErrorNotice error={error} />
@@ -2554,7 +2553,7 @@ function ServerManager({
             detail={(row) => `端口 ${row.port} · GOST v${row.gostVersion} → v3.3.3`}
           />
           <Notice>
-            升级会重启这条正在运行的中转，短暂断开现有连接。暂停或停止的中转不会启动。
+            升级会重启运行中的中转，短暂断开现有连接。暂停或停止的中转不会启动。
             原端口、配置、限速、防火墙规则和使用者记录保持不变。启动失败时会自动尝试恢复旧版。
           </Notice>
           {error && <p role="alert">{error}</p>}

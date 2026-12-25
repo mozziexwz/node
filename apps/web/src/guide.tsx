@@ -242,7 +242,7 @@ export function Guide({ navigate }: { navigate: (view: string) => void }) {
           }
         : {
             title: "准备一台 VPS，然后部署 MSBOOST 节点",
-            text: "系统为 Debian 11–13、可以用 root 通过 SSH 登录即可。填写服务器信息后，网站自动安装并自测。",
+            text: "推荐 Debian 12 / 13。Debian 11 保留兼容，不建议新部署。需要能用 root 通过 SSH 登录。填写服务器信息后，网站自动安装并自测。",
             action: "部署 MSBOOST",
             view: "deploy",
             icon: Server,
@@ -357,7 +357,7 @@ export function Guide({ navigate }: { navigate: (view: string) => void }) {
                     <li>
                       <CircleCheck size={15} aria-hidden="true" />
                       <span>
-                        需要 Debian 11–13。其他系统请先备份数据，再通过 VPS 控制面板或「DD 系统」重装为 Debian 12
+                        推荐 Debian 12 / 13。Debian 11 保留兼容，不建议新部署。其他系统请先备份数据，再通过 VPS 控制面板或「DD 系统」重装为 Debian 12
                       </span>
                     </li>
                     <li>
@@ -570,8 +570,7 @@ export function Guide({ navigate }: { navigate: (view: string) => void }) {
                   <TriangleAlert size={15} aria-hidden="true" />被 Windows
                   或杀毒软件拦截？
                 </b>
-                程序没有代码签名，SmartScreen 提示「Windows
-                已保护你的电脑」时，点「更多信息」→「仍要运行」。启动器带网络分流驱动并需要管理员权限，部分杀毒软件可能误报，可以把程序文件夹加入白名单。
+                请先确认从官网下载，再核对 ZIP 文件的 SHA-256 与下载页是否一致。缺少校验值、结果不符或仍有疑问时请勿运行，联系支持人员核实。确认误报后，可向安全软件厂商反馈。
               </div>
               <div className="g-actions">
                 <Button primary onClick={() => navigate("launcher")}>

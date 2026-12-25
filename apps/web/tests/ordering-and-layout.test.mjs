@@ -306,10 +306,9 @@ test(
         await expect(rows.nth(1)).toContainText("广港ix");
         await expect(rows.nth(2)).toContainText("dmithus780");
 
-        const agentCall = reorderCalls.find(
-          (c) => c.endpoint === "/api/admin/relay-agents/order",
-        );
-        assert.deepEqual(agentCall?.ids, ["ag-3", "ag-1", "ag-2"]);
+        await expect.poll(() =>
+          reorderCalls.find((c) => c.endpoint === "/api/admin/relay-agents/order")?.ids,
+        ).toEqual(["ag-3", "ag-1", "ag-2"]);
 
         // Searching disables the drag handle while filtered.
         const searchInput = page.getByRole("searchbox", { name: "搜索节点" });
@@ -344,10 +343,9 @@ test(
         await expect(rows.nth(0)).toContainText("执行机 B");
         await expect(rows.nth(1)).toContainText("执行机 A");
 
-        const execCall = reorderCalls.find(
-          (c) => c.endpoint === "/api/admin/executors/order",
-        );
-        assert.deepEqual(execCall?.ids, ["ex-2", "ex-1"]);
+        await expect.poll(() =>
+          reorderCalls.find((c) => c.endpoint === "/api/admin/executors/order")?.ids,
+        ).toEqual(["ex-2", "ex-1"]);
       });
 
       await t.test("Tunnels drag-and-drop reorder persists alongside up/down buttons", async () => {
@@ -363,10 +361,9 @@ test(
         await expect(rows.nth(1)).toContainText("广港专线");
         await expect(rows.nth(2)).toContainText("沪日专线");
 
-        const routeCall = reorderCalls.find(
-          (c) => c.endpoint === "/api/admin/routes/order",
-        );
-        assert.deepEqual(routeCall?.ids, ["rt-3", "rt-1", "rt-2"]);
+        await expect.poll(() =>
+          reorderCalls.find((c) => c.endpoint === "/api/admin/routes/order")?.ids,
+        ).toEqual(["rt-3", "rt-1", "rt-2"]);
         await expect(page.getByRole("button", { name: "下移 美西优化" })).toBeVisible();
       });
 

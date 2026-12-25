@@ -17,12 +17,15 @@ func TestDiagnosticPreludeClassifiesInstallerMessages(t *testing.T) {
 	}
 	for line, want := range map[string]string{
 		"ERROR: SHA-256 verification against the reviewed value failed for engine.tar.gz.": "integrity_failed",
-		"engine.tar.gz: FAILED":                                "integrity_failed",
-		"ERROR: Refusing to overwrite unknown resources: unit": "ownership_failed",
-		"ERROR: Refusing a symbolic-link installation marker.": "ownership_failed",
-		"ERROR: Unsupported CPU architecture: riscv64":         "unsupported_system",
-		"curl: (6) Could not resolve host: github.com":         "download_failed",
-		"apt-get install step failed":                          "execution_failed",
+		"ERROR: Could not download gfw.mrs.":                                               "download_failed",
+		"ERROR: Downloaded gfw.mrs is empty.":                                              "integrity_failed",
+		"ERROR: Mihomo could not load gfw.mrs as a domain rule set.":                       "integrity_failed",
+		"engine.tar.gz: FAILED":                                                            "integrity_failed",
+		"ERROR: Refusing to overwrite unknown resources: unit":                             "ownership_failed",
+		"ERROR: Refusing a symbolic-link installation marker.":                             "ownership_failed",
+		"ERROR: Unsupported CPU architecture: riscv64":                                     "unsupported_system",
+		"curl: (6) Could not resolve host: github.com":                                     "download_failed",
+		"apt-get install step failed":                                                      "execution_failed",
 	} {
 		dir := t.TempDir()
 		if err := os.WriteFile(filepath.Join(dir, "private.log"), []byte(line+"\n"), 0600); err != nil {

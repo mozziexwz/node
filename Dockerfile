@@ -1,11 +1,11 @@
-FROM --platform=$BUILDPLATFORM node:24.17.0-bookworm-slim AS web
+FROM --platform=$BUILDPLATFORM node:24.24.0-bookworm-slim AS web
 WORKDIR /src/apps/web
 COPY apps/web/package*.json ./
 RUN npm ci --no-audit --no-fund
 COPY apps/web/ ./
 RUN npm run build
 
-FROM --platform=$BUILDPLATFORM golang:1.27.1-bookworm AS go
+FROM --platform=$BUILDPLATFORM golang:1.27.5-bookworm AS go
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
