@@ -85,6 +85,9 @@ const NodeUpgradeHeader = "X-MSBOOST-Node-Upgrade"
 const NodeUDPCapability = "node_udp_v1"
 const NodeUDPHeader = "X-MSBOOST-Node-UDP"
 
+const GostUpgradeCapability = "gost_upgrade_v1"
+const GostUpgradeHeader = "X-MSBOOST-Gost-Upgrade"
+
 func setCapabilityHeaders(h http.Header) {
 	h.Set(executorCapabilitiesHeader, FreeRelayGuardCapability)
 	h.Set("X-MSBOOST-Scoped-Cleanup", "1")
@@ -97,6 +100,7 @@ func setCapabilityHeaders(h http.Header) {
 	h.Set(NodeUpgradeHeader, "1")
 	h.Set(NodeUDPHeader, "1")
 	h.Set(GostAccelerateHeader, "1")
+	h.Set(GostUpgradeHeader, "1")
 	h.Set("X-MSBOOST-Agent-Version", buildinfo.Version)
 }
 

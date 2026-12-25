@@ -307,7 +307,7 @@ func validateRelayManage(m *RelayManage) error {
 		if m.RateMbps < 1 || m.RateMbps > MaxRelayRateMbps {
 			return errors.New("中转带宽必须为 1–10 Mbps")
 		}
-	case "pause", "resume", "restart", "delete":
+	case "pause", "resume", "restart", "delete", "upgrade":
 		if m.RateMbps != 0 {
 			return errors.New("只有修改带宽需要带宽参数")
 		}

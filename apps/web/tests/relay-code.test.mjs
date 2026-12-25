@@ -85,6 +85,8 @@ const codes = [
 const relays = [
   {
     id: "aaar",
+    gostVersion: "3.3.0",
+    gostUpgradeAvailable: true,
     role: "relay",
     source: "code",
     codeTail: "K5NA",
@@ -100,6 +102,7 @@ const relays = [
   },
   {
     id: "bbbr",
+    gostVersion: "3.3.3",
     role: "relay",
     source: "manual",
     user: "10086123@qq.com",
@@ -763,6 +766,33 @@ test(
         } finally {
           await page.close();
         }
+      });
+
+      await t.test("core upgrade confirms interruption and sends only the selected relay", async () => {
+        const { page, errors, writes } = await fixture({ path: "/#codes" });
+        try {
+          await page.getByRole("tab", { name: "中转服务器管理" }).click();
+          await page.getByRole("button", { name: /读取中转列表/ }).click();
+          const upgrade = page.getByRole("button", { name: "升级核心", exact: true });
+          await expect(upgrade).toHaveCount(1);
+          await expect(page.getByText(/已是最新/)).toBeVisible();
+          await expect(page.getByText(/执行机未报告核心版本/)).toBeVisible();
+          await upgrade.click();
+          const modal = page.getByRole("dialog");
+          await expect(modal).toContainText("短暂断开现有连接");
+          await expect(modal).toContainText("端口 41872");
+          await noOverflow(page, "升级中转核心");
+          await modal.getByRole("button", { name: "取消" }).click();
+          const actions = () => writes.filter(w => w.path === "/api/relay-servers/actions");
+          assert.equal(actions().length, 0);
+          await upgrade.click();
+          await modal.getByRole("button", { name: "确认升级核心" }).click();
+          await expect(page.getByText("升级核心：成功 1 条")).toBeVisible();
+          assert.equal(actions().length, 1);
+          assert.equal(actions()[0].body.action, "upgrade");
+          assert.deepEqual(actions()[0].body.items, ["aaar"]);
+          assert.deepEqual(errors, []);
+        } finally { await page.close(); }
       });
 
       await t.test(

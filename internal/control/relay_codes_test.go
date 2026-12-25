@@ -555,11 +555,11 @@ func TestRelayServerManageQuotaIsSeparate(t *testing.T) {
 	}
 	h.report(executor.Result{ID: job.ID, Lease: job.Lease, State: "succeeded", Phase: "complete", OS: "Debian 12", Inventory: []executor.RelayEntry{
 		{ID: "abcr", Role: "relay", Port: 41872, RateMbps: 8, Target: "1.1.1.1:12345", State: "running", Connections: 3, CreatedAt: 1, Record: &executor.RelayRecord{Version: 1, Source: "code", CodeTail: code.Tail, User: "55661234@qq.com", Target: "203.0.113.45:23456", Port: 41872, RateMbps: 8, Remark: "公会群", CreatedAt: "2026-10-16T14:05:00Z"}},
-		{ID: "oldr", Role: "relay", Port: 52210, RateMbps: 5, Target: "192.0.2.88:30000", State: "stopped", CreatedAt: 2},
+		{ID: "oldr", GostVersion: "3.3.0", GostUpgradeAvailable: true, Role: "relay", Port: 52210, RateMbps: 5, Target: "192.0.2.88:30000", State: "stopped", CreatedAt: 2},
 	}})
 	result := h.call(h.service.relayServerResult, h.owner, "GET", "/api/relay-servers/results/"+job.ID, "", nil, "id", job.ID)
 	body := result.Body.String()
-	if result.Code != 200 || !strings.Contains(body, `"user":"55661234@qq.com"`) || !strings.Contains(body, `"maskedIp":"203.*.*.45"`) || !strings.Contains(body, `"source":"legacy"`) || strings.Contains(body, "203.0.113.45") || strings.Contains(body, "192.0.2.88") {
+	if result.Code != 200 || !strings.Contains(body, `"gostVersion":"3.3.0"`) || !strings.Contains(body, `"gostUpgradeAvailable":true`) || !strings.Contains(body, `"user":"55661234@qq.com"`) || !strings.Contains(body, `"maskedIp":"203.*.*.45"`) || !strings.Contains(body, `"source":"legacy"`) || strings.Contains(body, "203.0.113.45") || strings.Contains(body, "192.0.2.88") {
 		t.Fatalf("inventory rows: %d %s", result.Code, body)
 	}
 	h.state(func(s *State) {
@@ -567,6 +567,47 @@ func TestRelayServerManageQuotaIsSeparate(t *testing.T) {
 			t.Fatal("relay server reads must use their own quota")
 		}
 	})
+}
+
+func TestRelayUpgradeRequiresCapableExecutor(t *testing.T) {
+	h := newRelayCodeHarness(t)
+	submit := func() *httptest.ResponseRecorder {
+		return h.call(h.service.relayServerActions, h.owner, "POST", "/api/relay-servers/actions", "", map[string]any{"ssh": taskSSHFixture(), "action": "upgrade", "items": []string{"abcr"}})
+	}
+	if w := submit(); w.Code != 409 || !strings.Contains(w.Body.String(), "升级执行机") {
+		t.Fatalf("legacy executor: %d %s", w.Code, w.Body.String())
+	}
+	if err := h.app.Store.Update(func(s *State) error {
+		rec, _ := LoadDoc[ExecutorRecord](s, "executors", "executor-test")
+		rec.Capabilities = append(rec.Capabilities, executor.GostUpgradeCapability)
+		rec.RelayPushEnabled = true
+		return SaveDoc(s, "executors", rec.ID, rec)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if w := submit(); w.Code != 202 {
+		t.Fatalf("upgrade: %d %s", w.Code, w.Body.String())
+	}
+	poll := func(capable bool) *httptest.ResponseRecorder {
+		r := httptest.NewRequest("GET", "/api/executor/next", nil)
+		r.Header.Set("Authorization", "Bearer "+h.token)
+		r.Header.Set(executor.RelayCodeHeader, "1")
+		if capable {
+			r.Header.Set(executor.GostUpgradeHeader, "1")
+		}
+		w := httptest.NewRecorder()
+		h.service.next(w, r)
+		return w
+	}
+	if w := poll(false); w.Code != 204 {
+		t.Fatalf("legacy poll: %d", w.Code)
+	}
+	w := poll(true)
+	var job executor.Job
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &job) != nil || !job.GostReport || !job.RelayPush || job.Request.Manage == nil || job.Request.Manage.Action != "upgrade" {
+		t.Fatalf("upgrade poll: %d", w.Code)
+	}
+	h.report(executor.Result{ID: job.ID, Lease: job.Lease, State: "succeeded", Phase: "complete", GostDownload: &executor.GostDownloadReport{Source: "cache"}, Managed: []executor.RelayManageResult{{ID: "abcr", OK: true}}})
 }
 
 func TestRelayCodeManualRelayBandwidthRange(t *testing.T) {

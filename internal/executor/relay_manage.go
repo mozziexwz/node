@@ -30,12 +30,37 @@ fi
 printf 'MSBOOST_READY=1\nMSBOOST_OS=Debian %s\n' "$VERSION_ID"
 `
 
+const (
+	gostAMD64 = "f4c1255dc892a7014c0ad6e5f1c3573108f7bea4403f04f21873406ab58aa666"
+	gostARM64 = "4c704c92df6eeea8a3b08d0de4fd3c44343095a20136b3b6cf334f98d2f174ab"
+)
+
+func upgradePin(archive, binary string) bool {
+	return archive == gostAMD64 && binary == "a60f87707d679d154fad93d05313284baf3dea71fdb9ec18afecaac35db946dd" ||
+		archive == gostARM64 && binary == "54e51ce27ade96e6908d4b5e013bee07721f8a2c5fb31c8a14c038162f17d69c"
+}
+
 // relayLayoutPython recognizes only this project's free relay layout and never
 // follows symbolic links. Unknown directories are skipped, not reported.
 const relayLayoutPython = `
 import base64,json,os,re,stat,subprocess,sys,time
 ROOT='/etc/msboost-free'
 class Skip(Exception): pass
+versions={
+    '676fb7f78d267b6ae73df719c0c7f2b565dde7147da935cfafbc1e1da558b6d5':'3.3.0',
+    'd03699e3f385d4ff5dad68046712adfcc7515325a064d2ab046e0bece30f8f8f':'3.3.0',
+    '` + gostAMD64 + `':'3.3.3','` + gostARM64 + `':'3.3.3',
+}
+def gost_pin(unit):
+    lines=re.findall(r'^[ \t]*ExecStart\s*=.*$',unit,re.M)
+    if len(lines)!=1: return ''
+    path=r'/usr/local/libexec/msboost-free/gost-([a-f0-9]{64})'
+    cred=r'\$\{CREDENTIALS_DIRECTORY\}/'
+    guarded=r'/usr/bin/python3 '+cred+r'guard\.py '+path+' '+cred+r'config\.json '+cred+r'guard\.json'
+    legacy=path+r' -C (?:%d/|'+cred+r')config(?:\.json)?'
+    match=re.fullmatch('ExecStart='+guarded,lines[0]) or re.fullmatch('ExecStart='+legacy,lines[0])
+    return match.group(1) if match else ''
+
 def regular(path,limit=65536):
     value=os.lstat(path)
     if not stat.S_ISREG(value.st_mode) or value.st_uid!=0 or value.st_size>limit: raise Skip()
@@ -46,7 +71,7 @@ def managed(name):
     unitpath='/etc/systemd/system/msboost-free-'+name+'.service'
     value=os.lstat(conf)
     if not stat.S_ISDIR(value.st_mode) or value.st_uid!=0: raise Skip()
-    unit=regular(unitpath).decode('utf-8','replace')
+    unit=regular(unitpath).decode('utf-8')
     if 'Description=MSBOOST customer TCP forwarding' not in unit: raise Skip()
     config=json.loads(regular(conf+'/config.json'))
     services=config.get('services',[])
@@ -58,7 +83,7 @@ def managed(name):
     else:
         port=int(str(services[0].get('addr','')).rsplit(':',1)[-1])
     if type(port) is not int or not 1<=port<=65535: raise Skip()
-    return conf,unitpath,config,port
+    return conf,unitpath,config,port,unit
 def properties(unit):
     out=subprocess.run(['systemctl','show',unit,'-p','ActiveState','-p','UnitFileState'],capture_output=True,text=True,timeout=15).stdout
     return dict(line.split('=',1) for line in out.splitlines() if '=' in line)
@@ -93,7 +118,7 @@ names=[]
 if os.path.isdir(ROOT) and not os.path.islink(ROOT): names=sorted(os.listdir(ROOT))
 for name in names:
     try:
-        conf,unitpath,config,port=managed(name)
+        conf,unitpath,config,port,original=managed(name)
         unit='msboost-free-'+name+'.service'
         props=properties(unit)
         active=props.get('ActiveState')=='active'
@@ -107,7 +132,7 @@ for name in names:
         target=''
         nodes=config['services'][0].get('forwarder',{}).get('nodes',[])
         if nodes: target=str(nodes[0].get('addr',''))
-        entries.append({'id':name,'role':{'r':'relay','f':'front','p':'route'}.get(name[-1],'relay'),'port':port,'rateMbps':rate(config),'target':target,
+        entries.append({'id':name,'gostVersion':versions.get(gost_pin(original),'unknown'),'role':{'r':'relay','f':'front','p':'route'}.get(name[-1],'relay'),'port':port,'rateMbps':rate(config),'target':target,
             'state':'running' if active else ('paused' if paused else 'stopped'),'connections':sockets(port,'01') if active else 0,
             'createdAt':int(os.lstat(unitpath).st_mtime*1000),'record':record,
             'udp':any(service.get('handler',{}).get('type')=='udp' for service in config['services'])})
@@ -119,12 +144,19 @@ PY
 
 // Every action holds the same lock as installs and cleanups, touches only the
 // listed managed relays, and reports a result for each one.
-const relayManageScript = `
+const relayManageLock = `
 [ "$(id -u)" = 0 ]
 [ ! -L /run/msboost-customer-cleanup.lock ]
 exec 8>/run/msboost-customer-cleanup.lock
 flock -w 30 8
-python3 - "$manage_action" "$manage_rate" "$manage_items" <<'PY'
+`
+const relayUpgradeScript = relayStageScript + `
+trap 'rm -rf -- "$work"; if [ "$use_staged" = 1 ]; then rm -f -- "$managed/.push-${task_id}.tar.gz"; fi' EXIT
+` + relayAcquireScript
+
+const relayManageScript = relayManageLock + relayActionsScript
+const relayActionsScript = `
+python3 - "$manage_action" "$manage_rate" "$manage_items" "${gost_sha:-}" <<'PY'
 ` + relayLayoutPython + `
 action,mbps,items=sys.argv[1],int(sys.argv[2] or 0),sys.argv[3].split()
 def run(args): return subprocess.run(args,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=60).returncode
@@ -139,16 +171,59 @@ def started(unit,port):
         time.sleep(0.5)
         if properties(unit).get('ActiveState')=='active' and sockets(port,'0A')>0: return True
     return False
+def replace_unit(path,content,info):
+    import tempfile
+    fd,tmp=tempfile.mkstemp(dir=os.path.dirname(path))
+    try:
+        with os.fdopen(fd,'wb') as f:
+            f.write(content.encode())
+            os.chmod(tmp,stat.S_IMODE(info.st_mode))
+            f.flush()
+            os.fsync(f.fileno())
+        # Legacy entries without meta.json use the unit timestamp as creation time.
+        os.utime(tmp,ns=(info.st_atime_ns,info.st_mtime_ns))
+        os.replace(tmp,path)
+    finally:
+        if os.path.exists(tmp): os.unlink(tmp)
+def upgrade(unit,path,original,port,paused,target):
+    old=gost_pin(original)
+    if versions.get(target)!='3.3.3' or old not in versions: raise RuntimeError('unknown_version')
+    if old==target: return
+    info=os.lstat(path)
+    mode=stat.S_IMODE(info.st_mode)
+    if mode & 0o7022 or info.st_nlink!=1 or versions[old]!='3.3.0': raise RuntimeError('unknown_version')
+    state=properties(unit).get('ActiveState')
+    if state not in ('active','inactive','failed') or (paused and state=='active'): raise RuntimeError('service_failed')
+    def reload_unit():
+        if run(['systemctl','daemon-reload']): raise RuntimeError('service_failed')
+        if state=='active':
+            if run(['systemctl','restart',unit]) or not started(unit,port): raise RuntimeError('service_failed')
+    changed=re.sub(r'^(ExecStart=.*?/gost-)'+old,r'\g<1>'+target,original,flags=re.M)
+    if gost_pin(changed)!=target: raise RuntimeError('unknown_version')
+    replace_unit(path,changed,info)
+    try:
+        reload_unit()
+    except Exception:
+        try:
+            replace_unit(path,original,info)
+            if state=='active':
+                try: run(['systemctl','reset-failed',unit])
+                except (OSError,subprocess.SubprocessError): pass
+            reload_unit()
+        except Exception: raise RuntimeError('rollback_failed')
+        raise RuntimeError('rolled_back')
 results=[]
 for name in items:
     unit='msboost-free-'+name+'.service'
     try:
-        conf,unitpath,config,port=managed(name)
+        conf,unitpath,config,port,original=managed(name)
     except (Skip,OSError,ValueError,KeyError,TypeError,IndexError,subprocess.SubprocessError):
         results.append({'id':name,'ok':False,'error':'not_found'});continue
     try:
         paused=os.path.lexists(conf+'/paused')
-        if action=='rate':
+        if action=='upgrade':
+            upgrade(unit,unitpath,original,port,paused,sys.argv[4])
+        elif action=='rate':
             limit='$ %dB %dB'%(mbps*125000,mbps*125000)
             # A UDP service keeps its own limiter: sharing TCP's starves UDP.
             config['limiters']=[]
@@ -236,8 +311,17 @@ func (e *Engine) relayInventory(ctx context.Context, job Job, r Result) Result {
 
 func (e *Engine) relayManage(ctx context.Context, job Job, r Result) Result {
 	m := job.Request.Manage
-	script := "set -Eeuo pipefail\numask 077\nexport LC_ALL=C\n" + encodedAssignment("manage_action", m.Action) + encodedAssignment("manage_rate", strconv.Itoa(m.RateMbps)) + encodedAssignment("manage_items", strings.Join(m.Items, " ")) + relayManageScript
-	out, err := e.Remote.Run(ctx, job.Request.SSH, script)
+	params := encodedAssignment("manage_action", m.Action) + encodedAssignment("manage_rate", strconv.Itoa(m.RateMbps)) + encodedAssignment("manage_items", strings.Join(m.Items, " "))
+	var out []byte
+	var err error
+	if m.Action == "upgrade" {
+		if !managedRelayID.MatchString(job.ID) {
+			return failed(r, "validate", "任务标识无效")
+		}
+		out, r.GostDownload, err = e.runWithGost(ctx, job, job.Request.SSH, job.ID, params, relayManageLock+relayUpgradeScript+relayActionsScript)
+	} else {
+		out, err = e.Remote.Run(ctx, job.Request.SSH, "set -Eeuo pipefail\numask 077\nexport LC_ALL=C\n"+params+relayManageScript)
+	}
 	if err != nil {
 		return failRemote(r, "relay", out, err)
 	}
@@ -258,7 +342,7 @@ func (e *Engine) relayManage(ctx context.Context, job Job, r Result) Result {
 		}
 		item.ID = id
 		switch item.Error {
-		case "", "not_found", "service_failed", "paused", "failed":
+		case "", "not_found", "service_failed", "paused", "failed", "rolled_back", "rollback_failed", "unknown_version":
 		default:
 			item.Error = "failed"
 		}
@@ -299,6 +383,10 @@ func cleanInventory(entries []RelayEntry, reportVerified bool) []RelayEntry {
 		if !managedRelayID.MatchString(entry.ID) || entry.Port < 1 || entry.Port > 65535 || len(out) >= 500 {
 			continue
 		}
+		if entry.GostVersion != "3.3.0" && entry.GostVersion != "3.3.3" {
+			entry.GostVersion = "unknown"
+		}
+		entry.GostUpgradeAvailable = entry.GostVersion == "3.3.0"
 		switch entry.Role {
 		case "relay", "front", "route":
 		default:

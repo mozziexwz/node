@@ -63,18 +63,7 @@ python3 - "$target_host" "$target_port" <<'PY'
 import socket,sys
 with socket.create_connection((sys.argv[1],int(sys.argv[2])),timeout=10): pass
 PY
-msboost_phase=download
-` + relayGostScript + `
-if [ "$gost_source" = cache ]; then
-  msboost_phase=binary
-  "$binary" -V >/dev/null
-  msboost_phase=install
-else
-` + relayBinaryScript + `
-  # A configured binary digest that differs from the verified archive's
-  # content is a configuration error; never publish under a wrong name.
-  if [ -n "$gost_bin_sha" ] && [ "$binary_sha" != "$gost_bin_sha" ]; then relay_fail integrity_failed; fi
-fi
+` + relayAcquireScript + `
 install -d -m 0700 "$confdir"
 printf '%s\n' msboost-free-v1 > "$confdir/managed-by"
 ` + "cat > \"$confdir/guard.py\" <<'PY'\n" + freeRelayGuardPython + "\nPY\nchmod 0600 -- \"$confdir/guard.py\"\n" + `

@@ -120,6 +120,7 @@ msboost_phase=binary
 case "$(uname -m)" in x86_64) expected_machine=62 ;; aarch64|arm64) expected_machine=183 ;; *) relay_fail unsupported_system ;; esac
 [ "$(od -An -tu2 -j18 -N2 "$work/gost" | tr -d ' \n')" = "$expected_machine" ] || relay_fail binary_unusable
 binary_sha=$(sha256sum "$work/gost" | cut -d' ' -f1)
+if [ -n "${gost_bin_sha:-}" ] && [ "$binary_sha" != "$gost_bin_sha" ]; then relay_fail integrity_failed; fi
 binary="$managed/gost-$gost_sha"
 verify_cached_binary() {
   [ -f "$binary" ] && [ ! -L "$binary" ] || relay_fail ownership_failed
@@ -141,4 +142,16 @@ fi
 msboost_phase=binary
 "$binary" -V >/dev/null
 msboost_phase=install
+`
+
+const relayAcquireScript = `
+msboost_phase=download
+` + relayGostScript + `
+if [ "$gost_source" = cache ]; then
+  msboost_phase=binary
+  "$binary" -V >/dev/null
+  msboost_phase=install
+else
+` + relayBinaryScript + `
+fi
 `

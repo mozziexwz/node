@@ -512,6 +512,9 @@ func executorCapabilitiesFromRequest(r *http.Request) []string {
 	if r.Header.Get(executor.NodeUDPHeader) == "1" {
 		out = append(out, executor.NodeUDPCapability)
 	}
+	if r.Header.Get(executor.GostUpgradeHeader) == "1" {
+		out = append(out, executor.GostUpgradeCapability)
+	}
 	if r.Header.Get(executor.GostAccelerateHeader) == "1" {
 		out = append(out, executor.GostAccelerateCapability)
 	}
@@ -553,6 +556,9 @@ func requiredCapabilities(r executor.Request) []string {
 	// open to them: without MSBOOST_UDP=1 the installer writes TCP only.
 	if configHasUDP(r.ClientConfig) {
 		out = append(out, executor.NodeUDPCapability)
+	}
+	if r.Kind == "relay-manage" && relayInstallKind(r) {
+		out = append(out, executor.GostUpgradeCapability)
 	}
 	if r.Kind == "gost-mirror-probe" {
 		out = append(out, executor.GostAccelerateCapability)
@@ -603,6 +609,8 @@ func (t *TaskService) executorUnavailable(s *State, request executor.Request) er
 	switch {
 	case !online:
 		return errors.New("当前没有在线的 executor 执行机，请联系管理员")
+	case slices.Contains(need, executor.GostUpgradeCapability) && !declared[executor.GostUpgradeCapability]:
+		return errors.New("当前在线执行机不支持升级中转核心，请联系管理员升级执行机")
 	case slices.Contains(need, executor.FreeRelayGuardCapability) && !declared[executor.FreeRelayGuardCapability]:
 		return errors.New("没有已确认默认 SOCKS 屏蔽的在线执行机；请联系管理员升级 Executor Agent")
 	case slices.Contains(need, executor.SSHKeyCapability) && !declared[executor.SSHKeyCapability]:
@@ -1291,7 +1299,7 @@ func (t *TaskService) next(w http.ResponseWriter, r *http.Request) {
 			}
 			// Pull-mode preference without starvation: a normal executor leaves
 			// a fresh relay install to a free preferred one for two seconds.
-			if !preferredCaller && relayInstallKind(e.Job.Request.Kind) && now.Sub(e.QueuedAt) < relayPreferredGrace && t.preferredFreeLocked(executors, a.ID, e, now) {
+			if !preferredCaller && relayInstallKind(e.Job.Request) && now.Sub(e.QueuedAt) < relayPreferredGrace && t.preferredFreeLocked(executors, a.ID, e, now) {
 				continue
 			}
 			if next == nil || envelopeBefore(e, next) {
@@ -1314,7 +1322,7 @@ func (t *TaskService) next(w http.ResponseWriter, r *http.Request) {
 				}
 				// Per-delivery options come from current state, never from the
 				// shared executor engine.
-				if relayInstallKind(job.Request.Kind) {
+				if relayInstallKind(job.Request) {
 					job.GostMirrors, job.RelayPush, job.GostReport = gostMirrorSettings(s), current.RelayPushEnabled, true
 				}
 				v, ok := LoadDoc[Task](s, "tasks", job.ID)
@@ -1479,7 +1487,7 @@ func (t *TaskService) result(w http.ResponseWriter, r *http.Request) {
 		Fail(w, 400, err.Error())
 		return
 	}
-	if err := validGostDownload(envelope.Job.Request.Kind, out.GostDownload); err != nil {
+	if err := validGostDownload(envelope.Job.Request, out.GostDownload); err != nil {
 		Fail(w, 400, err.Error())
 		return
 	}

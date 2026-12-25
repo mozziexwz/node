@@ -171,15 +171,17 @@ type RelayVerified struct {
 // RelayEntry is one managed relay read back from a server. Role follows the
 // managed identity suffix: relay (r), front (f) or route (p, paid-route front).
 type RelayEntry struct {
-	ID          string       `json:"id"`
-	Role        string       `json:"role"`
-	Port        int          `json:"port"`
-	RateMbps    int          `json:"rateMbps"`
-	Target      string       `json:"target"`
-	State       string       `json:"state"`
-	Connections int          `json:"connections"`
-	CreatedAt   int64        `json:"createdAt"`
-	Record      *RelayRecord `json:"record,omitempty"`
+	GostVersion          string       `json:"gostVersion,omitempty"`
+	GostUpgradeAvailable bool         `json:"gostUpgradeAvailable,omitempty"`
+	ID                   string       `json:"id"`
+	Role                 string       `json:"role"`
+	Port                 int          `json:"port"`
+	RateMbps             int          `json:"rateMbps"`
+	Target               string       `json:"target"`
+	State                string       `json:"state"`
+	Connections          int          `json:"connections"`
+	CreatedAt            int64        `json:"createdAt"`
+	Record               *RelayRecord `json:"record,omitempty"`
 	// UDP: the relay also forwards UDP on Port.
 	UDP bool `json:"udp,omitempty"`
 }

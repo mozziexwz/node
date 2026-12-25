@@ -556,13 +556,13 @@ func validSHA(s string) bool { b, e := hex.DecodeString(s); return e == nil && l
 
 // installRelay reports the bound port, whether it also forwards UDP, the BBR
 // state and how GOST was obtained (only when the panel accepts the report).
-func (e *Engine) installRelay(ctx context.Context, job Job, s SSH, target string, targetPort int, id string, rateBytes int, meta *RelayMeta, rateMbps int, udp bool) (int, bool, string, *GostDownloadReport, error) {
+func (e *Engine) runWithGost(ctx context.Context, job Job, s SSH, id, params, body string) ([]byte, *GostDownloadReport, error) {
 	if len(id) > 100 || strings.ContainsAny(id, "/\\. \n\r'\"") {
-		return 0, false, "", nil, errors.New("任务标识无效")
+		return nil, nil, errors.New("任务标识无效")
 	}
 	archOut, err := e.Remote.Run(ctx, s, "uname -m\n")
 	if err != nil {
-		return 0, false, "", nil, remoteDiagnostic(err, archOut, "preflight")
+		return nil, nil, remoteDiagnostic(err, archOut, "preflight")
 	}
 	url, digest, binDigest := e.GostAMD64URL, e.GostAMD64SHA256, e.GostAMD64BinSHA256
 	switch strings.TrimSpace(string(archOut)) {
@@ -570,10 +570,13 @@ func (e *Engine) installRelay(ctx context.Context, job Job, s SSH, target string
 	case "aarch64", "arm64":
 		url, digest, binDigest = e.GostARM64URL, e.GostARM64SHA256, e.GostARM64BinSHA256
 	default:
-		return 0, false, "", nil, diagnosticError("unsupported_system")
+		return nil, nil, diagnosticError("unsupported_system")
 	}
 	if !strings.HasPrefix(url, "https://github.com/go-gost/gost/releases/download/v") || !validSHA(digest) {
-		return 0, false, "", nil, diagnosticError("executor_configuration")
+		return nil, nil, diagnosticError("executor_configuration")
+	}
+	if job.Request.Kind == "relay-manage" && !upgradePin(digest, binDigest) {
+		return nil, nil, diagnosticError("executor_configuration")
 	}
 	if !validSHA(binDigest) {
 		binDigest = ""
@@ -581,16 +584,7 @@ func (e *Engine) installRelay(ctx context.Context, job Job, s SSH, target string
 	mirrors := gostMirrorsFor(job)
 	_, streams := e.Remote.(StreamRemote)
 	push := job.RelayPush && e.GostCache != nil && streams
-	var record RelayMeta
-	if meta != nil {
-		record = *meta
-	}
-	udpFlag := "0"
-	if udp {
-		udpFlag = "1"
-	}
-	base := "set -Eeuo pipefail\numask 077\n" + diagnosticPrelude + encodedAssignment("gost_url", url) + encodedAssignment("gost_sha", digest) + encodedAssignment("gost_bin_sha", binDigest) + encodedAssignment("gost_mirrors", strings.Join(mirrors, "\n")) + encodedAssignment("task_id", id) + encodedAssignment("target_host", target) + encodedAssignment("target_port", strconv.Itoa(targetPort)) + encodedAssignment("rate_bytes", strconv.Itoa(rateBytes)) + encodedAssignment("udp", udpFlag)
-	base += encodedAssignment("meta_source", record.Source) + encodedAssignment("meta_code_tail", record.CodeTail) + encodedAssignment("meta_user", record.User) + encodedAssignment("meta_panel", record.Panel) + encodedAssignment("meta_remark", record.Remark) + encodedAssignment("meta_rate", strconv.Itoa(rateMbps))
+	base := "set -Eeuo pipefail\numask 077\n" + diagnosticPrelude + encodedAssignment("gost_url", url) + encodedAssignment("gost_sha", digest) + encodedAssignment("gost_bin_sha", binDigest) + encodedAssignment("gost_mirrors", strings.Join(mirrors, "\n")) + encodedAssignment("task_id", id) + params
 	flag := func(v bool) string {
 		if v {
 			return "1"
@@ -598,7 +592,7 @@ func (e *Engine) installRelay(ctx context.Context, job Job, s SSH, target string
 		return "0"
 	}
 	run := func(staged, skipDirect, allowFallback bool) ([]byte, error) {
-		script := base + encodedAssignment("use_staged", flag(staged)) + encodedAssignment("skip_direct", flag(skipDirect)) + encodedAssignment("allow_fallback", flag(allowFallback)) + relayInstallScript
+		script := base + encodedAssignment("use_staged", flag(staged)) + encodedAssignment("skip_direct", flag(skipDirect)) + encodedAssignment("allow_fallback", flag(allowFallback)) + body
 		return e.Remote.Run(ctx, s, script)
 	}
 	// Stage one: cache, then GitHub with a low-speed cut-off. Without a push
@@ -623,6 +617,21 @@ func (e *Engine) installRelay(ctx context.Context, job Job, s SSH, target string
 	if !job.GostReport || report.Source == "" && len(report.Attempts) == 0 {
 		report = nil
 	}
+	return out, report, err
+}
+
+func (e *Engine) installRelay(ctx context.Context, job Job, s SSH, target string, targetPort int, id string, rateBytes int, meta *RelayMeta, rateMbps int, udp bool) (int, bool, string, *GostDownloadReport, error) {
+	var record RelayMeta
+	if meta != nil {
+		record = *meta
+	}
+	udpFlag := "0"
+	if udp {
+		udpFlag = "1"
+	}
+	base := encodedAssignment("target_host", target) + encodedAssignment("target_port", strconv.Itoa(targetPort)) + encodedAssignment("rate_bytes", strconv.Itoa(rateBytes)) + encodedAssignment("udp", udpFlag)
+	base += encodedAssignment("meta_source", record.Source) + encodedAssignment("meta_code_tail", record.CodeTail) + encodedAssignment("meta_user", record.User) + encodedAssignment("meta_panel", record.Panel) + encodedAssignment("meta_remark", record.Remark) + encodedAssignment("meta_rate", strconv.Itoa(rateMbps))
+	out, report, err := e.runWithGost(ctx, job, s, id, base, relayInstallScript)
 	if err != nil {
 		return 0, false, marker(out, "MSBOOST_BBR"), report, remoteDiagnostic(err, out, "relay")
 	}

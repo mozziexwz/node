@@ -24,7 +24,11 @@ const (
 )
 
 // relayInstallKind lists the kinds that install GOST on a customer server.
-func relayInstallKind(kind string) bool {
+func relayInstallKind(request executor.Request) bool {
+	kind := request.Kind
+	if kind == "relay-manage" {
+		return request.Manage != nil && request.Manage.Action == "upgrade"
+	}
 	return kind == "relay" || kind == "relay-code" || kind == "front"
 }
 
@@ -64,11 +68,11 @@ type gostStatEvent struct {
 
 // validGostDownload accepts only the closed vocabulary; the report holds no
 // address, password or configuration.
-func validGostDownload(kind string, report *executor.GostDownloadReport) error {
+func validGostDownload(request executor.Request, report *executor.GostDownloadReport) error {
 	if report == nil {
 		return nil
 	}
-	if !relayInstallKind(kind) {
+	if !relayInstallKind(request) {
 		return errors.New("该任务不接受 GOST 下载报告")
 	}
 	if report.Source != "" && !executor.ValidGostSource(report.Source) || len(report.Attempts) > 2*executor.MaxGostMirrors+4 || report.DurationMs < 0 || report.DurationMs > int64(time.Hour/time.Millisecond) {

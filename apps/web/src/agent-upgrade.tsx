@@ -254,6 +254,7 @@ export function AgentVersionCell({
     <div>
       <div>
         <span>{row.version || "—"}</span>
+        {row.upgradeAvailable && <Badge tone="orange">待升级</Badge>}
         {latest && info && (
           <>
             {" "}

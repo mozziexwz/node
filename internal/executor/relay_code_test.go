@@ -451,7 +451,7 @@ func TestRelayServerScriptsParse(t *testing.T) {
 	if err != nil {
 		t.Skip("bash unavailable")
 	}
-	for name, script := range map[string]string{"check": relayCheckScript, "inventory": relayInventoryScript, "manage": "set -Eeuo pipefail\n" + relayManageScript, "install": relayInstallScript} {
+	for name, script := range map[string]string{"check": relayCheckScript, "inventory": relayInventoryScript, "manage": "set -Eeuo pipefail\n" + relayManageScript, "install": relayInstallScript, "upgrade": relayManageLock + relayUpgradeScript + relayActionsScript} {
 		cmd := exec.Command(bash, "-n")
 		cmd.Stdin = strings.NewReader(script)
 		if out, err := cmd.CombinedOutput(); err != nil {
@@ -518,5 +518,105 @@ func TestRelayInventoryAndManageResults(t *testing.T) {
 func TestRelayCleanupAcceptsRecordAndPauseMarker(t *testing.T) {
 	if !strings.Contains(cleanupPython, "'meta.json'") || !strings.Contains(cleanupPython, "'paused'") {
 		t.Fatal("cleanup would refuse relays with a user record or pause marker")
+	}
+}
+
+func TestRelayUpgradeLifecycle(t *testing.T) {
+	// Run the actual inventory and management programs on an isolated filesystem.
+	// Only OS ownership/mode, fixed OS paths, systemctl and /proc are simulated.
+	code := `
+from pathlib import Path
+import os,sys
+root=Path.cwd()
+old='676fb7f78d267b6ae73df719c0c7f2b565dde7147da935cfafbc1e1da558b6d5'
+new='` + gostAMD64 + `'
+template='[Service]\nDescription=MSBOOST customer TCP forwarding\nExecStart=/usr/bin/python3 ${CREDENTIALS_DIRECTORY}/guard.py /usr/local/libexec/msboost-free/gost-'+old+' ${CREDENTIALS_DIRECTORY}/config.json ${CREDENTIALS_DIRECTORY}/guard.json\n'
+items=['liver','pausedr','failr','brokenr','newr','foreignr','stoppedr','badreloadr']
+def unitfile(name): return root/('msboost-free-'+name+'.service')
+data={'config.json':'{"services":[{"name":"msboost-free","addr":":24567"}]}','guard.json':'{"publicPort":24567}','guard.py':'guard','meta.json':'{"version":1,"source":"manual","user":"user","rateMbps":7}','ufw-owned':'24567'}
+for name in items:
+    folder=root/'etc'/name
+    folder.mkdir(parents=True)
+    for key,val in data.items(): (folder/key).write_text(val)
+    if name=='pausedr': (folder/'paused').touch()
+    unitfile(name).write_bytes(template.replace(old,{'newr':new,'foreignr':'f'*64}.get(name,old)).encode())
+calls=[]
+def fake_properties(unit):
+    return {'ActiveState':'inactive' if unit in ('msboost-free-pausedr.service','msboost-free-stoppedr.service') else 'active'}
+def fake_run(args):
+    calls.append(args)
+    if args[1]=='daemon-reload': return int(new in unitfile('badreloadr').read_text())
+    return 0
+def fake_started(unit,port):
+    assert port==24567
+    return 'brokenr' not in unit and ('failr' not in unit or old in (root/unit).read_text())
+sys.argv=['-','upgrade','0',' '.join(items),new]
+`
+	fixture := func(s string) string {
+		s = strings.ReplaceAll(s, "ROOT='/etc/msboost-free'", "ROOT=str(root/'etc')")
+		s = strings.ReplaceAll(s, "'/etc/systemd/system/msboost-free-'", "str(root)+'/msboost-free-'")
+		if runtime.GOOS == "windows" {
+			s = strings.ReplaceAll(s, "stat.S_IMODE(info.st_mode)", "0o644")
+		}
+		return strings.ReplaceAll(s, "value.st_uid!=0", "False")
+	}
+	code += fixture(strings.Replace(heredocPython(relayInventoryScript, "python3 - <<"), "entries=[]", "properties=fake_properties\nsockets=lambda *_:0\nentries=[]", 1))
+	code += fixture(strings.Replace(heredocPython(relayManageScript, "python3 - "), "results=[]", "properties=fake_properties\nrun=fake_run\nstarted=fake_started\nresults=[]", 1))
+	code += `
+assert [r.get('error','') for r in results]==['','','rolled_back','rollback_failed','','unknown_version','','rolled_back'],results
+for name in items:
+    expected=new if name in ['liver','pausedr','newr','stoppedr'] else ('f'*64 if name=='foreignr' else old)
+    assert unitfile(name).read_bytes()==template.replace(old,expected).encode(),name
+    for key,val in data.items(): assert (root/'etc'/name/key).read_text()==val
+    restarts=calls.count(['systemctl','restart','msboost-free-'+name+'.service'])
+    assert restarts=={'liver':1,'failr':2,'brokenr':2,'badreloadr':1}.get(name,0),(name,calls)
+assert (root/'etc/pausedr/paused').exists()
+assert not gost_pin(template+template)
+assert gost_pin('ExecStart=/usr/local/libexec/msboost-free/gost-'+old+' -C %d/config.json')==old
+`
+	cmd := exec.Command(python3Path(t), "-I", "-")
+	cmd.Dir = t.TempDir()
+	cmd.Stdin = strings.NewReader(code)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	rows, ok := decodeMarker[[]RelayEntry](out, "MSBOOST_INVENTORY")
+	if !ok || len(rows) != 8 {
+		t.Fatalf("inventory: %s", out)
+	}
+	for _, row := range cleanInventory(rows, false) {
+		want := "3.3.0"
+		if row.ID == "newr" {
+			want = "3.3.3"
+		} else if row.ID == "foreignr" {
+			want = "unknown"
+		}
+		if row.GostVersion != want || row.GostUpgradeAvailable != (want == "3.3.0") {
+			t.Fatalf("version: %+v", row)
+		}
+	}
+}
+
+func TestRelayUpgradeUsesVerifiedDownload(t *testing.T) {
+	remote := &fakeRemote{run: func(_ SSH, script string) ([]byte, error) {
+		if script == "uname -m\n" {
+			return []byte("x86_64\n"), nil
+		}
+		for _, part := range []string{relayManageLock, relayAcquireScript, encodedAssignment("gost_sha", gostAMD64), encodedAssignment("gost_mirrors", "https://ghfast.top/")} {
+			if !strings.Contains(script, part) {
+				t.Fatal("upgrade skipped download checks")
+			}
+		}
+		return []byte("MSBOOST_GOST_SOURCE=cache\nMSBOOST_MANAGE=" + base64.StdEncoding.EncodeToString([]byte(`[{"id":"abcr","ok":true}]`)) + "\n"), nil
+	}}
+	e := &Engine{Remote: remote, GostAMD64URL: "https://github.com/go-gost/gost/releases/download/v3.3.3/gost_3.3.3_linux_amd64.tar.gz", GostAMD64SHA256: gostAMD64, GostAMD64BinSHA256: "a60f87707d679d154fad93d05313284baf3dea71fdb9ec18afecaac35db946dd"}
+	job := Job{ID: "task", GostReport: true, GostMirrors: []string{"https://ghfast.top/"}, Request: Request{Kind: "relay-manage", SSH: testSSH("8.8.8.8"), Manage: &RelayManage{Action: "upgrade", Items: []string{"abcr"}}}}
+	if r := e.Execute(context.Background(), job); r.State != "succeeded" || !r.Managed[0].OK || r.GostDownload.Source != "cache" {
+		t.Fatalf("%+v", r)
+	}
+	e.GostAMD64BinSHA256 = strings.Repeat("a", 64)
+	if r := e.Execute(context.Background(), job); r.ErrorCode != "executor_configuration" {
+		t.Fatalf("wrong pin accepted: %+v", r)
 	}
 }

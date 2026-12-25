@@ -891,7 +891,11 @@ func (t *TaskService) queueRelayServerTask(w http.ResponseWriter, r *http.Reques
 		}
 		job = relayTask(fresh, kind, ssh, now)
 		job.CodeTail = tail
-		envelope = &taskEnvelope{Job: executor.Job{ID: job.ID, Lease: ID(), Request: request, Deadline: now.Add(5 * time.Minute).UnixMilli()}, UserID: u.ID, QueuedAt: now}
+		timeout := 5 * time.Minute
+		if relayInstallKind(request) {
+			timeout = 45 * time.Minute
+		}
+		envelope = &taskEnvelope{Job: executor.Job{ID: job.ID, Lease: ID(), Request: request, Deadline: now.Add(timeout).UnixMilli()}, UserID: u.ID, QueuedAt: now}
 		if err := SaveDoc(s, "tasks", job.ID, job); err != nil {
 			return err
 		}
@@ -968,19 +972,21 @@ func (t *TaskService) keepRelayResult(task Task, out executor.Result, expires ti
 }
 
 type relayServerRow struct {
-	ID          string `json:"id"`
-	Role        string `json:"role"`
-	Source      string `json:"source"`
-	CodeTail    string `json:"codeTail,omitempty"`
-	User        string `json:"user,omitempty"`
-	MaskedIP    string `json:"maskedIp"`
-	Remark      string `json:"remark,omitempty"`
-	Port        int    `json:"port"`
-	RateMbps    int    `json:"rateMbps"`
-	State       string `json:"state"`
-	Connections int    `json:"connections"`
-	CreatedAt   int64  `json:"createdAt"`
-	Recorded    bool   `json:"recorded"`
+	GostVersion          string `json:"gostVersion,omitempty"`
+	GostUpgradeAvailable bool   `json:"gostUpgradeAvailable,omitempty"`
+	ID                   string `json:"id"`
+	Role                 string `json:"role"`
+	Source               string `json:"source"`
+	CodeTail             string `json:"codeTail,omitempty"`
+	User                 string `json:"user,omitempty"`
+	MaskedIP             string `json:"maskedIp"`
+	Remark               string `json:"remark,omitempty"`
+	Port                 int    `json:"port"`
+	RateMbps             int    `json:"rateMbps"`
+	State                string `json:"state"`
+	Connections          int    `json:"connections"`
+	CreatedAt            int64  `json:"createdAt"`
+	Recorded             bool   `json:"recorded"`
 	// Verified is the last target check written on the relay server.
 	Verified *executor.RelayVerified `json:"verified,omitempty"`
 }
@@ -988,7 +994,7 @@ type relayServerRow struct {
 // relayServerRow masks the user's node IP; the owner sees the full email the
 // user agreed to record, but never the node address or its credentials.
 func relayServerRowFor(entry executor.RelayEntry) relayServerRow {
-	row := relayServerRow{ID: entry.ID, Role: entry.Role, Source: "legacy", MaskedIP: maskTargetIP(entry.Target), Port: entry.Port, RateMbps: entry.RateMbps, State: entry.State, Connections: entry.Connections, CreatedAt: entry.CreatedAt}
+	row := relayServerRow{GostVersion: entry.GostVersion, GostUpgradeAvailable: entry.GostUpgradeAvailable, ID: entry.ID, Role: entry.Role, Source: "legacy", MaskedIP: maskTargetIP(entry.Target), Port: entry.Port, RateMbps: entry.RateMbps, State: entry.State, Connections: entry.Connections, CreatedAt: entry.CreatedAt}
 	if entry.Role == "route" {
 		row.Source = "route"
 	}

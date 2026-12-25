@@ -153,6 +153,9 @@ const adminReasons: Record<string, [string, string]> = {
 };
 const manageErrors: Record<string, string> = {
   not_found: "没有找到这条中转",
+  rolled_back: "升级失败，已恢复旧版",
+  rollback_failed: "升级失败，未能确认旧版已恢复，请检查服务器上的中转服务",
+  unknown_version: "无法确认受管核心版本，已停止升级",
   service_failed: "服务没有正常启动",
   paused: "已暂停，请先恢复",
   failed: "操作失败",
@@ -162,6 +165,7 @@ const actionNames: Record<string, string> = {
   pause: "暂停",
   resume: "恢复",
   restart: "重新启动",
+  upgrade: "升级核心",
   delete: "删除",
 };
 function taskFailure(task: RecordData) {
@@ -1926,7 +1930,7 @@ function ServerManager({
     [stateFilter, setStateFilter] = useState(""),
     [selected, setSelected] = useState<string[]>([]),
     [dialog, setDialog] = useState<{
-      kind: "rate" | "delete";
+      kind: "rate" | "delete" | "upgrade";
       items: RecordData[];
       version: number;
     } | null>(null),
@@ -2426,7 +2430,16 @@ function ServerManager({
                     </Badge>
                     {row.remark && <small>{row.remark}</small>}
                   </>,
-                  <span className="code-text">{row.port}</span>,
+                  <>
+                    <span className="code-text">{row.port}</span>
+                    <small>
+                      {row.gostUpgradeAvailable
+                        ? `GOST v${row.gostVersion} · 可升级到 v3.3.3`
+                        : row.gostVersion === "3.3.3"
+                          ? "GOST v3.3.3 · 已是最新"
+                          : row.gostVersion ? "GOST 版本未知" : "执行机未报告核心版本"}
+                    </small>
+                  </>,
                   row.rateMbps ? `${row.rateMbps} Mbps` : "不限速",
                   row.state === "running" ? (
                     <>
@@ -2452,6 +2465,19 @@ function ServerManager({
                     {!row.recorded && <small>按服务创建时间</small>}
                   </>,
                   <div className="actions">
+                    {row.gostUpgradeAvailable && (
+                      <Button
+                        className="small"
+                        disabled={working}
+                        onClick={() => setDialog({
+                          kind: "upgrade",
+                          items: [row],
+                          version: rowsVersion.current,
+                        })}
+                      >
+                        升级核心
+                      </Button>
+                    )}
                     {row.state !== "stopped" && (
                       <Button
                         className="small"
@@ -2520,6 +2546,29 @@ function ServerManager({
             </Notice>
           </div>
         </>
+      )}
+      {dialog?.kind === "upgrade" && (
+        <Modal title="升级中转核心" onClose={() => !working && setDialog(null)}>
+          <RelayItems
+            items={dialog.items}
+            detail={(row) => `端口 ${row.port} · GOST v${row.gostVersion} → v3.3.3`}
+          />
+          <Notice>
+            升级会重启这条正在运行的中转，短暂断开现有连接。暂停或停止的中转不会启动。
+            原端口、配置、限速、防火墙规则和使用者记录保持不变。启动失败时会自动尝试恢复旧版。
+          </Notice>
+          {error && <p role="alert">{error}</p>}
+          <div className="form-actions">
+            <Button disabled={working} onClick={() => setDialog(null)}>取消</Button>
+            <Button
+              primary
+              disabled={working}
+              onClick={() => void act("upgrade", dialog.items, undefined, dialog.version)}
+            >
+              {working ? "正在升级…" : "确认升级核心"}
+            </Button>
+          </div>
+        </Modal>
       )}
       {dialog?.kind === "rate" && (
         <RateDialog
