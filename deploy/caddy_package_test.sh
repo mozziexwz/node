@@ -73,7 +73,7 @@ dpkg-deb() {
   printf 'package-field %s\n' "$3" >> "$TRACE"
   case $3 in
     Package) value=caddy; [[ $FAULT != wrong-package ]] || value=foreign-package;;
-    Version) value=2.11.4; [[ $FAULT != wrong-version ]] || value=2.11.5;;
+    Version) value=2.11.9; [[ $FAULT != wrong-version ]] || value=2.11.5;;
     Architecture) value=$ARCH; [[ $FAULT != wrong-package-architecture ]] || value=foreign-arch;;
     *) return 90;;
   esac
@@ -115,7 +115,7 @@ curl() {
     [[ $argument != https://* ]] || url=$argument
     previous=$argument
   done
-  [[ $url == "https://github.com/caddyserver/caddy/releases/download/v2.11.4/caddy_2.11.4_linux_${ARCH}.deb" && $output == "$directory/caddy.deb" ]] || return 90
+  [[ $url == "https://github.com/caddyserver/caddy/releases/download/v2.11.9/caddy_2.11.9_linux_${ARCH}.deb" && $output == "$directory/caddy.deb" ]] || return 90
   cp "$WORK/public.deb" "$output" || return
   [[ $FAULT != corrupt-download ]] || printf 'tampered bytes\n' >> "$output"
   if [[ $FAULT == unexpected-temp-file ]]; then

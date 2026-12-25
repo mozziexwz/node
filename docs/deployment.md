@@ -4,7 +4,7 @@
 
 ## 安装
 
-域名解析到 VPS，开放 TCP 80/443。使用 Cloudflare 时设置 Full (strict)，确保源站可以签发证书。安装器从 Docker 官方源安装 Docker；首次安装 Caddy 使用[官方 v2.11.4 Release](https://github.com/caddyserver/caddy/releases/tag/v2.11.4) 的 amd64/arm64 Debian 软件包，并核对仓库固定的 SHA512 和软件包身份，不添加 Cloudsmith 软件源。Docker Engine 需要 28 或更新版本，防止旧版回环端口发布的网络隔离问题。已有 Docker 不会被静默升级；已有自定义 Caddy/API 服务不会被自动接管。
+域名解析到 VPS，开放 TCP 80/443。使用 Cloudflare 时设置 Full (strict)，确保源站可以签发证书。安装器从 Docker 官方源安装 Docker；首次安装 Caddy 使用[官方 v2.11.9 Release](https://github.com/caddyserver/caddy/releases/tag/v2.11.9) 的 amd64/arm64 Debian 软件包，并核对仓库固定的 SHA512 和软件包身份，不添加 Cloudsmith 软件源。Docker Engine 需要 28 或更新版本，防止旧版回环端口发布的网络隔离问题。已有 Docker 不会被静默升级；已有自定义 Caddy/API 服务不会被自动接管。
 
 ```sh
 curl -fsSL --proto '=https' --tlsv1.2 https://raw.githubusercontent.com/mozziexwz/node/v2.22.4/install.sh -o /root/msboost-install.sh

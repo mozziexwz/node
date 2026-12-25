@@ -40,11 +40,11 @@ caddy_validate() {
 # A pinned release avoids depending on Cloudsmith's mutable repository signing
 # metadata. Never reinstall an existing package or change its shared service.
 caddy_install_package() (
-  local arch hash temp version=2.11.4
+  local arch hash temp version=2.11.9
   arch=$(dpkg --print-architecture) || return
   case "$arch" in
-    amd64) hash=1c6f5404f3622e46d401d81f4af59677d46b886229c6694d60fd936b87c72d3bb5d1fcf42b55c8d555769fa75acf434ab618fc7e0df2c79cf8512ee580d38d06 ;;
-    arm64) hash=c43c62b7b583b31c682b3c3e1a31cf03759fbab01dcb0fc7d7fc3a5ce1bef43403583e26133920634a730a9fe31dae1386af4d3f9f3fc19fcc2c29ebf19de235 ;;
+    amd64) hash=3379dbb17ecce723b6cb07a3341a9b921bd38548b370df65f6cdae0eb8b6424d1fd1db37cb4ee02649d253d06cba0580e9d649d3f54e895ae10066e88ae127f9 ;;
+    arm64) hash=ee0cb331e8d7e4306b56e2ff874cfdc467245115727be18fea0b0212af74c520cd6fea1fa895e7ebf55472ee9604b3e866816913f10f66ee92212de874650a03 ;;
     *) die 'Caddy 官方固定软件包仅支持 amd64/arm64'; return 1 ;;
   esac
   apt-get update || return
@@ -92,7 +92,7 @@ caddy_ensure() {
     [[ -z $package_status || $package_status == not-installed ]] || { die '已有 Caddy 软件包但命令不可用，请先人工修复；不会重装或升级共享服务。'; return 1; }
     ! systemctl is-active --quiet caddy.service && ! systemctl is-active --quiet caddy-api.service || { die '已有 Caddy 服务正在运行，未安装或接管'; return 1; }
     [[ -z $(ss -H -ltn '( sport = :80 or sport = :443 )') ]] || { die '80/443 被其他服务占用，请先处理；不会停止该服务'; return 1; }
-    note '安装经固定 SHA512 校验的官方 Caddy v2.11.4 软件包和 systemd 服务（应用和数据库继续使用预构建容器）。'
+    note '安装经固定 SHA512 校验的官方 Caddy v2.11.9 软件包和 systemd 服务（应用和数据库继续使用预构建容器）。'
     caddy_install_package || return
     fresh=1
   fi

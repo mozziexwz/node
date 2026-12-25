@@ -93,8 +93,8 @@ jobs:
       - name: Verify Cloudflare trusted proxy boundaries with real Caddy
         run: |
           mkdir -p .runtime/caddy
-          curl --fail --location --proto '=https' --tlsv1.2 https://github.com/caddyserver/caddy/releases/download/v2.11.4/caddy_2.11.4_linux_amd64.tar.gz -o .runtime/caddy/archive.tar.gz
-          printf '%s\n' '8220d1f013b6f27510247b2360c9e0ca9f018feebd82515f07635318b34ff9777ccc8fd0b6e6f2486ce3a33fe389fbb7db12d05baa474f4587509fb4f5ebf1c9  .runtime/caddy/archive.tar.gz' | sha512sum --check --strict
+          curl --fail --location --proto '=https' --tlsv1.2 https://github.com/caddyserver/caddy/releases/download/v2.11.9/caddy_2.11.9_linux_amd64.tar.gz -o .runtime/caddy/archive.tar.gz
+          printf '%s\n' '0e85544340290a16ce4bfb76fe7d65e9de1bf3a6e67f5ccfff30b30d27ea4c73e078077b7bf3e58ae60b6b12e44327705287059c775bca5782e8ee85ea7edd75  .runtime/caddy/archive.tar.gz' | sha512sum --check --strict
           tar -xzf .runtime/caddy/archive.tar.gz -C .runtime/caddy caddy
           CADDY_TEST_BINARY="$PWD/.runtime/caddy/caddy" go test -race ./deploy -count=1 -v
       - name: Check installers without executing them
