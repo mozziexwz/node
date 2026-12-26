@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"net/netip"
 	"sort"
@@ -180,6 +181,13 @@ func relayCodeSettings(s *State) RelayCodeSettings {
 	return v
 }
 
+func (v RelayCodeSettings) validateRate(mbps int) error {
+	if mbps < v.RateMinMbps || mbps > v.RateMaxMbps {
+		return fmt.Errorf("中转带宽需为 %d–%d Mbps", v.RateMinMbps, v.RateMaxMbps)
+	}
+	return nil
+}
+
 func validateRelayCodeSettings(v RelayCodeSettings) error {
 	switch {
 	case v.MaxTTLHours < 1 || v.MaxTTLHours > relayCodeMaxTTLHours:
@@ -189,7 +197,7 @@ func validateRelayCodeSettings(v RelayCodeSettings) error {
 	case v.MaxActive < 1 || v.MaxActive > 20:
 		return errors.New("每人同时有效的中转码需为 1–20 个")
 	case v.RateMinMbps < 1 || v.RateMaxMbps > executor.MaxRelayRateMbps || v.RateMinMbps > v.RateMaxMbps:
-		return errors.New("可选带宽范围需在 1–10 Mbps 内")
+		return fmt.Errorf("可选带宽范围需在 1–%d Mbps 内", executor.MaxRelayRateMbps)
 	case v.DefaultRateMbps < v.RateMinMbps || v.DefaultRateMbps > v.RateMaxMbps:
 		return errors.New("默认带宽需在可选范围内")
 	case v.RedeemPerAccount < 1 || v.RedeemPerAccount > 100 || v.RedeemPerIP < 1 || v.RedeemPerIP > 500:

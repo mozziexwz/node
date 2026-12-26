@@ -57,6 +57,7 @@ import {
   TaskDetail,
   ToolForm,
   QuotaBar,
+  MAX_RELAY_RATE_MBPS,
   RateSelect,
   rateRange,
   EmailGate,
@@ -2845,7 +2846,7 @@ export function RelayCodeSettings({ onSaved }: { onSaved: () => void }) {
     />
   );
   const rates = [];
-  for (let n = 1; n <= 10; n++) rates.push(n);
+  for (let n = 1; n <= MAX_RELAY_RATE_MBPS; n++) rates.push(n);
   return (
     <form
       onSubmit={async (e) => {
@@ -2936,14 +2937,14 @@ export function RelayCodeSettings({ onSaved }: { onSaved: () => void }) {
             <input
               type="number"
               min={1}
-              max={10}
+              max={MAX_RELAY_RATE_MBPS}
               aria-label="最低带宽"
               value={values.rateMinMbps}
               onChange={(e) =>
                 setValues({
                   ...values,
                   rateMinMbps: Math.min(
-                    10,
+                    MAX_RELAY_RATE_MBPS,
                     Math.max(1, Math.trunc(Number(e.target.value)) || 1),
                   ),
                 })
@@ -2953,21 +2954,21 @@ export function RelayCodeSettings({ onSaved }: { onSaved: () => void }) {
             <input
               type="number"
               min={1}
-              max={10}
+              max={MAX_RELAY_RATE_MBPS}
               aria-label="最高带宽"
               value={values.rateMaxMbps}
               onChange={(e) =>
                 setValues({
                   ...values,
                   rateMaxMbps: Math.min(
-                    10,
+                    MAX_RELAY_RATE_MBPS,
                     Math.max(1, Math.trunc(Number(e.target.value)) || 1),
                   ),
                 })
               }
             />
           </div>
-          <small>同时作用于生成中转码和手动配置中转。</small>
+          <small>范围为 1–{MAX_RELAY_RATE_MBPS} Mbps，适用于生成中转码、手动配置中转和修改带宽。</small>
         </div>
         {number("redeemPerAccount", "使用尝试（每账号每小时）", 1, 100)}
         {number("redeemPerIp", "使用尝试（每 IP 每小时）", 1, 500)}

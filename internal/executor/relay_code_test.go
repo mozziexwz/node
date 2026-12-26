@@ -265,7 +265,7 @@ func TestRelayRequestValidation(t *testing.T) {
 		t.Fatal(err)
 	}
 	for name, mutate := range map[string]func(*Request){
-		"rate above 10":             func(r *Request) { r.RateMbps = 11 },
+		"rate above 50":             func(r *Request) { r.RateMbps = 51 },
 		"code without rate":         func(r *Request) { r.RateMbps = 0 },
 		"code without record":       func(r *Request) { r.Meta = nil },
 		"bad tail":                  func(r *Request) { m := *meta; m.CodeTail = "2f6h"; r.Meta = &m },
@@ -289,7 +289,14 @@ func TestRelayRequestValidation(t *testing.T) {
 	if err := ValidateRequest(manage); err != nil {
 		t.Fatal(err)
 	}
-	for _, bad := range []RelayManage{{Action: "rate", Items: []string{"abcr"}}, {Action: "pause", Items: []string{"abcr"}, RateMbps: 3}, {Action: "reboot", Items: []string{"abcr"}}, {Action: "delete", Items: []string{"../etc"}}, {Action: "delete", Items: []string{"abcr", "abcr"}}, {Action: "delete"}} {
+	manage.Manage.RateMbps = 50
+	if err := ValidateRequest(manage); err != nil {
+		t.Fatal(err)
+	}
+	if RelayRateBytes(0) != 625000 || RelayRateBytes(50) != 6250000 {
+		t.Fatal("wrong per-direction relay limiter")
+	}
+	for _, bad := range []RelayManage{{Action: "rate", Items: []string{"abcr"}, RateMbps: 51}, {Action: "rate", Items: []string{"abcr"}}, {Action: "pause", Items: []string{"abcr"}, RateMbps: 3}, {Action: "reboot", Items: []string{"abcr"}}, {Action: "delete", Items: []string{"../etc"}}, {Action: "delete", Items: []string{"abcr", "abcr"}}, {Action: "delete"}} {
 		m := bad
 		if err := ValidateRequest(Request{Kind: "relay-manage", SSH: testSSH("8.8.8.8"), Manage: &m}); err == nil {
 			t.Fatalf("accepted management %+v", bad)
@@ -315,7 +322,7 @@ func TestRelayCodeInstallCarriesRateAndRecord(t *testing.T) {
 	front := testSSH("9.9.9.9")
 	meta := &RelayMeta{Source: "code", CodeTail: "2F6H", User: "10086123@qq.com", Panel: "https://msboost.de", Remark: "公会群"}
 	e := &Engine{Remote: remote, TCPProbe: func(context.Context, string, int) string { return "reachable" }, GostAMD64URL: "https://github.com/go-gost/gost/releases/download/v3.3.0/gost.tar.gz", GostAMD64SHA256: strings.Repeat("a", 64)}
-	result := e.Execute(context.Background(), Job{ID: "codejob", Request: Request{Kind: "relay-code", SSH: testSSH("1.1.1.1"), Front: &front, ClientConfig: []byte(sampleConfig), RateMbps: 7, Meta: meta, Remark: "朋友的中转"}})
+	result := e.Execute(context.Background(), Job{ID: "codejob", Request: Request{Kind: "relay-code", SSH: testSSH("1.1.1.1"), Front: &front, ClientConfig: []byte(sampleConfig), RateMbps: 50, Meta: meta, Remark: "朋友的中转"}})
 	if result.State != "failed" || result.FailedRole != "front" {
 		t.Fatalf("front failure not attributed: %+v", result)
 	}
@@ -323,7 +330,7 @@ func TestRelayCodeInstallCarriesRateAndRecord(t *testing.T) {
 		t.Fatalf("expected relay and front installs, got %d", len(scripts))
 	}
 	relayScript, frontScript := scripts[0], scripts[1]
-	for _, expected := range []string{encodedAssignment("rate_bytes", "875000"), encodedAssignment("meta_rate", "7"), encodedAssignment("meta_source", "code"), encodedAssignment("meta_code_tail", "2F6H"), encodedAssignment("meta_user", "10086123@qq.com"), encodedAssignment("meta_remark", "公会群")} {
+	for _, expected := range []string{encodedAssignment("rate_bytes", "6250000"), encodedAssignment("meta_rate", "50"), encodedAssignment("meta_source", "code"), encodedAssignment("meta_code_tail", "2F6H"), encodedAssignment("meta_user", "10086123@qq.com"), encodedAssignment("meta_remark", "公会群")} {
 		if !strings.Contains(relayScript, expected) {
 			t.Fatalf("relay install lacks %s", expected)
 		}

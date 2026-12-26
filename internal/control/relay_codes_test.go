@@ -158,7 +158,7 @@ func TestRelayCodeGenerationRulesAndCheck(t *testing.T) {
 		"ttl below range":  func(in map[string]any) { in["ttlHours"] = 0 },
 		"ttl above range":  func(in map[string]any) { in["ttlHours"] = 73 },
 		"rate below range": func(in map[string]any) { in["rateMbps"] = 0 },
-		"rate above range": func(in map[string]any) { in["rateMbps"] = 11 },
+		"rate above range": func(in map[string]any) { in["rateMbps"] = 51 },
 		"no consent":       func(in map[string]any) { in["acknowledge"] = false },
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -195,6 +195,64 @@ func TestRelayCodeGenerationRulesAndCheck(t *testing.T) {
 			t.Fatal("server checks must count toward the relay quota")
 		}
 	})
+}
+
+func TestRelayCodeRateLimits(t *testing.T) {
+	settings := defaultRelayCodeSettings()
+	if settings.RateMaxMbps != 50 || settings.DefaultRateMbps != 5 || settings.MaxUses != 10 {
+		t.Fatalf("unexpected defaults: %+v", settings)
+	}
+	settings.DefaultRateMbps = 50
+	if err := validateRelayCodeSettings(settings); err != nil {
+		t.Fatal(err)
+	}
+	settings.RateMaxMbps = 51
+	if validateRelayCodeSettings(settings) == nil {
+		t.Fatal("accepted an upper bound above 50 Mbps")
+	}
+
+	h := newRelayCodeHarness(t)
+	request := relayCodeInput(1)
+	request["rateMbps"] = 50
+	if w := h.call(h.service.createRelayCode, h.owner, "POST", "/api/relay-codes", ID(), request); w.Code != 202 {
+		t.Fatalf("50 Mbps code: %d %s", w.Code, w.Body.String())
+	}
+
+	h = newRelayCodeHarness(t)
+	change := func(rate int) *httptest.ResponseRecorder {
+		return h.call(h.service.relayServerActions, h.owner, "POST", "/api/relay-servers/actions", "", map[string]any{
+			"ssh": taskSSHFixture(), "action": "rate", "items": []string{"abcr"}, "rateMbps": rate,
+		})
+	}
+	if err := h.app.Store.Update(func(s *State) error {
+		s.Settings["relayCodes"] = map[string]any{"rateMaxMbps": 10}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	h.state(func(s *State) {
+		if v := relayCodeSettings(s); v.RateMaxMbps != 10 || v.DefaultRateMbps != 5 {
+			t.Fatalf("legacy range changed: %+v", v)
+		}
+	})
+	for _, w := range []*httptest.ResponseRecorder{
+		h.call(h.service.createRelayCode, h.owner, "POST", "/api/relay-codes", ID(), request),
+		h.call(h.service.create, h.owner, "POST", "/api/tasks", ID(), executor.Request{Kind: "relay", SSH: taskSSHFixture(), ClientConfig: json.RawMessage(relayTestConfig), RateMbps: 50}),
+		change(50),
+	} {
+		if w.Code < 400 || !strings.Contains(w.Body.String(), "1–10 Mbps") {
+			t.Fatalf("legacy rate cap not enforced: %d %s", w.Code, w.Body.String())
+		}
+	}
+	if err := h.app.Store.Update(func(s *State) error {
+		s.Settings["relayCodes"] = defaultRelayCodeSettings()
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if w := change(50); w.Code != 202 || h.claim().Request.Manage.RateMbps != 50 {
+		t.Fatalf("50 Mbps change: %d %s", w.Code, w.Body.String())
+	}
 }
 
 func TestRelayCodeActiveLimit(t *testing.T) {
@@ -612,7 +670,7 @@ func TestRelayUpgradeRequiresCapableExecutor(t *testing.T) {
 
 func TestRelayCodeManualRelayBandwidthRange(t *testing.T) {
 	h := newRelayCodeHarness(t)
-	for rate, want := range map[int]int{0: 202, 1: 202, 10: 202, 11: 400} {
+	for rate, want := range map[int]int{0: 202, 1: 202, 10: 202, 11: 202, 50: 202, 51: 400} {
 		request := executor.Request{Kind: "relay", SSH: taskSSHFixture(), ClientConfig: json.RawMessage(relayTestConfig), RateMbps: rate}
 		w := h.call(h.service.create, h.owner, "POST", "/api/tasks", ID(), request)
 		if w.Code != want {

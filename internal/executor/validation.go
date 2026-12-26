@@ -170,7 +170,7 @@ func ValidateRequest(r Request) error {
 			}
 		}
 		if r.RateMbps < 0 || r.RateMbps > MaxRelayRateMbps || (r.Kind == "relay-code" && r.RateMbps == 0) {
-			return errors.New("中转带宽必须为 1–10 Mbps")
+			return fmt.Errorf("中转带宽必须为 1–%d Mbps", MaxRelayRateMbps)
 		}
 		if err := validateRelayMeta(r.Meta, r.Kind); err != nil {
 			return err
@@ -253,7 +253,7 @@ func validateVerifyRequest(r Request) error {
 
 const (
 	DefaultRelayRateMbps = 5
-	MaxRelayRateMbps     = 10
+	MaxRelayRateMbps     = 50
 )
 
 var managedRelayID = regexp.MustCompile(`^[A-Za-z0-9_-]{1,100}$`)
@@ -305,7 +305,7 @@ func validateRelayManage(m *RelayManage) error {
 	switch m.Action {
 	case "rate":
 		if m.RateMbps < 1 || m.RateMbps > MaxRelayRateMbps {
-			return errors.New("中转带宽必须为 1–10 Mbps")
+			return fmt.Errorf("中转带宽必须为 1–%d Mbps", MaxRelayRateMbps)
 		}
 	case "pause", "resume", "restart", "delete", "upgrade":
 		if m.RateMbps != 0 {

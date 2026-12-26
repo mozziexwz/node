@@ -1039,10 +1039,12 @@ export function QuotaBar({
     </div>
   );
 }
+export const MAX_RELAY_RATE_MBPS = 50;
+
 export function rateRange(settings: RecordData) {
   const codes = settings.relayCodes || {};
   const min = Number(codes.rateMinMbps) || 1,
-    max = Number(codes.rateMaxMbps) || 10;
+    max = Math.min(Number(codes.rateMaxMbps) || MAX_RELAY_RATE_MBPS, MAX_RELAY_RATE_MBPS);
   const fallback = Number(codes.defaultRateMbps) || 5;
   return {
     min,

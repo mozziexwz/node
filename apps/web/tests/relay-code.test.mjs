@@ -151,7 +151,7 @@ test(
       headless: true,
       ...(process.platform === "win32" ? { channel: "chrome" } : {}),
     });
-    async function fixture({ admin = false, path = "/#relay" } = {}) {
+    async function fixture({ admin = false, path = "/#relay", rateMaxMbps = 50 } = {}) {
       const page = await browser.newPage({
         viewport: { width: 1440, height: 1000 },
       });
@@ -228,7 +228,7 @@ test(
               maxActive: 5,
               defaultRateMbps: 5,
               rateMinMbps: 1,
-              rateMaxMbps: 10,
+              rateMaxMbps,
             },
           },
           "/api/tasks": {
@@ -303,7 +303,7 @@ test(
               maxActive: 5,
               defaultRateMbps: 5,
               rateMinMbps: 1,
-              rateMaxMbps: 10,
+              rateMaxMbps,
               redeemPerAccount: 10,
               redeemPerIp: 30,
               manageMinutes: 15,
@@ -398,6 +398,22 @@ test(
       assert.ok(!text.includes("新增"), `${label} must not show 新增 tags`);
     }
     try {
+      await t.test("existing relay rate cap remains in effect", async () => {
+        const { page } = await fixture({ rateMaxMbps: 10 });
+        try {
+          for (const name of ["生成中转码", "手动配置中转"]) {
+            await page.getByRole("tab", { name }).click();
+            const rate = page.getByLabel("中转带宽");
+            await expect(rate).toHaveValue("5");
+            await expect(rate.locator("option")).toHaveCount(10);
+            await expect(rate.locator("option").last()).toHaveAttribute("value", "10");
+            await rate.selectOption("10");
+            await expect(rate).toHaveValue("10");
+          }
+        } finally {
+          await page.close();
+        }
+      });
       await t.test(
         "relay page: three modes, password default, clamped inputs",
         async () => {
@@ -505,7 +521,9 @@ test(
             );
             const rate = page.getByLabel("中转带宽");
             await expect(rate).toHaveValue("5");
-            await expect(rate.locator("option")).toHaveCount(10);
+            await expect(rate.locator("option")).toHaveCount(50);
+            await rate.selectOption("50");
+            await expect(rate).toHaveValue("50");
             await expect(
               page.getByText(
                 "中转码只发给你信任的人。使用者建立的中转长期有效",
@@ -522,18 +540,9 @@ test(
             await expect(page.getByLabel("中转带宽")).toHaveValue("5");
             await expect(
               page.getByLabel("中转带宽").locator("option"),
-            ).toHaveText([
-              "1 Mbps",
-              "2 Mbps",
-              "3 Mbps",
-              "4 Mbps",
-              "5 Mbps（默认）",
-              "6 Mbps",
-              "7 Mbps",
-              "8 Mbps",
-              "9 Mbps",
-              "10 Mbps",
-            ]);
+            ).toHaveText(Array.from({ length: 50 }, (_, i) =>
+              i === 4 ? "5 Mbps（默认）" : String(i + 1) + " Mbps",
+            ));
             await expect(
               page.getByText(
                 "入口使用实际中转服务器的 IP；监听端口随机分配，带宽按你的选择（默认 5 Mbps）。",
@@ -742,6 +751,12 @@ test(
             page.getByText("最长 72 小时，只能调低。"),
           ).toBeVisible();
           await expect(page.getByLabel("每个中转码最多次数")).toHaveValue("10");
+          const maxRate = page.getByLabel("最高带宽");
+          await expect(maxRate).toHaveValue("50");
+          await expect(page.getByLabel("最低带宽")).toHaveAttribute("max", "50");
+          await expect(page.getByLabel("默认带宽").locator("option")).toHaveCount(50);
+          await maxRate.fill("51");
+          await expect(maxRate).toHaveValue("50");
           await expect(page.getByText("AES-256-GCM（主密钥）")).toBeVisible();
           await expect(
             page.getByRole("button", { name: /立即删除全部暂存的 SSH/ }),
@@ -837,10 +852,13 @@ test(
             await page.locator(".batch-bar").getByRole("button", { name: "修改带宽" }).click();
             const rateDialog = page.getByRole("dialog");
             await expect(rateDialog).toContainText("将修改以下 1 条中转的带宽");
+            await rateDialog.getByLabel("新的带宽（上下行各）").selectOption("50");
             await rateDialog.getByRole("button", { name: "修改带宽" }).click();
             await expect.poll(() => writes.filter((w) => w.path === "/api/relay-servers/actions").length).toBe(3);
             await expect(page.getByText("修改带宽：成功 1 条")).toBeVisible();
-            assert.deepEqual(writes.filter((w) => w.path === "/api/relay-servers/actions")[2].body.items, ["aaar"]);
+            const rateRequest = writes.filter((w) => w.path === "/api/relay-servers/actions")[2].body;
+            assert.deepEqual(rateRequest.items, ["aaar"]);
+            assert.equal(rateRequest.rateMbps, 50);
 
             // 4. Delete dialog
             await selectTwoAndHideSecond();

@@ -823,8 +823,8 @@ func (t *TaskService) create(w http.ResponseWriter, r *http.Request) {
 			if rate == 0 {
 				rate = settings.DefaultRateMbps
 			}
-			if rate < settings.RateMinMbps || rate > settings.RateMaxMbps {
-				return fmt.Errorf("中转带宽需为 %d–%d Mbps", settings.RateMinMbps, settings.RateMaxMbps)
+			if err := settings.validateRate(rate); err != nil {
+				return err
 			}
 			envelope.Job.Request.RateMbps = rate
 			envelope.Job.Request.Meta = &executor.RelayMeta{Source: "manual", User: fresh.Email, Panel: t.app.Config.PublicURL, Remark: request.Remark}

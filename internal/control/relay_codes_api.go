@@ -236,8 +236,11 @@ func (t *TaskService) createRelayCode(w http.ResponseWriter, r *http.Request) {
 			return fmt.Errorf("可使用次数需为 1–%d 次", settings.MaxUses)
 		case in.TTLHours < 1 || in.TTLHours > settings.MaxTTLHours:
 			return fmt.Errorf("有效期需为 1–%d 小时", settings.MaxTTLHours)
-		case in.RateMbps < settings.RateMinMbps || in.RateMbps > settings.RateMaxMbps:
-			return fmt.Errorf("中转带宽需为 %d–%d Mbps", settings.RateMinMbps, settings.RateMaxMbps)
+		}
+		if err := settings.validateRate(in.RateMbps); err != nil {
+			return err
+		}
+		switch {
 		case !probed:
 			return errors.New("请先检查并确认中转服务器的真实指纹，指纹检查有效期为 30 分钟")
 		case memoryBusy || operationsBusy(s, in.SSH.Host):
@@ -877,6 +880,11 @@ func (t *TaskService) queueRelayServerTask(w http.ResponseWriter, r *http.Reques
 		request := executor.Request{Kind: kind, SSH: ssh, Manage: manage, ReportVerified: kind == "relay-inventory"}
 		if err := executor.ValidateRequest(request); err != nil {
 			return err
+		}
+		if manage != nil && manage.Action == "rate" {
+			if err := relayCodeSettings(s).validateRate(manage.RateMbps); err != nil {
+				return err
+			}
 		}
 		t.mu.Lock()
 		memoryBusy := kind == "relay-manage" && t.envelopesBusyLocked(ssh.Host)
